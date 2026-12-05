@@ -6,8 +6,11 @@ import { CHART_RESOLUTION_STEP_MS, chartBarSizeSource, getChartResolutionLabel, 
 import type { TimeRange } from "./range";
 import { zonedDateTimeParts } from "../utils/zoned-date-time";
 import { isCurrencyCode } from "../utils/currency-pair";
-import { priceComparisonCloseTimes } from "./coin-session-close";
+import { isRoundTheClockLeg, priceComparisonCloseTimes, sessionVenueOf, type SessionCloseSample } from "./coin-session-close";
 import { barLastSession } from "../market-data/market/bar-period";
+import { latestRegularSessionClose, regularSessionCloseOn } from "../market-data/market/freshness";
+import { isUsCashListing } from "./chart-data";
+import { priceBasisBreaks, priceBasisFactor } from "../market-data/market/split-price-basis";
 import {
   barCloseDay, isIntradayDailyBar, isReturnPeriod, LATEST_INTRADAY_TEXT, periodBaseDay, periodBaseIndex, periodDayText,
 } from "../market-data/market/period-return";
@@ -33,17 +36,26 @@ function convertedText(legs: ReadonlyArray<{ label: string; entry: ResolvedSerie
  */
 function comparisonBasis(spec: ChartSpec, legs: ReadonlyArray<{ label: string; entry: ResolvedSeries | undefined }>): string {
   const target = spec.viewport.currency;
-  const priceOnly = spec.viewport.totalReturn === true ? legs.filter(({ entry }) => entry?.returnBasis === "price").map(({ label }) => label) : [];
+  const priceOnly = spec.viewport.totalReturn === true ? legs.filter(({ entry }) => entry?.returnBasis === "price") : [];
   const total = spec.viewport.totalReturn === true && !(priceOnly.length === legs.length && legs.length > 0);
-  if (!target) {
-    if (!total) return PRICE_COMPARISON_BASIS;
-    return priceOnly.length ? `${TOTAL_COMPARISON_BASIS} Price return for ${priceOnly.join(", ")}: distribution history unavailable.` : TOTAL_COMPARISON_BASIS;
+  const fallbackReasons = new Map<string, string[]>();
+  for (const { label, entry } of priceOnly) {
+    if (!total && !entry?.returnBasisReason) continue;
+    const reason = entry?.returnBasisReason ?? "distribution history unavailable";
+    fallbackReasons.set(reason, [...fallbackReasons.get(reason) ?? [], label]);
   }
   const converted = convertedText(legs);
-  const basis = `${total ? "Total" : "Price"} returns in ${target}${converted ? `, ${converted} at each day's FX close` : ""}; ${
+  const loaded = legs.filter(({ entry }) => entry?.points.length);
+  const unconverted = target ? loaded.filter(({ entry }) => !entry?.convertedFrom && entry?.unitGroup !== `price:${target}`) : [];
+  const basis = !target || (unconverted.length > 0 && unconverted.length === loaded.length)
+    ? total ? TOTAL_COMPARISON_BASIS : PRICE_COMPARISON_BASIS
+    : `${total ? "Total" : "Price"} returns in ${target}${unconverted.length ? " where available" : ""}${converted ? `, ${converted} at each day's FX close` : ""}; ${
     total ? "cash distributions reinvested at the ex-date close." : "cash distributions excluded."}`;
-  return total && priceOnly.length ? `${basis} Price return for ${priceOnly.join(", ")}: distribution history unavailable.` : basis;
+  const fxFallback = unconverted.length ? [`${listLabels(unconverted.map(({ label }) => label))} not converted to ${target}.`] : [];
+  return [basis, ...fxFallback, ...[...fallbackReasons].map(([reason, labels]) => `Price return for ${labels.join(", ")}: ${reason}.`)].join(" ");
 }
+
+const closedPartialDays = Symbol("closedPartialDays");
 
 export interface PriceComparison {
   seriesIds: string[];
@@ -61,6 +73,8 @@ export interface PriceComparison {
   legs?: Record<string, { baseDay: string; endDay: string; intraday: boolean }>;
   /** Legs left out of the comparison, by the symbol asked for, and why; the rest still compare. */
   dropped?: Array<{ seriesId: string; label: string; reason: string }>;
+  incompleteSessions?: string;
+  [closedPartialDays]?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 export interface PriceComparisonOptions {
@@ -72,10 +86,10 @@ export interface PriceComparisonOptions {
    */
   preset?: TimeRange | null;
   now?: number;
-  /** Coin legs whose daily closes were taken at the session venue's close (coinLegsAtSessionClose). */
-  atSessionClose?: ReadonlySet<string>;
-  /** Of those, the legs whose newest day ends at a session close that has passed: not a price still moving. */
-  closedEnds?: ReadonlySet<string>;
+  /** Verified hourly replacements, usable only for their sampled span. */
+  sessionCloseSamples?: ReadonlyMap<string, SessionCloseSample>;
+  /** Find the candidate end for hourly coin sampling, not an endpoint to display. */
+  sampleCoinClose?: boolean;
 }
 
 export function observationDate(time: number, series: Pick<ResolvedSeries, "timeBasis">): string {
@@ -150,6 +164,24 @@ function legVenue(series: ResolvedSeries | undefined): string | undefined {
   return series?.timeBasis?.exchange || series?.listing?.exchange || undefined;
 }
 
+function isDailyCashLeg(resolution: string | undefined, venue: string | undefined, label: string, entry?: ResolvedSeries): boolean {
+  return resolution === "1d" && isUsCashListing(venue, entry?.priceAssetCategory) && !label.startsWith("^");
+}
+
+export function closedPartialComparisonDays(
+  entry: ResolvedSeries, resolution: ManualChartResolution | "auto" | undefined, label: string, now: number, fallbackVenue?: string,
+): ReadonlySet<string> {
+  const days = new Set<string>();
+  const venue = legVenue(entry) ?? fallbackVenue;
+  if (!isDailyCashLeg(resolution, venue, label, entry)) return days;
+  for (const point of entry.points) {
+    if (!point.partial || !Number.isFinite(+point.date) || scalarPointValue(point) === null) continue;
+    const day = observationDate(+point.date, entry);
+    if ((regularSessionCloseOn(venue, day) ?? Infinity) <= now) days.add(day);
+  }
+  return days;
+}
+
 /** Comparable normalized closing-price legs share observed endpoints. Other chart meanings are unchanged. */
 export function priceComparisonSeriesIds(spec: ChartSpec): string[] | null {
   if (spec.viewport.maxPoints !== undefined) return null;
@@ -167,11 +199,8 @@ export function priceComparisonSeriesIds(spec: ChartSpec): string[] | null {
 }
 
 /**
- * The currency each compared leg's return is in, by series id, where the
- * chart would not say it otherwise: every leg's own currency when
- * they are in more than one (GUBRF.IS in TRY beside NTR in USD), or the
- * chart's `viewport.currency` for every leg it converts. Empty for legs all in
- * one currency, the chart's own, or a currency their unit does not name.
+ * The currency each compared leg's return is in, by series id, where the chart would not say it
+ * otherwise: every leg's own currency when they are in more than one (GUBRF.IS in TRY beside NTR in USD), or the chart's `viewport.currency` for every leg it converts.
  */
 export function comparisonLegCurrencies(
   series: readonly Pick<ResolvedSeries, "id" | "unit" | "rawUnit" | "convertedFrom">[],
@@ -189,11 +218,8 @@ export function comparisonLegCurrencies(
 }
 
 /**
- * What a total-return chart's price levels are when it is not a comparison (the
- * raw price axis): prices with cash distributions reinvested, not what the
- * listing quotes. A chart in one currency names the legs converted into it.
- * Null for a price chart in each listing's currency, and when no leg is a
- * total return or was converted.
+ * What a total-return chart's price levels are when it is not a comparison (the raw price axis):
+ * prices with cash distributions reinvested, not what the listing quotes.
  */
 export function priceLevelsNotice(spec: ChartSpec, series: readonly ResolvedSeries[]): string | null {
   const target = spec.viewport.currency;
@@ -214,66 +240,24 @@ function splitTerms(split: SplitAction): string | null {
   return `${to}-for-${from}${to! < from! ? " reverse" : ""}`;
 }
 
-/** A close more than this many times the one before it, or less than its fraction, is no day a split-adjusted series moves by. */
-const UNEXPLAINED_JUMP = 5;
-
-/** `18.4`, `20`, `5.23`: a jump's factor in three digits. */
-function jumpFactorText(ratio: number): string {
-  return String(Number(Math.max(ratio, 1 / ratio).toPrecision(3)));
-}
-
 /**
- * Each jump of a leg's closes inside its window: a close over UNEXPLAINED_JUMP
- * times the one before it or under its fraction. "SOXS falls 18.4× on Tue 26
- * May with no split recorded that day", or on a split's own day, "the day of
- * its 1-for-20 reverse split, unadjusted".
+ * Describe recorded splits separately from breaks in the served bars. A split record alone cannot tell
+ * which bars are on which basis. Withhold returns only for the legs whose windows cross a break.
+ * Null split history is unavailable or not yet read, not a successful empty result.
  */
-function legJumps(
-  label: string,
-  points: ReadonlyArray<{ date: Date; value: number | null }>,
-  window: { baseDay: string; endDay: string },
-  splits: readonly SplitAction[],
-  currentYear: number,
-): string[] {
-  const jumps: string[] = [];
-  let previous: number | null = null;
-  for (const point of points) {
-    const value = point.value;
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
-    const day = point.date.toISOString().slice(0, 10);
-    const ratio = previous === null ? 1 : value / previous;
-    previous = value;
-    if (day <= window.baseDay || day > window.endDay || (ratio <= UNEXPLAINED_JUMP && ratio >= 1 / UNEXPLAINED_JUMP)) continue;
-    const split = splits.find((entry) => entry.date.slice(0, 10) === day);
-    const terms = split ? splitTerms(split) : null;
-    jumps.push(`${label} ${ratio < 1 ? "falls" : "rises"} ${jumpFactorText(ratio)}× on ${periodDayText(day, currentYear)}${
-      terms ? `, the day of its ${terms} split, unadjusted` : " with no split recorded that day"}`);
-  }
-  return jumps;
-}
-
-/**
- * The splits a comparison's returns run across, by leg: one that took effect
- * after a leg's base close and by its end (its `PriceComparison.legs` days).
- * The closes compared are split-adjusted, so a fund that reverse-split twice
- * reads its return, not its share price: "Splits in range: SOXS 1-for-20
- * reverse on Thu 5 Mar and 1-for-10 reverse on Wed 15 Jul; returns are
- * split-adjusted." That is said only when no leg's closes jump inside its
- * window (legJumps): a jump is named instead, a split or not, and the returns
- * across it called unreliable. Null when no leg has a split or a jump.
- */
-export function comparisonSplitNotice(
-  comparison: Pick<PriceComparison, "legs">,
-  legs: ReadonlyArray<{ id: string; label: string; splits: readonly SplitAction[]; points?: ReadonlyArray<{ date: Date; value: number | null }> }>,
+export function comparisonSplitAssessment(
+  comparison: Pick<PriceComparison, "legs" | "sourceBounds" | typeof closedPartialDays>,
+  legs: ReadonlyArray<{ id: string; label: string; splits: readonly SplitAction[] | null; series?: ResolvedSeries }>,
   now = Date.now(),
-): string | null {
+): { notice: string | null; dropped: NonNullable<PriceComparison["dropped"]> } {
   const currentYear = new Date(now).getUTCFullYear();
   const named: string[] = [];
-  const jumps: string[] = [];
-  for (const { id, label, splits, points } of legs) {
+  const dropped: NonNullable<PriceComparison["dropped"]> = [];
+  for (const { id, label, splits, series } of legs) {
     const window = comparison.legs?.[id];
     if (!window) continue;
-    const inside = splits
+    const recordedSplits = splits ?? [];
+    const inside = recordedSplits
       .filter((split) => /^\d{4}-\d{2}-\d{2}/.test(split.date) && split.date.slice(0, 10) > window.baseDay && split.date.slice(0, 10) <= window.endDay)
       .sort((left, right) => left.date.localeCompare(right.date))
       .flatMap((split) => {
@@ -281,12 +265,30 @@ export function comparisonSplitNotice(
         return terms ? [`${terms} on ${periodDayText(split.date, currentYear)}`] : [];
       });
     if (inside.length) named.push(`${label} ${listLabels(inside)}`);
-    if (points) jumps.push(...legJumps(label, points, window, splits, currentYear));
+    const bounds = comparison.sourceBounds?.[id];
+    if (!series || !bounds) continue;
+    const bars = eligibleComparisonSeries(series, comparison).points.flatMap((point) => {
+      const time = point.date.getTime();
+      return time >= bounds.start && time <= bounds.end ? [{ date: observationDate(time, series),
+        close: point.close ?? point.value, high: point.high, low: point.low }] : [];
+    });
+    const breaks = priceBasisBreaks(bars, recordedSplits, { interval: series.historyResolution, venue: legVenue(series),
+      includeUnrecorded: true, includeUnrecordedRange: splits === null });
+    if (breaks.length) {
+      const period = series.historyResolution === "1mo" ? "monthly" : series.historyResolution === "1wk" ? "weekly" : null;
+      const descriptions = breaks.map(({ day, ratio, kind, split }) => {
+        const move = kind === "close" ? `close ${ratio < 1 ? "falls" : "rises"}` : "high/low range is";
+        const evidence = split ? `near the ${periodDayText(split.date.slice(0, 10), currentYear)} split`
+          : splits === null ? "with split history unavailable" : "with no split recorded nearby";
+        return `${move} ${priceBasisFactor(ratio)}× ${period ? `in the ${period} bar dated` : "on"} ${periodDayText(day, currentYear)} ${evidence}`;
+      });
+      dropped.push({ seriesId: id, label, reason: `${descriptions.join("; ")}. A consistent price basis cannot be verified` });
+    }
   }
   const splitsLine = named.length ? `Splits in range: ${named.join("; ")}` : null;
-  if (!jumps.length) return splitsLine && `${splitsLine}; returns are split-adjusted.`;
-  const jumpsLine = `${jumps.join("; ")}, so the returns across ${jumps.length === 1 ? "it" : "them"} are unreliable.`;
-  return splitsLine ? `${splitsLine}. ${jumpsLine}` : jumpsLine;
+  const notice = dropped.length ? [splitsLine && `${splitsLine}.`, ...dropped.map(({ label, reason }) => `${label}: ${reason}; returns withheld.`)]
+    .filter(Boolean).join(" ") : splitsLine && `${splitsLine}; returns are split-adjusted.`;
+  return { notice, dropped };
 }
 
 /**
@@ -350,29 +352,40 @@ export function resolvePriceComparison(
     const source = spec.series.find((entry) => entry.id === id)?.source;
     return source?.kind === "security" ? source.instrument.symbol : id;
   };
+  const requestedLegs = seriesIds.map((id) => {
+    const entry = byId.get(id);
+    const source = spec.series.find((series) => series.id === id)?.source;
+    return { id, label: symbolOf(id), entry, venue: legVenue(entry) ?? (source?.kind === "security" ? source.instrument.exchange : undefined) };
+  });
   // A leg not loaded yet (a seed from cached history) has not failed: nothing compares until it is.
-  const basis = comparisonBasis(spec, seriesIds.map((id) => ({ label: symbolOf(id), entry: byId.get(id) })));
+  const basisLegs = seriesIds.map((id) => ({ label: symbolOf(id), entry: byId.get(id) }));
+  const basis = [comparisonBasis(spec, basisLegs), ...basisLegs.flatMap(({ label, entry }) =>
+    entry?.returnRollNote ? [`${label}: ${entry.returnRollNote}.`] : [])].join(" ");
   const unavailable = `${basis} Comparison unavailable: need two shared dates and a nonzero baseline.`;
   if (seriesIds.some((id) => !byId.has(id))) return { seriesIds, start: null, end: null, notice: unavailable };
   const dropped: NonNullable<PriceComparison["dropped"]> = [];
   const reported = new Set<string>();
   const legs: ComparedLeg[] = [];
+  const rejected = new Map<string, ReadonlySet<string>>();
   // Intraday bars compare by the bar of the chart's size they open in: a fund's 13:30 bar and a coin's 13:00 bar are
   // one hourly bar, so the fund's last bar of the day (19:30, closing at 20:00) meets the coin's bar closing then.
   const bucketMs = calendarBars ? null : intradayBucketMs(resolution, seriesIds.map((id) => byId.get(id)!));
-  for (const id of seriesIds) {
-    const entry = byId.get(id)!;
+  for (const { id, label, entry: loaded, venue } of requestedLegs) {
+    const entry = loaded!;
     const inWindow = priceObservationWindowFilter(entry, bounds, resolution, dateWindow);
+    const rejectedDays = closedPartialComparisonDays(entry, resolution, label, now, venue);
+    if (rejectedDays.size) rejected.set(id, rejectedDays);
     const points = new Map<string, TimeSeriesPoint>();
     const window = new Set<string>();
     for (const point of entry.points) {
       const time = point.date.getTime();
       if (!Number.isFinite(time) || scalarPointValue(point) === null) continue;
       const key = calendarBars ? observationDate(time, entry) : String(bucketMs ? Math.floor(time / bucketMs) * bucketMs : time);
+      if (point.partial && rejectedDays.has(key)) continue;
       points.set(key, point);
       if (inWindow(time)) window.add(key);
     }
-    const leg = { id, label: symbolOf(id), entry, keys: [...points.keys()].sort(order), points, window: [...window].sort(order) };
+    const leg = { id, label, entry, keys: [...points.keys()].sort(order), points, window: [...window].sort(order) };
     if (leg.window.length) legs.push(leg);
     else if (entry.warning?.trim()) {
       // A leg that failed to load: the chart's errors already say why.
@@ -387,20 +400,42 @@ export function resolvePriceComparison(
   const sessionDay = (key: string) => (barPeriod ? barLastSession(key, barPeriod, venue, now) : null) ?? key;
   const dayOf = (leg: ComparedLeg, key: string) => calendarBars ? key : observationDate(Number(key), leg.entry);
   const preset = options.preset ?? null;
-  const period = !dateWindow && isReturnPeriod(preset) ? preset : null;
+  const period = dateWindow?.returnPeriod ?? (!dateWindow && isReturnPeriod(preset) ? preset : null);
   const shared = (keys: (leg: ComparedLeg) => readonly string[]) => {
     const sets = legs.map((leg) => new Set(keys(leg)));
     return legs.length ? keys(legs[0]!).filter((key) => sets.every((set) => set.has(key))) : [];
   };
   const sharedWindow = shared((leg) => leg.window);
-  const isForming = (leg: ComparedLeg, key: string): boolean => calendarBars && !options.closedEnds?.has(leg.id)
+  const isForming = (leg: ComparedLeg, key: string): boolean => calendarBars
+    && !options.sessionCloseSamples?.get(leg.id)?.closes.has(leg.points.get(key)!)
     && (leg.points.get(key)?.partial === true || isIntradayDailyBar(sessionDay(key), legVenue(leg.entry), now));
+  const samplingVenue = options.sampleCoinClose ? legs.map((leg) => sessionVenueOf(leg.entry)).find(Boolean) : null;
+  const comparableEnd = (key: string) => {
+    const forming = legs.filter((leg) => isForming(leg, key));
+    return forming.length === 0 || forming.length === legs.length || (!!samplingVenue
+      && (regularSessionCloseOn(samplingVenue, key) ?? Infinity) <= now
+      && forming.every((leg) => isRoundTheClockLeg(leg.entry)));
+  };
   const sharedEnd = resolution === "1d"
-    ? sharedWindow.findLast((key) => legs.every((leg) => isForming(leg, key) === isForming(legs[0]!, key)))
+    ? sharedWindow.findLast(comparableEnd)
     : sharedWindow.at(-1);
+  const intendedEnd = dateWindow && /^\d{4}-\d{2}-\d{2}$/.test(dateWindow.end)
+    ? Math.min(now, Date.parse(`${dateWindow.end}T23:59:59.999Z`)) : preset ? now : null;
+  const requestedClose = resolution === "1d" && intendedEnd !== null ? requestedLegs.flatMap(({ id, label, venue, entry }) => {
+      if (!isDailyCashLeg(resolution, venue, label, entry)) return [];
+      const closed = latestRegularSessionClose(venue, intendedEnd);
+      const leg = legs.find((candidate) => candidate.id === id);
+      if (!closed || (dateWindow && closed.date < dateWindow.start.slice(0, 10)) || (leg && sharedEnd && sharedEnd >= closed.date)) return [];
+      const at = regularSessionCloseOn(venue, closed.date);
+      if (at === null) return [];
+      const reason = leg?.window.includes(closed.date) ? "daily comparison unavailable"
+        : rejected.get(id)?.has(closed.date) ? "daily close incomplete" : "daily close unavailable";
+      return [`${label} ${closed.date} ${new Date(at).toISOString().slice(11, 16)} UTC: ${reason}.`];
+    }) : [];
+  const incompleteSessions = requestedClose.length ? `${requestedClose.join(" ")} Try 1h bars (--chart-resolution 1h).` : undefined;
   // Authored dates (`--from 2026-10-19`) measure from the close before the first date, as RETURN does: the last
   // date the legs share before it. Weekly and monthly bars keep the bar the window starts in.
-  const authoredFrom = !preset && dateWindow && /^\d{4}-\d{2}-\d{2}$/.test(dateWindow.start) && (resolution === "1d" || !calendarBars)
+  const authoredFrom = !preset && !period && dateWindow && /^\d{4}-\d{2}-\d{2}$/.test(dateWindow.start) && (resolution === "1d" || !calendarBars)
     ? dateWindow.start : null;
   const firstInWindow = authoredFrom ? legs.map((leg) => leg.window[0]!).sort(order)[0] : undefined;
   const authoredBase = authoredFrom && firstInWindow !== undefined
@@ -408,7 +443,8 @@ export function resolvePriceComparison(
       && legs.every((leg) => nonzero(leg, key))).at(-1)
     : undefined;
   const sharedStart = authoredBase ?? sharedWindow.find((key) => legs.every((leg) => nonzero(leg, key)));
-  const anchor = period && sharedEnd !== undefined ? (calendarBars ? sessionDay(sharedEnd) : dayOf(legs[0]!, sharedEnd)) : null;
+  const anchor = dateWindow?.returnPeriod ? dateWindow.end
+    : period && sharedEnd !== undefined ? (calendarBars ? sessionDay(sharedEnd) : dayOf(legs[0]!, sharedEnd)) : null;
   const baseDay = anchor && period ? periodBaseDay(anchor, period) : null;
   const closeDay = (leg: ComparedLeg, key: string) => calendarBars && resolution !== "1d" ? barCloseDay(key, resolution, legVenue(leg.entry)) : key;
   // Intraday bars share their times, so their base is the last bar the legs share on or before the base day.
@@ -443,12 +479,17 @@ export function resolvePriceComparison(
     const notice = apart
       ? `${basis} Comparison unavailable: ${listLabels(legs.map((leg) => leg.label))} share no ${bucketMs ? `${barLabel(bucketMs)} ` : ""}bar times in this range; daily bars (1D) compare them.`
       : unavailable;
-    return { seriesIds, start: null, end: null, notice, ...(dropped.length ? { dropped } : {}) };
+    return { seriesIds, start: null, end: null, notice: [notice, incompleteSessions].filter(Boolean).join(" "),
+      ...(rejected.size ? { [closedPartialDays]: rejected } : {}),
+      ...(incompleteSessions ? { incompleteSessions } : {}), ...(dropped.length ? { dropped } : {}) };
   }
   const sourceBounds = Object.fromEntries(compared.map(({ leg, start, end }) => [leg.id, {
     start: leg.points.get(start)!.date.getTime(),
     end: leg.points.get(end)!.date.getTime(),
   }]));
+  for (const [id, sample] of options.sessionCloseSamples ?? []) {
+    if (sourceBounds[id]?.start !== sample.start || sourceBounds[id]?.end !== sample.end) return null;
+  }
   const currentYear = new Date(now).getUTCFullYear();
   const legDays = Object.fromEntries(compared.map(({ leg, start, end }) => {
     const endDay = calendarBars ? sessionDay(end) : dayOf(leg, end);
@@ -463,7 +504,7 @@ export function resolvePriceComparison(
         : `${periodDayText(legDays[leg.id]!.endDay, currentYear)} close` })));
       // A coin beside a listing that closes each day says when it is measured: at that close, or at 00:00 UTC.
       const timing = priceComparisonCloseTimes({ legs: legDays }, compared.map(({ leg }) => leg.entry),
-        new Map(compared.map(({ leg }) => [leg.id, leg.label])), options.atSessionClose);
+        new Map(compared.map(({ leg }) => [leg.id, leg.label])), new Set(options.sessionCloseSamples?.keys()));
       return `From ${from} to ${to}; ${timing ?? "market session times may differ"}.`;
     })()
     : baseDay && sharedBase !== undefined
@@ -476,9 +517,16 @@ export function resolvePriceComparison(
     alignment: calendarBars ? "session-date" : "timestamp",
     sourceBounds,
     legs: legDays,
+    ...(rejected.size ? { [closedPartialDays]: rejected } : {}),
     ...(dropped.length ? { dropped } : {}),
-    notice: `${basis} ${span}${droppedText}`,
+    ...(incompleteSessions ? { incompleteSessions } : {}),
+    notice: [`${basis} ${span}${droppedText}`, incompleteSessions].filter(Boolean).join(" "),
   };
+}
+
+export function eligibleComparisonSeries(series: ResolvedSeries, comparison: Pick<PriceComparison, typeof closedPartialDays> | null): ResolvedSeries {
+  const rejected = comparison?.[closedPartialDays]?.get(series.id);
+  return rejected ? { ...series, points: series.points.filter((point) => !point.partial || !rejected.has(observationDate(point.date.getTime(), series))) } : series;
 }
 
 /** Whether a comparison's newest point is the session still trading on any leg. */
@@ -514,10 +562,11 @@ export function bufferPriceComparison(
   view: { start: number | null; end: number | null },
 ): ResolvedSeries {
   if (!comparison?.seriesIds.includes(series.id)) return series;
+  if (comparison.dropped?.some((entry) => entry.seriesId === series.id)) return { ...series, points: [] };
   return {
     ...series,
     latestChangePercent: undefined,
-    points: comparedBufferPoints(series.points, priceComparisonBoundsForSeries(series, comparison)!, view),
+    points: comparedBufferPoints(eligibleComparisonSeries(series, comparison).points, priceComparisonBoundsForSeries(series, comparison)!, view),
   };
 }
 
@@ -529,7 +578,7 @@ export function clipPriceComparison(series: ResolvedSeries, comparison: PriceCom
     ...series,
     // The legend must describe the compared endpoint, not a newer one-leg quote.
     latestChangePercent: undefined,
-    points: start === null || end === null ? [] : series.points.filter((point) => (
+    points: start === null || end === null ? [] : eligibleComparisonSeries(series, comparison).points.filter((point) => (
       point.date.getTime() >= start && point.date.getTime() <= end
     )),
   };

@@ -26,11 +26,7 @@ const FX_MAX_AGE_DAYS = 7;
 const isDay = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value))
   && new Date(value).toISOString().slice(0, 10) === value;
 
-/**
- * Completed daily closes of the pair as USD per unit, today's still-trading
- * bar left out. A malformed row, two different closes on one date, or more
- * rows than asked for rejects the whole history rather than a part of it.
- */
+/** Completed daily closes of the pair as USD per unit, today's still-trading bar left out. */
 export function dailyFxCloses(
   response: CloudMarketResponse<CloudPricePointPayload[]>,
   leg: FxLeg,
@@ -60,9 +56,8 @@ export function dailyFxCloses(
 }
 
 /**
- * The last completed close on or before `date` (YYYY-MM-DD), looking back at
- * most a week so a weekend or holiday finds the close before it but a gap in
- * the history is not bridged.
+ * The last completed close on or before `date` (YYYY-MM-DD), looking back at most a week so a weekend
+ * or holiday finds the close before it but a gap in the history is not bridged.
  */
 export function fxCloseOnOrBefore(fx: FxCloses, date: string): { date: string; rate: number } | null {
   const end = Date.parse(`${(date < fx.asOf ? date : fx.asOf)}T00:00:00Z`);
@@ -70,6 +65,20 @@ export function fxCloseOnOrBefore(fx: FxCloses, date: string): { date: string; r
     const day = new Date(end - back * DAY_MS).toISOString().slice(0, 10);
     const rate = fx.closes.get(day);
     if (rate != null) return { date: day, rate };
+  }
+  return null;
+}
+
+export function crossFxCloseOnOrBefore(
+  histories: ReadonlyMap<string, FxCloses>, from: string, to: string, date: string,
+): { date: string; rate: number } | null {
+  if (from === to || !isDay(date)) return null;
+  const end = Date.parse(date);
+  for (let back = 0; back <= FX_MAX_AGE_DAYS; back++) {
+    const day = isoDay(end - back * DAY_MS);
+    const fromRate = from === "USD" ? 1 : histories.get(from)?.closes.get(day);
+    const toRate = to === "USD" ? 1 : histories.get(to)?.closes.get(day);
+    if (fromRate && toRate) return { date: day, rate: fromRate / toRate };
   }
   return null;
 }
@@ -158,11 +167,23 @@ export async function readFxCloseOnDate(
   return { reading: best && copied ? { ...best, copiedClose: copied } : best, served };
 }
 
+/** The most bars one history request may ask for; the service refuses a larger `outputsize`. */
+const FX_HISTORY_MAX_ROWS = 10_000;
+/**
+ * Calendar days one request covers: every day of it a row, for a source that
+ * also dates weekends, with room to spare under `FX_HISTORY_MAX_ROWS`.
+ */
+const FX_HISTORY_WINDOW_DAYS = FX_HISTORY_MAX_ROWS - 10;
+
 /**
  * The completed daily closes of a currency's USD pair (`dailyFxLeg`) from a
  * week before `since` (YYYY-MM-DD) to today, read by `dailyFxCloses`, so the
- * first day finds the close before it. Throws `FxHistoryError` when the pair
- * has no usable history, and a plain error for a code that is no currency.
+ * first day finds the close before it. A span longer than one request may
+ * ask for (MSFT's bars since 1986) is read a window at a time, newest first,
+ * until the pair's own history begins: the closes before it, older than the
+ * pair, are none, and the bars they would price are left without one. Throws
+ * `FxHistoryError` when the pair has no usable history or an older window
+ * fails, and a plain error for a code that is no currency.
  */
 export async function loadDailyFxCloses(
   currency: string,
@@ -173,10 +194,61 @@ export async function loadDailyFxCloses(
   const leg = dailyFxLeg(currency);
   if (!leg) throw new Error(`${currency} is not a currency with daily FX closes`);
   const start = Math.min(Date.parse(`${since}T00:00:00Z`), now.getTime()) - FX_MAX_AGE_DAYS * DAY_MS;
-  // A trading week has five closes; seven a week leaves room for a source that also dates weekends.
-  const rows = Math.ceil((now.getTime() - start) / DAY_MS) + 4;
-  const response = await client.getCloudHistory(leg.instrument.symbol, leg.instrument.exchange ?? "", {
-    interval: "1day", startDate: isoDay(start), endDate: isoDay(now.getTime()), outputsize: rows,
-  });
-  return dailyFxCloses(response, leg, now, Math.max(rows, 1500));
+  const read = (from: number, to: number) => {
+    // A trading week has five closes; seven a week leaves room for a source that also dates weekends.
+    const rows = Math.min(FX_HISTORY_MAX_ROWS, Math.ceil((to - from) / DAY_MS) + 4);
+    return client.getCloudHistory(leg.instrument.symbol, leg.instrument.exchange ?? "", {
+      interval: "1day", startDate: isoDay(from), endDate: isoDay(to), outputsize: rows,
+    }).then((response) => ({ response, rows }));
+  };
+  const firstFrom = Math.max(start, now.getTime() - FX_HISTORY_WINDOW_DAYS * DAY_MS);
+  const newest = await read(firstFrom, now.getTime());
+  const fx = dailyFxCloses(newest.response, leg, now, Math.max(newest.rows, 1500));
+  const closes = new Map(fx.closes);
+  let windowStart = firstFrom;
+  let first = fx.first;
+  // A pair whose closes begin well inside the window has none before it to read.
+  while (windowStart > start && Date.parse(`${first}T00:00:00Z`) - windowStart <= FX_MAX_AGE_DAYS * DAY_MS) {
+    const to = windowStart - DAY_MS;
+    const from = Math.max(start, to - FX_HISTORY_WINDOW_DAYS * DAY_MS);
+    const { response, rows } = await read(from, to);
+    // Nothing that far back: the pair's history begins after this window.
+    if (response.status === "empty" || response.status === "unsupported") break;
+    const older = olderFxCloses(response, leg, rows, isoDay(to));
+    if (older.size === 0) break;
+    for (const [date, rate] of older) {
+      const previous = closes.get(date);
+      if (previous != null && previous !== rate) throw new FxHistoryError("unavailable");
+      closes.set(date, rate);
+    }
+    first = [...older.keys()].sort()[0]!;
+    windowStart = from;
+  }
+  return { ...fx, closes, first };
+}
+
+/**
+ * The closes of one window before the newest, as `dailyFxCloses` reads them:
+ * a failed answer, a malformed row or two different closes on one date
+ * reject the whole history. A window wholly in the past is never stale.
+ */
+function olderFxCloses(
+  response: CloudMarketResponse<CloudPricePointPayload[]>,
+  leg: FxLeg,
+  maxRows: number,
+  lastDay: string,
+): Map<string, number> {
+  if (response.status !== "success" || !Array.isArray(response.data) || response.data.length > maxRows) throw new FxHistoryError("unavailable");
+  const closes = new Map<string, number>();
+  for (const row of response.data) {
+    if (!row || typeof row.date !== "string" || !Number.isFinite(Date.parse(row.date)) || !isDay(row.date.slice(0, 10))
+      || !Number.isFinite(row.close) || row.close <= 0) throw new FxHistoryError("unavailable");
+    const date = new Date(row.date).toISOString().slice(0, 10);
+    if (date > lastDay || row.closeCopied === true) continue;
+    const rate = leg.invert ? 1 / row.close : row.close;
+    const previous = closes.get(date);
+    if (previous != null && previous !== rate) throw new FxHistoryError("unavailable");
+    closes.set(date, rate);
+  }
+  return closes;
 }

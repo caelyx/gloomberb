@@ -2,8 +2,9 @@ import { readFile } from "fs/promises";
 import { fstatSync } from "fs";
 import { splitSymbolArgLines, splitSymbolWords, stripStrayEdges, symbolInputKey, uniqueSymbols } from "./symbol-args";
 import { foldTypedText } from "../utils/typed-text";
-import { hasDecimalCommas, isFigure, isJunkCell, isNumberCell, isSheetErrorCell, protectFigureCommas, restoreFigureCommas } from "./symbol-cells";
-import { endsInLegalForm, readTerminalListingCode, unknownBloombergMarket, unreadBloombergCode } from "../tickers/terminal-codes";
+import { hasDecimalCommas, isDateCell, isFigure, isJunkCell, isNumberCell, isSheetErrorCell, protectFigureCommas, restoreFigureCommas } from "./symbol-cells";
+import { endsInLegalForm, readNearMissListing, readTerminalListingCode, unknownBloombergMarket, unreadBloombergCode } from "../tickers/terminal-codes";
+import { errorMessage } from "../utils/errors";
 
 /** Header cells that name a spreadsheet's symbol column, compared without case, spaces or punctuation. */
 const SYMBOL_HEADERS = new Set(["symbol", "symbols", "ticker", "tickers", "code", "stockcode", "securitycode", "instrument"]);
@@ -39,11 +40,7 @@ function closingQuote(text: string, index: number): number {
   return -1;
 }
 
-/**
- * The records of a text: its lines, except that a quoted cell (RFC 4180)
- * may hold a line break. A quote mark opens a cell only at the start of
- * one and when a mark closes it, so a stray one never swallows the lines after it.
- */
+/** Splits text into RFC-4180-like records while ignoring unclosed stray quotes. */
 function splitRecords(text: string): string[] {
   const records: string[] = [];
   let start = 0;
@@ -61,13 +58,7 @@ function splitRecords(text: string): string[] {
   return records;
 }
 
-/**
- * The separator of one line: a tab, else a semicolon, else a comma that
- * splits cells, not one inside a figure (`ED 2.582,52` is split by its space,
- * `CNX;1.899,21` by its semicolon). Null for a line split by spaces. A
- * separator at either end is a stray (`UPST;`), named when the cell is read.
- * `decimalCommas` says whether a comma between plain digits is a decimal one.
- */
+/** Detects per-line delimiter (`\t` > `;` > `,`), ignoring commas inside numbers and edge strays. */
 function lineDelimiter(record: string, decimalCommas: boolean): string | null {
   const bare = protectFigureCommas(record, decimalCommas).replace(/^[\s,;]+|[\s,;]+$/g, "").replace(/"(?:[^"]|"")*"/g, "");
   return ["\t", ";", ","].find((delimiter) => bare.includes(delimiter)) ?? null;
@@ -106,16 +97,7 @@ function splitCells(record: string, delimiter: string, decimalCommas: boolean): 
   return cells.map((value) => restoreFigureCommas(value).trim());
 }
 
-/**
- * The cells of each line, each line split by its own separator
- * (`lineDelimiter`), as a list pasted from several sheets mixes them. A line
- * with no separator in a list whose other lines have one is one cell (a
- * company's name), unless a figure follows its first word (`ED 2.582,52`).
- * A comma between plain digits is a decimal comma on a line with another
- * separator, or under a header split by tabs or semicolons; otherwise it
- * splits the line (`0700,25` is a code and a weight). `delimited` says
- * whether any line had a separator.
- */
+/** Parses records line-by-line, handling mixed delimiters and decimal commas. */
 function readRecords(text: string): { records: string[][]; delimited: boolean } {
   const kept = splitRecords(text).filter((record) => record.replace(/[\s,;"']/g, ""));
   const sheetDecimals = headerSplitsOnTabsOrSemicolons(kept[0]);
@@ -124,7 +106,9 @@ function readRecords(text: string): { records: string[][]; delimited: boolean } 
     const delimiter = lineDelimiter(record, decimalCommas);
     return delimiter
       ? { cells: splitCells(record, delimiter, decimalCommas), delimited: true }
-      : { cells: record.trim().split(/\s+/), delimited: false };
+      : isTerminalCodeCell(record.trim())
+        ? { cells: [record.trim()], delimited: false }
+        : { cells: record.trim().split(/\s+/), delimited: false };
   });
   const delimited = lines.some((line) => line.delimited);
   const records = lines.map(({ cells, delimited: own }) => (
@@ -146,34 +130,20 @@ function looksLikeSymbol(cell: string): boolean {
   return SYMBOL_TOKEN.test(cell) && !isNumberCell(cell);
 }
 
-/**
- * A cell that is a terminal's code for one listing, spaces and all: `CZR US
- * Equity`, `1128 HK Equity`, `VOD LN`. A company's name before its legal form
- * (`SAP SE`, `SIEMENS AG`) is a name, though SE and AG are market codes too.
- */
+/** True for multi-word terminal codes (`CZR US Equity`, `VOD LN`, `vow3 de`), excluding legal-form names (`SAP SE`). */
 function isTerminalCodeCell(cell: string): boolean {
   return /\s/.test(cell.trim()) && !endsInLegalForm(cell)
-    && (readTerminalListingCode(cell) != null || unknownBloombergMarket(cell) != null || unreadBloombergCode(cell) != null);
+    && (readTerminalListingCode(cell) != null || unknownBloombergMarket(cell) != null || unreadBloombergCode(cell) != null || readNearMissListing(cell) != null);
 }
 
-/** A numeric exchange code as a grid holds one (`2007`, `0700`, `600519`): Hong Kong, Tokyo, Shanghai. Shorter is a quantity. */
 const NUMERIC_CODE = /^\d{4,6}$/;
-
-/** What a sheet holds beside its symbols that reads like one: a rating, a side, a flag. */
 const VALUE_WORD = /^(?:buy|sell|hold|long|short|neutral|overweight|underweight|outperform|underperform|yes|no|true|false|none|total)$/i;
 
-/** A cell a grid of symbols can hold: a symbol, never a rating or a side (`HOLD`, `BUY`). */
 function isGridSymbol(cell: string): boolean {
   return looksLikeSymbol(cell) && !VALUE_WORD.test(cell.trim());
 }
 
-/**
- * The columns after the first that hold a symbol with a letter in it (or a
- * terminal's code), and nothing that is a value: a whole number there is a
- * numeric exchange code among tickers (`2007` beside `AAL`), not a value
- * beside its symbol, whose column holds numbers alone (`ED 2582`) or values
- * (`HOLD`, `100`).
- */
+/** Non-first column indices containing ticker/terminal-code cells and no value/figure cells. */
 function symbolColumns(rows: readonly string[][]): Set<number> {
   const columns = new Set<number>();
   const values = new Set<number>();
@@ -188,57 +158,75 @@ function symbolColumns(rows: readonly string[][]): Set<number> {
   return columns;
 }
 
-/**
- * A cell of symbols split by spaces in a list split by commas (`0700.hk
- * 9988.HK`, `USDJPY=X USDCHF=X`): every word carries a listing's mark (a dot,
- * a caret, `=`, `:` or a digit), which a company's name (`Apple Inc`) does not.
- */
+/** Multi-word cell where every token carries listing syntax (`.`, `^`, `=`, `:`, or digits). */
 function isSymbolWords(cell: string): boolean {
   const words = cell.trim().split(/\s+/);
   return words.length > 1 && words.every((word) => isGridSymbol(word) && /[.^=:\d]/.test(word));
 }
 
-/** A grid of numeric exchange codes alone, two or more to a row (`0700  9988`): every cell is a listing. */
 function numericCodeGrid(rows: readonly string[][]): boolean {
   return rows.some((cells) => cells.filter(Boolean).length > 1)
     && rows.every((cells) => cells.every((cell) => !cell || NUMERIC_CODE.test(cell.trim())));
 }
 
-/** How many cells a table's ignored-cells note names before it counts the rest. */
+const NUMERIC_LISTING = /^\d{4,6}(?:[.:][A-Za-z]{1,6})?$/;
+
+/** True when all cells on a line are symbols/codes (numeric codes beside tickers allowed only if `codes`). */
+function isSymbolsLine(cells: readonly string[], codes: boolean): boolean {
+  const code = (cell: string) => NUMERIC_CODE.test(cell.trim());
+  if (!codes && cells.some(code) && cells.some((cell) => !code(cell) && !isJunkCell(cell))) return false;
+  return cells.every((cell) => isJunkCell(cell) || isTerminalCodeCell(cell) || isSymbolWords(cell)
+    || (isGridSymbol(cell) && (!isFigure(cell) || code(cell))));
+}
+
+/** True for mixed single-entry lines (e.g. company names) alongside multi-symbol lines. */
+function isRaggedList(rows: readonly string[][]): boolean {
+  const lines = rows.map((cells) => cells.filter(Boolean));
+  const codes = lines.some((cells) => cells.length === 1 && NUMERIC_LISTING.test(cells[0]!.trim()));
+  return lines.some((cells) => cells.length > 1) && lines.every((cells) => cells.length <= 1 || isSymbolsLine(cells, codes));
+}
+
+const LIST_LINES_PER_STRAY_FIGURE = 10;
+
+/** Strips rare stray figures (<= 1 per 10 symbol lines) so pasted lists are not misclassified as tables. */
+function withoutStrayFigures(rows: readonly string[][]): string[][] | null {
+  const codes = rows.some((cells) => cells.filter(Boolean).length === 1 && NUMERIC_LISTING.test(cells.find(Boolean)!.trim()));
+  const figure = (cell: string) => isFigure(cell) && !(codes && NUMERIC_CODE.test(cell.trim()));
+  let strays = 0, lists = 0;
+  const kept = rows.map((cells) => {
+    const filled = cells.filter(Boolean);
+    if (filled.length < 2) return cells;
+    const symbols = filled.filter((cell) => !figure(cell));
+    if (symbols.length === filled.length) {
+      lists += 1;
+      return cells;
+    }
+    if (symbols.length === 0 || !isSymbolsLine(symbols, codes)) return null;
+    strays += 1;
+    return symbols;
+  });
+  if (strays === 0 || kept.some((cells) => cells === null) || strays * LIST_LINES_PER_STRAY_FIGURE > lists) return null;
+  return kept as string[][];
+}
+
 const IGNORED_PREVIEW = 8;
 
-/** What a file or piped text holds: its symbols in order, and the cells of a table read by one column that were left out. */
 interface SymbolText {
   symbols: string[];
-  /** Cells beside the symbol column of a table with no header, in reading order; empty for a list or a CSV with a header. */
   ignored: string[];
-  /**
-   * The symbols are a list's entries, each a line or a cell of a list split
-   * by semicolons or commas, and are read as typed entries are
-   * (`readNameEntries`): one with spaces is a company's name (`Altria
-   * Group`), or symbols written on one line (`AAPL MSFT`).
-   */
+  /** Entries may contain multi-word company names or space-separated symbols. */
   entries?: true;
-  /** A first row read as a header in words no header list knows (`Hisse,Adet,Maliyet`), skipped and named. */
+  /** Every populated cell is a list entry, rather than a column in a table. */
+  tokens?: true;
+  /** Unrecognized non-English header row that was skipped. */
   header?: string[];
-  /** Each symbol is a line of the text, whole: a list of one entry a line, as a sheet's column pastes. */
+  /** Each entry came from a full line (one entry per line). */
   lines?: true;
 }
 
-/** Words a sheet writes where a value is missing, beside the marks isJunkCell knows (`N/A`, `-`, `—`). */
 const MISSING_WORD = /^(?:na|nan|none|null|nil)$/i;
 
-/**
- * Whether the first row of a delimited table is a header in any language:
- * every cell of it a word, none a figure, over columns that turn from a word
- * there to a number on every later row that fills them (`Hisse,Adet,Maliyet`
- * over `THYAO,100,280`): two such columns, or one with no column of words
- * beside it. A row of symbols with a rating or a name beside it (`AAPL,BUY`),
- * or a grid with a numeric code in it (`AAL,czr us equity,UAL` over
- * `DAL,2007,ULCC`), is no header. A mark for a missing value (`n/a`, `-`,
- * `—`, `NA`) is a data row's, never a column's name: a first row with one is
- * no header, and one on a later row leaves its column's numbers numbers.
- */
+/** Detects an unrecognized header row whose non-first columns are all-word headers above all-numeric data. */
 function isWordHeader(records: readonly string[][]): boolean {
   const [first, ...rest] = records;
   if (!first || first.length < 2 || rest.length === 0) return false;
@@ -258,25 +246,8 @@ function isWordHeader(records: readonly string[][]): boolean {
 }
 
 /**
- * The symbols in a file or piped text, in order. Each line is split by its
- * own separator (`readRecords`): a tab, a semicolon, a comma that is not a
- * decimal comma, or spaces. A figure (`2.582,52`, `1,899.21`, `12%`) is never
- * a symbol, and a bare whole number beside a symbol is a value: such a cell
- * makes the list a table. A spreadsheet export reads from the column its
- * header names (Symbol, Ticker, Code), else from its Name or Company column,
- * as `entries`. Without a header, every cell is a symbol unless some column
- * after the first holds a name, a price or a weight: that table is read by
- * its first column, and the cells beside it are returned as `ignored` so the
- * command can name them. A list split by commas, spaces or newlines gives
- * every entry, even when a line of it is ragged or carries a stray separator
- * (`"BIMAS ,"`); a cell that names nothing (`N/A`, `$$$`) does not make it a
- * table, and is refused by the lookup. A list of lines gives each line whole,
- * and a list of names split by semicolons or commas (one line, or one name a
- * line) each cell, as `entries`: a line with spaces is a company's name
- * (`Altria Group`) or symbols on one line, which reading the entries tells
- * apart. Names beside other text (`Apple Inc,Technology`) are a table read by
- * its first column, its names as `entries`. A byte order mark, Windows line
- * ends, blank lines and lines starting with # or // are ignored.
+ * Extracts symbols/entries from pasted text, CSV/TSV tables (by Symbol/Name header, inferred header,
+ * or first column), symbol grids, or ragged lists; strips BOM/comments and records ignored table cells.
  */
 export function parseSymbolText(text: string): SymbolText {
   const normalized = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
@@ -300,20 +271,31 @@ export function parseSymbolText(text: string): SymbolText {
   // Lines split by spaces alone are entries, unless figures sit beside the symbols.
   if (!delimited && !figures) return { symbols: records.map((cells) => cells.join(" ")), ignored: [], entries: true, lines: true };
   // A grid of symbols: a terminal's code is one cell (`CZR US Equity`), and so is a numeric code among tickers (`2007`).
-  const codes = symbolColumns(cleaned);
-  const grid = numericCodeGrid(cleaned) || cleaned.every((cells) => cells.every((cell, index) => (
-    !cell || isJunkCell(cell) || isTerminalCodeCell(cell) || isSymbolWords(cell)
-    || (isGridSymbol(cell) && (index === 0 || !isFigure(cell) || (NUMERIC_CODE.test(cell) && codes.has(index))))
-  )));
+  const isGrid = (rows: readonly string[][]) => {
+    const codes = symbolColumns(rows);
+    return numericCodeGrid(rows) || rows.every((cells) => cells.every((cell, index) => (
+      !cell || isJunkCell(cell) || isTerminalCodeCell(cell) || isSymbolWords(cell)
+      || (isGridSymbol(cell) && (index === 0 || !isFigure(cell) || (NUMERIC_CODE.test(cell) && codes.has(index))))
+    )));
+  };
   // A file of lines split by commas or spaces reads as the same list typed would (`lmt, NOC ,` then `^HSI, 0700.hk 9988.HK`):
   // a cell of words is read as a typed entry is, so its symbols split.
   const spaced = cleaned.some((cells) => cells.some((cell) => !isTerminalCodeCell(cell) && isSymbolWords(cell)));
-  if (grid) return { symbols: records.flat().filter(Boolean), ignored: [], ...spaced ? { entries: true as const } : {} };
+  const asGrid = { symbols: records.flat().filter(Boolean), ignored: [], tokens: true as const, ...spaced ? { entries: true as const } : {} };
+  // A ragged list (lines of symbols beside a line holding a company's name) is a list, read as typed entries are.
+  const asRagged = { symbols: records.flat().filter(Boolean), ignored: [], entries: true as const, tokens: true as const };
+  if (isGrid(cleaned)) return asGrid;
+  if (isRaggedList(cleaned)) return asRagged;
+  // A stray figure on a line of a long list (a price pasted beside the last symbols) is a cell named as no symbol, not a
+  // table's column: read by its first column, the list would lose every symbol beside it.
+  const unstrayed = withoutStrayFigures(cleaned);
+  if (unstrayed && isGrid(unstrayed)) return asGrid;
+  if (unstrayed && isRaggedList(unstrayed)) return asRagged;
   // Names split by semicolons or commas, with no figures: one pasted line, or one name a line with a separator left
   // on it, is a list. A name beside a sector or any other text is a table, read by its first column below.
   const names = cleaned.some((cells) => /\s/.test(cells[0] ?? ""));
   if (!figures && (records.length === 1 || (names && cleaned.every((cells) => cells.filter(Boolean).length <= 1)))) {
-    return { symbols: records.flat().filter(Boolean), ignored: [], entries: true };
+    return { symbols: records.flat().filter(Boolean), ignored: [], entries: true, tokens: true };
   }
   return {
     symbols: records.map((cells) => cells[0] ?? "").filter(Boolean),
@@ -323,11 +305,6 @@ export function parseSymbolText(text: string): SymbolText {
   };
 }
 
-/**
- * Cells named in a note, once each in the order first read, a repeated one
- * with its count (`2.582,52 (3 times)`), the rest counted. Split by semicolons
- * when one of them has a comma of its own (`2.582,52; 1.899,21`).
- */
 function listCells(cells: readonly string[]): string {
   const counts = new Map<string, number>();
   for (const cell of cells) counts.set(cell, (counts.get(cell) ?? 0) + 1);
@@ -337,42 +314,25 @@ function listCells(cells: readonly string[]): string {
   return `${named.join(distinct.some(([cell]) => cell.includes(",")) ? "; " : ", ")}${more > 0 ? ` and ${more} more` : ""}`;
 }
 
-/** "the cell", "the 3 number cells": number when every one is a figure. */
 function cellsNoun(cells: readonly string[]): string {
   const kind = cells.every(isFigure) ? "number cell" : "cell";
   return cells.length === 1 ? `the ${kind}` : `the ${cells.length} ${kind}s`;
 }
 
-/**
- * The note a table read by its first column gets, naming what was left out:
- * `Read the first column as symbols; ignored the 4 cells beside it: Apple
- * Inc., 336.64, Microsoft, 535.07.` Long tables name the first few and count
- * the rest. Null when nothing was ignored.
- */
 function ignoredCellsNote(ignored: readonly string[]): string | null {
   if (ignored.length === 0) return null;
   return `Read the first column as symbols; ignored ${cellsNoun(ignored)} beside it: ${listCells(ignored)}.`;
 }
 
-/**
- * The one note for the numbers read where a symbol goes, typed beside a
- * symbol (`ED 2.582,52`) or on a line of their own: `Ignored 3 numbers, not
- * symbols: 2.582,52; 1.899,21; 3.594,10.`
- */
 function ignoredNumbersNote(numbers: readonly string[]): string | null {
   if (numbers.length === 0) return null;
+  const dates = numbers.filter(isDateCell).length;
   return numbers.length === 1
-    ? `Ignored ${numbers[0]}, a number, not a symbol.`
-    : `Ignored ${numbers.length} numbers, not symbols: ${listCells(numbers)}.`;
+    ? `Ignored ${numbers[0]}, a ${dates ? "date" : "number"}, not a symbol.`
+    : `Ignored ${numbers.length} ${dates === numbers.length ? "dates" : dates ? "numbers and dates" : "numbers"}, not symbols: ${listCells(numbers)}.`;
 }
 
-/**
- * The entries of one line of what was typed, with the figures beside its
- * symbols moved to `beside`: a number (`2.582,52`) on a line that has a
- * symbol, and a bare whole number after a symbol when only figures follow it
- * (`ED 2582`, `AAPL 150`). A bare whole number among symbols, or alone, is a
- * code (`amd 2222 pltr`, `7203`).
- */
+/** Moves trailing numeric figures beside a symbol into `beside` (keeps numeric codes like `2222` among symbols). */
 function withoutFigures(words: readonly string[], beside: string[]): string[] {
   const symbolAt = words.findIndex((word) => !isFigure(word) && !isJunkCell(word));
   if (symbolAt < 0) return [...words];
@@ -382,13 +342,7 @@ function withoutFigures(words: readonly string[], beside: string[]): string[] {
   return words.filter((word, index) => !value(word, index));
 }
 
-/**
- * The entries of typed arguments (`splitSymbolArgs`), without the figures
- * beside their symbols (`withoutFigures`), which go to `beside`. An entry with
- * spaces (`ED 2.582,52` between semicolons) loses its figures the same way.
- */
 function typedEntries(args: readonly string[], beside: string[]): string[] {
-  // An argument of words is one entry, read as a list's line is: `"Beyond Meat"` is a company, `"GME AMC"` two symbols.
   return args.flatMap((arg) => splitSymbolArgLines(arg, { phrases: true }).flatMap((line) => withoutFigures(line, beside)
     .map((entry) => withoutFigures(entry.split(" "), beside).join(" "))
     .filter(Boolean)));
@@ -406,23 +360,12 @@ function stdinIsPiped(): boolean {
 }
 
 export interface SymbolListSource {
-  /** The arguments after the list name, symbols and `-` for standard input. */
   args: readonly string[];
-  /** `--file <path>`. */
   file?: string;
-  /** Reads standard input; injected so tests never block on it. */
   readStdin?: () => Promise<string>;
-  /** Whether standard input was piped in, so a command given no symbols reads it. */
   stdinPiped?: boolean;
-  /**
-   * Reads the typed entries (`splitSymbolArgs`) as symbols, such as
-   * `readNameEntries`, which keeps a company's name whole, and then the
-   * entries of each list a file or standard input holds. Called first for
-   * what was typed, even when that is nothing. Without it every entry is its
-   * words, each a symbol.
-   */
   readEntries?: (entries: string[]) => Promise<string[]>;
-  /** Given, gets each line of the file and standard input as typed (`TypedForm`), for a command whose rows name them. */
+  readEntryGroups?: (entries: string[]) => Promise<string[][]>;
   typedForms?: TypedForm[];
 }
 
@@ -433,35 +376,25 @@ export class SymbolListError extends Error {
   }
 }
 
-/**
- * The symbols a command was given: as arguments, from `--file`, and from
- * standard input when an argument is `-` or nothing else was given and input
- * is piped in. This is the one reader of `watchlist add`, `portfolio add`,
- * `quote`, `compare` and the command bar's pasted list. Repeats are dropped. A
- * separator stuck to a symbol in a file, or left on the end of what was typed
- * (`UPST;`), is dropped with the quote marks around it, and the cells beside
- * the symbols of a table read by its first column, or the figures typed beside
- * a symbol, are left out; `notes` names each so the command can say so, the
- * numbers in one line: a number (`2.582,52`, `1,899.21`, `12%`) is never a
- * symbol, beside one or on its own. An entry that names nothing (`N/A`, `$$$`,
- * `--`) stays in `symbols`, for the lookup to refuse without asking anything
- * (`notASymbolError`) and the command to name.
- */
+/** Reads deduplicated symbols from CLI args, `--file`, and stdin (`-` or piped), returning notes for stripped/ignored cells. */
 export async function readSymbolList(source: SymbolListSource): Promise<{ symbols: string[]; repeated: number; notes: string[] }> {
   const readStdin = source.readStdin ?? (() => Bun.stdin.text());
   const wantsStdin = source.args.includes("-") || source.file === "-";
   const typedArgs = source.args.filter((arg) => arg !== "-");
   const figures: string[] = [];
   const entries = typedEntries(typedArgs, figures);
-  const readEntries = (read: string[]) => source.readEntries ? source.readEntries(read) : Promise.resolve(splitSymbolWords(read));
-  const typed = source.readEntries ? await source.readEntries(entries) : splitSymbolWords(entries);
+  const readGroups = source.readEntryGroups;
+  const readEntries = async (read: string[]) => readGroups ? (await readGroups(read)).flat()
+    : source.readEntries ? source.readEntries(read) : splitSymbolWords(read);
+  const typed = await readEntries(entries);
   const collected = [...typed];
   // A separator left on the end of what was typed: `UPST;`, or a list that ends in a comma.
   const strays = new Set<string>(stripStrayEdges(typedArgs.join(" ")).notes);
   const ignored: string[] = [];
   const headers: string[] = [];
   const typedForms = source.typedForms ?? [];
-  const addCells = async ({ symbols, ignored: beside, entries: whole, header }: SymbolText) => {
+  const lineEntry = (line: string) => stripStrayEdges(foldTypedText(line)).text.replace(/\s+/g, " ");
+  const addCells = async ({ symbols, ignored: beside, entries: whole, header, lines }: SymbolText) => {
     if (header) headers.push(`Skipped the first row as a header: ${listCells(header)}.`);
     const cells = symbols.map((cell) => {
       const cleaned = stripStrayEdges(cell);
@@ -469,8 +402,44 @@ export async function readSymbolList(source: SymbolListSource): Promise<{ symbol
       return cleaned.text;
     }).filter(Boolean);
     // A list's lines and names are read as typed entries are: `Altria Group` stays one company.
-    collected.push(...whole ? await readEntries(cells) : cells);
+    const groups = whole && lines && readGroups ? await readGroups(cells) : null;
+    collected.push(...groups ? groups.flat() : whole ? await readEntries(cells) : cells);
     ignored.push(...beside);
+    return groups && new Map(cells.map((cell, index) => [lineEntry(cell), groups[index]]));
+  };
+  const addText = async (text: string) => {
+    const folded = foldTypedText(text);
+    const parsed = parseSymbolText(folded);
+    const before = collected.length;
+    const readings = await addCells(parsed);
+    if (!parsed.tokens) {
+      for (const form of typedLines(text, !!parsed.lines)) {
+        const entries = readings?.get(lineEntry(form.typed));
+        if (!entries || entries.length < 2) {
+          typedForms.push(form);
+          continue;
+        }
+        const words = splitSymbolWords([form.typed]);
+        entries.forEach((entry, index) => typedForms.push({
+          typed: words.length === entries.length ? words[index]! : entry,
+          key: symbolInputKey(entry), ownRow: true,
+        }));
+      }
+      return;
+    }
+    const raw = text === folded ? parsed : parseSymbolText(text);
+    const typed = raw.tokens && raw.symbols.length === parsed.symbols.length ? raw.symbols : parsed.symbols;
+    const keys = new Set(collected.slice(before).map(symbolInputKey));
+    for (const cell of typed) {
+      const input = stripStrayEdges(cell).text;
+      const key = symbolInputKey(foldTypedText(input).replace(/\s+/g, " "));
+      const words = input.split(/\s+/);
+      if (!keys.has(key) && words.length > 1 && words.every((word) => keys.has(symbolInputKey(foldTypedText(word))))) {
+        for (const word of words) typedForms.push({ typed: word, key: symbolInputKey(foldTypedText(word)), ownRow: true });
+      } else if (input) {
+        typedForms.push({ typed: input, key, ownRow: true });
+      }
+    }
   };
   if (source.file != null && source.file !== "-") {
     if (!source.file.trim() || source.file.startsWith("--")) throw new SymbolListError("--file needs a path, such as --file symbols.csv.");
@@ -479,17 +448,12 @@ export async function readSymbolList(source: SymbolListSource): Promise<{ symbol
       text = await readFile(source.file, "utf-8");
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      throw new SymbolListError(code === "ENOENT" ? `No file at ${source.file}.` : `Could not read ${source.file}: ${error instanceof Error ? error.message : String(error)}`);
+      throw new SymbolListError(code === "ENOENT" ? `No file at ${source.file}.` : `Could not read ${source.file}: ${errorMessage(error)}`);
     }
-    const parsed = parseSymbolText(foldTypedText(text));
-    typedForms.push(...typedLines(text, !!parsed.lines));
-    await addCells(parsed);
+    await addText(text);
   }
   if (wantsStdin || (typed.length === 0 && source.file == null && (source.stdinPiped ?? stdinIsPiped()))) {
-    const text = await readStdin();
-    const parsed = parseSymbolText(foldTypedText(text));
-    typedForms.push(...typedLines(text, !!parsed.lines));
-    await addCells(parsed);
+    await addText(await readStdin());
   }
   // A number where a symbol goes (a line of prices, a typed 1.899) is left out with those typed beside a symbol.
   const numbers = [...figures, ...collected.filter(isNumberCell)];
@@ -497,24 +461,15 @@ export async function readSymbolList(source: SymbolListSource): Promise<{ symbol
   return { ...uniqueSymbols(collected.filter((symbol) => !isNumberCell(symbol))), notes: [...headers, ...strays, ...notes] };
 }
 
-/** A line of a list as typed, before full-width letters and case were folded, and the entry it reads as. */
+/** Original input line/cell before folding, paired with its normalized `symbolInputKey`. */
 export interface TypedForm {
   typed: string;
-  /** The entry the line reads as, its repeats' key (`symbolInputKey`): `ＵＳＤＪＰＹ` and `usdjpy` are both `USDJPY`'s. */
   key: string;
-  /**
-   * A line of a list of one entry a line, which has a row whatever it reads as, so the rows line up with the
-   * sheet's: a blank one (`typed` empty), or one no entry was read from (`N/A`, a number).
-   */
+  /** Keeps its own output row (even if blank, `N/A`, or numeric) to stay aligned with 1-per-line sheets. */
   ownRow?: true;
 }
 
-/**
- * Each line of a list's text that is one entry, as typed and in order, an exact repeat too, with the key of the entry
- * it reads as: so a command can give every line its row and say which line of a sheet each row is, where several
- * were read as one entry. In a list of one entry a line (`everyLine`), every line up to the last that holds
- * anything is one, a blank line too; a comment (`# held since 2019`) is none.
- */
+/** Collects original typed lines (excluding `#`/`//` comments) so outputs can preserve input ordering and blanks. */
 function typedLines(text: string, everyLine: boolean): TypedForm[] {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim());
   const last = lines.findLastIndex(Boolean);

@@ -2,12 +2,11 @@ import { join } from "path";
 import type { PluginManager, PluginOperationResult } from "./marketplace/store";
 import { getPluginsDir, loadExternalPlugin } from "./loader";
 import type { PluginTarget } from "../types/plugin";
+import { errorMessage } from "../utils/errors";
 
 /**
- * The plugin manager for a process that can run git and bun: the terminal,
- * and the desktop's Bun side on behalf of its view. Wraps the installer so
- * the marketplace and `gloom install` do exactly the same thing, and
- * turns its failures into results the pane can show next to the row.
+ * The plugin manager for a process that can run git and bun: the terminal, and the desktop's Bun side
+ * on behalf of its view.
  */
 
 /** A manager that can run git, so it always answers `remoteHeads`. */
@@ -36,14 +35,14 @@ export function createNodePluginManager(target: PluginTarget, hooks: NodePluginM
         ...(peers?.length ? { peers } : {}),
       };
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      return { ok: false, error: errorMessage(error) };
     }
   }
 
   return {
     // Through the registry, like `gloom install`: a plugin that builds on
     // another brings it along instead of failing to load without it.
-    install: (repo, pin) => attempt(async () => (await installer()).installListedPlugin(repo, { quiet: true, ...(pin ? { pin } : {}) })),
+    install: (repo, pin, options) => attempt(async () => (await installer()).installListedPlugin(repo, { quiet: true, pin, reviewed: options?.reviewed })),
     update: (directory, pin) => attempt(async () => (await installer()).updatePlugin(directory, { quiet: true, pin })),
     remove: (directory) => attempt(async () => {
       await (await installer()).removePlugin(directory, { quiet: true });

@@ -1,8 +1,9 @@
-import { appendFileSync } from "fs";
-import { mkdir } from "fs/promises";
+import { mkdir, rename } from "fs/promises";
 import { join } from "path";
+import type { PaneInstanceConfig } from "../../src/types/config";
+import { createMarketBatchReplay } from "./market-batch-replay";
 import { testAppEnv } from "../test-app-env";
-import { evaluate, sleep, type Cdp } from "./browser";
+import { evaluate, frames, sleep, waitFor, type Cdp } from "./browser";
 
 /**
  * The real web build in headless Chrome, signed out, for the sweeps that open
@@ -63,7 +64,7 @@ const NOT_KEPT: Answer = { status: 503, type: "text/plain", bytes: new TextEncod
  * it: the kept answer is the one that server gives. The other parameters
  * keep their order and encoding, so the label is the one the client wrote.
  */
-export function unversionedRead(label: string): string | null {
+function unversionedRead(label: string): string | null {
   const end = label.indexOf("\n");
   const line = end < 0 ? label : label.slice(0, end);
   const query = line.indexOf("?");
@@ -74,7 +75,8 @@ export function unversionedRead(label: string): string | null {
   return `${line.slice(0, query)}${kept.length ? `?${kept.join("&")}` : ""}${end < 0 ? "" : label.slice(end)}`;
 }
 
-export function createReplay(dir: string, { offline = false }: { offline?: boolean } = {}): Replay {
+export function createReplay(dir: string, { offline = false, stableMarketBatches = false }: { offline?: boolean; stableMarketBatches?: boolean } = {}): Replay {
+  const marketBatch = offline && stableMarketBatches ? createMarketBatchReplay(dir) : null;
   /** The text of every answer served this run: a cut string found here arrived cut, the page did not cut it. */
   const served = new Set<string>();
   const remember = (answer: Answer): Answer => {
@@ -83,6 +85,8 @@ export function createReplay(dir: string, { offline = false }: { offline?: boole
   };
   return {
     async read(label, load) {
+      const batch = await marketBatch?.(label);
+      if (batch) return remember(batch);
       const kept = async (key: string): Promise<Answer | null> => {
         const file = join(dir, keyOf(key));
         if (!await Bun.file(`${file}.json`).exists()) return null;
@@ -99,8 +103,9 @@ export function createReplay(dir: string, { offline = false }: { offline?: boole
       const fresh = remember(await load().catch((error) => ({ status: 502, type: "text/plain", bytes: new TextEncoder().encode(String(error)) })));
       if (fresh.status < 500 && fresh.status !== 429) {
         await mkdir(dir, { recursive: true });
-        await Bun.write(`${file}.body`, fresh.bytes);
-        await Bun.write(`${file}.json`, JSON.stringify({ status: fresh.status, type: fresh.type, label }));
+        // Whole files or none: another page or process may read the same answer while this one keeps it.
+        await writeWhole(`${file}.body`, fresh.bytes);
+        await writeWhole(`${file}.json`, JSON.stringify({ status: fresh.status, type: fresh.type, label }));
       }
       return fresh;
     },
@@ -124,6 +129,12 @@ export function createReplay(dir: string, { offline = false }: { offline?: boole
       return ms;
     },
   };
+}
+
+async function writeWhole(path: string, data: string | Uint8Array): Promise<void> {
+  const partial = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.partial`;
+  await Bun.write(partial, data);
+  await rename(partial, path);
 }
 
 /**
@@ -195,85 +206,8 @@ export function serveWebApp(dist: string, replay: Replay, { socket }: { socket?:
   return { url: `http://127.0.0.1:${server.port}/`, stop: () => server.stop(true) };
 }
 
-/**
- * The page's live socket joined to Gloom Cloud's, signed out, as the web app
- * has it: quotes stream at the market's pace. With `record`, every frame
- * Gloom Cloud sends is kept there, one JSON line each with when it came, for
- * `replaySocket`.
- */
-export function liveSocket(record?: string): SocketStandIn {
-  const upstreams = new Map<PageSocket, { socket: WebSocket; pending: string[] }>();
-  return {
-    open(page) {
-      const socket = new WebSocket(`${UPSTREAM.replace(/^http/, "ws")}/cloud/ws`, { headers: { origin: "https://term.gloom.sh" } } as unknown as string[]);
-      const link = { socket, pending: [] as string[] };
-      upstreams.set(page, link);
-      socket.onopen = () => { for (const text of link.pending.splice(0)) socket.send(text); };
-      socket.onmessage = (event) => {
-        const text = String(event.data);
-        page.send(text);
-        if (record) appendFileSync(record, `${JSON.stringify({ t: Date.now(), frame: text })}\n`);
-      };
-      socket.onclose = () => page.close();
-    },
-    message(page, text) {
-      const link = upstreams.get(page);
-      if (!link) return;
-      if (link.socket.readyState === WebSocket.OPEN) link.socket.send(text);
-      else link.pending.push(text);
-    },
-    close(page) {
-      upstreams.get(page)?.socket.close();
-      upstreams.delete(page);
-    },
-  };
-}
-
-/**
- * Plays frames `liveSocket` kept to each page that connects, at the pace they
- * came, from the start and again once they run out: the market's flow, the
- * same for every checkout. A ping is answered.
- */
-export async function replaySocket(file: string): Promise<SocketStandIn> {
-  const kept = (await Bun.file(file).text()).trim().split("\n").map((line) => JSON.parse(line) as { t: number; frame: string });
-  const ready = kept.find((entry) => entry.frame.includes('"type":"ready"'));
-  const stream = kept.filter((entry) => /"type":"market\.quotes?"/.test(entry.frame));
-  if (!ready || stream.length === 0) throw new Error(`${file} has no ready frame or no quotes`);
-  const first = stream[0]!.t;
-  const span = stream[stream.length - 1]!.t - first + 1_000;
-  const timers = new Map<PageSocket, ReturnType<typeof setTimeout>>();
-  return {
-    open(page) {
-      page.send(ready.frame);
-      const began = performance.now();
-      let index = 0;
-      let loop = 0;
-      const next = () => {
-        const entry = stream[index]!;
-        timers.set(page, setTimeout(() => {
-          page.send(entry.frame);
-          index += 1;
-          if (index === stream.length) {
-            index = 0;
-            loop += 1;
-          }
-          next();
-        }, Math.max(0, began + loop * span + entry.t - first - performance.now())));
-      };
-      next();
-    },
-    message(page, text) {
-      if (text.includes('"type":"ping"')) page.send(JSON.stringify({ type: "pong" }));
-    },
-    close(page) {
-      clearTimeout(timers.get(page));
-      timers.delete(page);
-    },
-  };
-}
-
 /** Reads the web app makes straight from another site (the release feed) go through the same replay. */
-export async function routeDirectReads(cdp: Cdp, replay: Replay): Promise<void> {
+export async function routeDirectReads(cdp: Cdp, replay: Pick<Replay, "read">): Promise<void> {
   await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "https://*" }] });
   cdp.on("Fetch.requestPaused", async (event: any) => {
     const { requestId, request } = event;
@@ -285,7 +219,8 @@ export async function routeDirectReads(cdp: Cdp, replay: Replay): Promise<void> 
       await cdp.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }).catch(() => {});
       return;
     }
-    const answer = await replay.read(`DIRECT ${request.url}`, () => upstream(request.url, { headers: { accept: request.headers?.Accept ?? "*/*" } }));
+    const answer = await replay.read(`DIRECT ${request.url}`, () => upstream(request.url, { headers: { accept: request.headers?.Accept ?? "*/*" } }))
+      .catch(() => NOT_KEPT);
     await cdp.send("Fetch.fulfillRequest", {
       requestId,
       responseCode: answer.status,
@@ -302,12 +237,18 @@ interface SeedTicker { ticker: string; exchange: string; currency: string; name:
 export interface SeedOptions {
   theme?: string;
   onboardingComplete?: boolean;
+  /** Use the recording instant for numerical valuation, without freezing timers or animation frames. */
+  fixedClock?: boolean;
+  /** Connections measures the replay, not the recorded upstream service's latency. Use an instantaneous replay clock there. */
+  instantaneousReplay?: boolean;
+  /** Clear the saved market-data database as well as local storage before an independent picture. */
+  freshResources?: boolean;
   /** The tickers the workspace holds instead of the starter watchlist; each is on the default watchlist unless it says. */
   tickers?: SeedTicker[];
 }
 
 /** A fresh workspace each load: one layout, onboarding done, usage and crash reports off, and the sweep's clock. */
-export function seedScript(layout: object, clockMs: number, focused?: string, options: SeedOptions = {}): string {
+function seedScript(layout: object, clockMs: number, focused?: string, options: SeedOptions = {}): string {
   const config = {
     layouts: [{ name: "Sweep", layout, ...(focused ? { focusedPaneId: focused } : {}) }],
     activeLayoutIndex: 0,
@@ -317,9 +258,9 @@ export function seedScript(layout: object, clockMs: number, focused?: string, op
     ...(options.theme ? { theme: options.theme } : {}),
   };
   return `(() => {
-  const RealDate = Date, startedAt = RealDate.now(), now = () => ${clockMs} + (RealDate.now() - startedAt);
+  const RealDate = Date, startedAt = RealDate.now(), now = () => ${clockMs}${options.fixedClock ? "" : " + (RealDate.now() - startedAt)"};
   globalThis.Date = class extends RealDate { constructor(...args) { if (args.length === 0) super(now()); else super(...args); } static now() { return now(); } };
-})();
+})();${options.instantaneousReplay ? "\nperformance.now = () => 0;" : ""}
 localStorage.clear(); localStorage.setItem("gloomberb.web.config.v1", ${JSON.stringify(JSON.stringify(config))});${
   options.tickers ? ` localStorage.setItem("gloomberb.web.tickers.v1", ${JSON.stringify(JSON.stringify(seededTickers(options.tickers)))});` : ""}`;
 }
@@ -332,6 +273,12 @@ function seededTickers(tickers: SeedTicker[]): Record<string, object> {
 }
 
 export async function loadLayout(cdp: Cdp, url: string, replay: Replay, layout: object, focused?: string, options?: SeedOptions): Promise<void> {
+  if (options?.freshResources) {
+    const blank = cdp.once("Page.loadEventFired");
+    await cdp.send("Page.navigate", { url: "about:blank" });
+    await blank;
+    await cdp.send("Storage.clearDataForOrigin", { origin: new URL(url).origin, storageTypes: "indexeddb" });
+  }
   const { identifier } = await cdp.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", { source: seedScript(layout, await replay.clock(), focused, options) });
   const loaded = cdp.once("Page.loadEventFired", 60_000);
   await cdp.send("Page.navigate", { url });
@@ -339,14 +286,65 @@ export async function loadLayout(cdp: Cdp, url: string, replay: Replay, layout: 
   await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
 }
 
-/** Until nothing in `scope` has changed for `quietMs`, at most `maxMs`. */
-export async function settle(cdp: Cdp, scope: string, quietMs = 800, maxMs = 9_000): Promise<void> {
-  await evaluate(cdp, `(() => { window.__changed = performance.now(); window.__settle?.disconnect(); const root = document.querySelector(${JSON.stringify(scope)}) ?? document.body; window.__settle = new MutationObserver(() => { window.__changed = performance.now(); }); window.__settle.observe(root, { subtree: true, childList: true, attributes: true, characterData: true }); })()`);
-  const until = Date.now() + maxMs;
-  while (Date.now() < until) {
-    await sleep(200);
-    if (await evaluate<number>(cdp, "performance.now() - window.__changed") >= quietMs) return;
-  }
+/** The shard a function belongs to: by its token, so adding a function moves no other. */
+export function shardOf(token: string, count: number): number {
+  return Number.parseInt(new Bun.CryptoHasher("sha1").update(token).digest("hex").slice(0, 8), 16) % count;
+}
+
+/**
+ * Until nothing in `scope` has changed for `quietMs`, at most `maxMs`.
+ * Waits `minFrames` animation frames first so React layout effects flush, then
+ * watches DOM mutations directly inside the page with a debounced timer to avoid
+ * polling overshoot and repeated CDP roundtrips. While a loading spinner is
+ * still visible inside `scope`, extends the quiet window to `loadingQuietMs` so
+ * short retry backoffs (e.g. offline 503 retries) finish rendering before the
+ * view is measured.
+ */
+export async function settle(
+  cdp: Cdp,
+  scope: string,
+  quietMs = 800,
+  maxMs = 9_000,
+  { minFrames = 2, loadingQuietMs = Math.max(quietMs, 1_200) }: { minFrames?: number; loadingQuietMs?: number } = {},
+): Promise<void> {
+  await evaluate(
+    cdp,
+    `new Promise((resolve) => {
+      let done = false;
+      let quietTimer = null;
+      let maxTimer = null;
+      let root = null;
+      const LOADING_SELECTOR = "[data-gloom-status=loading], [data-gloom-ui=spinner]";
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (quietTimer !== null) clearTimeout(quietTimer);
+        if (maxTimer !== null) clearTimeout(maxTimer);
+        window.__settle?.disconnect();
+        window.__settle = null;
+        resolve(true);
+      };
+      const arm = () => {
+        if (quietTimer !== null) clearTimeout(quietTimer);
+        const target = document.querySelector(${JSON.stringify(scope)}) ?? root ?? document.body;
+        const loading = !!target?.querySelector(LOADING_SELECTOR);
+        quietTimer = setTimeout(finish, loading ? ${loadingQuietMs} : ${quietMs});
+      };
+      const start = () => {
+        window.__settle?.disconnect();
+        root = document.querySelector(${JSON.stringify(scope)}) ?? document.body ?? document.documentElement;
+        window.__settle = new MutationObserver(() => { arm(); });
+        window.__settle.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+        maxTimer = setTimeout(finish, ${maxMs});
+        arm();
+      };
+      let left = ${Math.max(0, Math.floor(minFrames))};
+      const tick = () => (--left <= 0 ? start() : requestAnimationFrame(tick));
+      if (left <= 0) start();
+      else requestAnimationFrame(tick);
+    })`,
+    maxMs + 5_000,
+  );
 }
 
 export async function key(cdp: Cdp, keyName: string, code: string, keyCode: number, modifiers = 0, text?: string): Promise<void> {
@@ -355,15 +353,48 @@ export async function key(cdp: Cdp, keyName: string, code: string, keyCode: numb
 }
 
 /** Types `query` into the command bar (Ctrl+P) and runs it. */
-export async function runCommand(cdp: Cdp, query: string, { submit = true } = {}): Promise<void> {
+export async function runCommand(
+  cdp: Cdp,
+  query: string,
+  { submit = true, offline = false }: { submit?: boolean; offline?: boolean } = {},
+): Promise<void> {
   await key(cdp, "p", "KeyP", 80, 2);
-  await sleep(300);
+  await waitFor<boolean>(
+    cdp,
+    `(() => {
+      const panel = document.querySelector("[data-gloom-role=command-bar-panel]");
+      const active = document.activeElement;
+      return !!panel && !!active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
+    })()`,
+    offline ? 1_500 : 3_000,
+  );
   for (const char of query) await key(cdp, char, "", 0, 0, char);
-  await sleep(900);
+  if (query.length > 0) {
+    await waitFor<boolean>(
+      cdp,
+      `(() => {
+        const active = document.activeElement;
+        return !!active && "value" in active && active.value === ${JSON.stringify(query)};
+      })()`,
+      500,
+    );
+  }
+  if (offline) {
+    if (submit) {
+      await settle(cdp, "[data-gloom-role=command-bar-panel]", 80, 1_000);
+    } else {
+      // Allow command-bar search provider and theme preview debounces to settle before measuring open results.
+      await sleep(350);
+      await settle(cdp, "[data-gloom-role=command-bar-panel]", 150, 1_500);
+    }
+  } else {
+    await sleep(900);
+  }
   if (submit) await key(cdp, "Enter", "Enter", 13);
 }
 
-function argument(entry: CatalogEntry): string {
+/** What a function is opened on through the command bar: a company, two, or nothing. */
+export function argument(entry: CatalogEntry): string {
   // A function on one company that also takes several (INS: its placeholder is a ticker) is pictured on one.
   if (entry.argKind === "ticker" || entry.argPlaceholder === "ticker") return "AAPL";
   if (entry.argKind === "tickers" || entry.argKind === "symbol-list") return "AAPL,MSFT";
@@ -373,13 +404,41 @@ function argument(entry: CatalogEntry): string {
 const EMPTY_LAYOUT = { dockRoot: null, instances: [], floating: [], detached: [] };
 
 /** The pane a function opens through the command bar, as the app saves it. */
-export async function discover(cdp: Cdp, url: string, replay: Replay, entry: CatalogEntry): Promise<Record<string, unknown> | null> {
+export async function discover(
+  cdp: Cdp,
+  url: string,
+  replay: Replay,
+  entry: CatalogEntry,
+  { offline = false }: { offline?: boolean } = {},
+): Promise<Record<string, unknown> | null> {
   await loadLayout(cdp, url, replay, EMPTY_LAYOUT);
-  await sleep(800);
-  await runCommand(cdp, `${entry.token} ${argument(entry)}`.trim());
-  await sleep(1200);
+  await waitFor<boolean>(
+    cdp,
+    `!!document.querySelector("[data-gloom-role=header-command-prompt]")`,
+    offline ? 3_000 : 6_000,
+  );
+  await frames(cdp, 2);
+  await runCommand(cdp, `${entry.token} ${argument(entry)}`.trim(), { offline });
+  await waitFor<boolean>(
+    cdp,
+    `!!document.querySelector(${JSON.stringify(`[data-gloom-pane-id^="${entry.paneId}:"]`)}) || !!document.querySelector("[data-gloom-pane-id]")`,
+    offline ? 1_200 : 2_000,
+  );
+  if (offline) await frames(cdp, 2);
+  else await sleep(300);
   await evaluate(cdp, `window.dispatchEvent(new Event("pagehide"))`);
-  await sleep(300);
+  await waitFor<boolean>(
+    cdp,
+    `(() => {
+      try {
+        const config = JSON.parse(localStorage.getItem("gloomberb.web.config.v1") ?? "{}");
+        return (config.layouts?.[config.activeLayoutIndex ?? 0]?.layout?.instances?.length ?? 0) > 0;
+      } catch {
+        return false;
+      }
+    })()`,
+    offline ? 300 : 600,
+  );
   const config = JSON.parse(await evaluate<string>(cdp, `localStorage.getItem("gloomberb.web.config.v1")`) ?? "{}");
   const instances = (config.layouts?.[config.activeLayoutIndex ?? 0]?.layout?.instances ?? []) as Array<Record<string, unknown>>;
   const instance = instances.find((item) => item.paneId === entry.paneId) ?? instances[0];
@@ -389,13 +448,13 @@ export async function discover(cdp: Cdp, url: string, replay: Replay, entry: Cat
 }
 
 /** The instance a function's pane opens as when the command bar did not open one. */
-export function fallbackInstance(entry: CatalogEntry): Record<string, unknown> {
+export function fallbackInstance(entry: CatalogEntry) {
   return {
     instanceId: `${entry.paneId}:sweep`,
     paneId: entry.paneId,
     binding: argument(entry) ? { kind: "fixed", symbol: "AAPL" } : { kind: "none" },
     ...(entry.defaultSettings ? { settings: entry.defaultSettings } : {}),
-  };
+  } satisfies PaneInstanceConfig;
 }
 
 export async function shot(cdp: Cdp, scope: string | null, file: string, format: "jpeg" | "png" = "jpeg"): Promise<void> {

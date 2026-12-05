@@ -3,6 +3,8 @@ import type { CachePolicy } from "../types/persistence";
 import type { PluginPersistence } from "../types/plugin";
 import { CachedQuery, type CachedValue } from "./cached-query";
 import { isTransientFailure } from "../api-client/errors";
+import { markSavedCopy, stampRetrievedAt } from "./saved-copies";
+import { errorMessage } from "../utils/errors";
 
 export interface PluginCacheResult<T> {
   data: T;
@@ -11,6 +13,7 @@ export interface PluginCacheResult<T> {
   refreshError?: string;
   error?: unknown;
   source: "cache" | "network" | "stale-fallback";
+  fromEarlierRun?: true;
 }
 
 /**
@@ -57,6 +60,7 @@ export function createPluginCache<T, Stored = T>(options: {
       staleAt: record.stale ? Math.min(record.staleAt, Date.now() - 1) : record.staleAt,
       expiresAt: record.expiresAt,
       source: options.source,
+      ...(record.fallbackOnly ? { fallbackOnly: true } : {}),
     };
   };
   /**
@@ -103,9 +107,13 @@ export function createPluginCache<T, Stored = T>(options: {
       };
     },
     get(key: string, { allowExpired = false } = {}): PluginCacheResult<T> | null {
-      const cached = read(key, allowExpired) ?? queries.get(key)?.getSnapshot().result;
+      const current = queries.get(key)?.getSnapshot().result;
+      const cached = read(key, allowExpired) ?? current;
       if (!cached || (!allowExpired && cached.expiresAt <= Date.now())) return null;
-      return { data: cached.value, fetchedAt: cached.fetchedAt, stale: cached.staleAt <= Date.now(), source: "cache" };
+      return {
+        data: cached.value, fetchedAt: cached.fetchedAt, stale: cached.staleAt <= Date.now(), source: "cache",
+        ...(current?.responseSequence == null ? { fromEarlierRun: true } : {}),
+      };
     },
     async load(key: string, loader: () => Promise<T>, { force = false, replace = false } = {}): Promise<PluginCacheResult<T>> {
       const query = queryFor(key);
@@ -115,22 +123,27 @@ export function createPluginCache<T, Stored = T>(options: {
         const version = (versions.get(key) ?? 0) + 1;
         versions.set(key, version);
         const value = await loader();
-        const fetchedAt = Date.now();
+        let saved: ReturnType<PluginPersistence["setResource"]> | undefined;
         if (owner === generation && versions.get(key) === version) {
-          persistence?.setResource(options.kind, key, options.encode ? options.encode(value) : value, {
+          saved = persistence?.setResource(options.kind, key, options.encode ? options.encode(value) : value, {
             sourceKey: options.source, schemaVersion: options.schemaVersion ?? 1, cachePolicy: options.policy,
           });
         }
+        // The saved copy's own time, so the reply and a later read of the copy agree to the millisecond.
+        const fetchedAt = saved?.fetchedAt ?? Date.now();
         return { value, fetchedAt, staleAt: fetchedAt + options.policy.staleMs, expiresAt: fetchedAt + options.policy.expireMs, source: options.source };
       } });
       // A retained copy carries its refresh failure, whatever was thrown (an Error without a message included).
       const failed = "refreshError" in result;
       const error = result.refreshError;
-      return {
+      const answer: PluginCacheResult<T> = {
         data: result.value, fetchedAt: result.fetchedAt, stale: failed || result.staleAt <= Date.now(),
         source: failed ? "stale-fallback" : result === before ? "cache" : "network",
-        ...(failed ? { error, refreshError: error instanceof Error ? error.message : String(error) } : {}),
+        ...(failed ? { error, refreshError: errorMessage(error) } : {}),
       };
+      return failed && isTransientFailure(error)
+        ? markSavedCopy(answer, answer.fetchedAt, true)
+        : stampRetrievedAt(answer, answer.fetchedAt);
     },
   };
 }

@@ -15,20 +15,22 @@ async function usdClose(currency: string, date: string, client: FxHistoryClient)
 }
 
 /**
- * The financials with the close their EV bridge wants (balanceSheetRateWanted):
- * a balance sheet in another currency than the market cap, at our daily
- * closes on its date crossed through the dollar, dated by the older of the
- * two. As they were where no rate is wanted, or none was read within 2.5 s.
+ * The financials with the close their EV bridge wants (balanceSheetRateWanted): a balance sheet in
+ * another currency than the market cap, at our daily closes on its date crossed through the dollar, dated by the older of the two.
  */
 export async function withBalanceSheetRate<T extends TickerFinancials>(financials: T, client: FxHistoryClient = apiClient): Promise<T> {
   const wanted = balanceSheetRateWanted(financials);
   if (!wanted) return financials;
+  const rate = await loadBalanceSheetRate(wanted, client);
+  return rate ? { ...financials, balanceSheetRate: rate } : financials;
+}
+
+export function loadBalanceSheetRate(wanted: Omit<BalanceSheetRate, "rate" | "closeDate">, client: FxHistoryClient = apiClient): Promise<BalanceSheetRate | null> {
   const read = async (): Promise<BalanceSheetRate | null> => {
     const [from, to] = await Promise.all([usdClose(wanted.from, wanted.date, client), usdClose(wanted.to, wanted.date, client)]);
     if (!from || !to || !(from.rate > 0) || !(to.rate > 0)) return null;
     const closeDate = from.date < to.date ? from.date : to.date;
     return { ...wanted, rate: from.rate / to.rate, closeDate };
   };
-  const rate = await settleWithin(read(), BALANCE_SHEET_RATE_BUDGET_MS);
-  return rate ? { ...financials, balanceSheetRate: rate } : financials;
+  return settleWithin(read(), BALANCE_SHEET_RATE_BUDGET_MS);
 }

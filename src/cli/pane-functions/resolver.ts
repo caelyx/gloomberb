@@ -8,9 +8,9 @@ import type {
   PaneTemplateCreateOptions,
   PaneTemplateDef,
 } from "../../types/plugin";
-import { applyChartComposerCapabilityOptions } from "../../plugins/builtin/chart-composer/cli-options";
-import { parseChartSpec } from "../../plugins/builtin/chart-composer/chart-spec";
-import { CHART_COMPOSER_TEMPLATE_ID } from "../../plugins/builtin/chart-composer/catalog-inventory";
+import { applyChartComposerCapabilityOptions } from "../../plugins/builtin/equities/chart-composer/cli-options";
+import { parseChartSpec } from "../../plugins/builtin/equities/chart-composer/chart-spec";
+import { CHART_COMPOSER_TEMPLATE_ID } from "../../plugins/builtin/equities/chart-composer/catalog-inventory";
 import { normalizeTickerInput } from "../../tickers/search";
 import { slugifyName } from "../../utils/slugify";
 import { fredSeriesArgument } from "../../series/fred-argument";
@@ -20,13 +20,15 @@ import {
 import { uncoveredInstrumentKind, uncoveredInstrumentMessage, uncoveredInstrumentsMessage } from "../../tickers/instrument-coverage";
 import { uncoveredInstrumentCommand } from "../uncovered-instrument";
 import { listingAbroadVenue } from "../../utils/sec";
+import { parsePublicTickerKey } from "../../utils/exchanges";
+import { movedListing, movedListingNote } from "../../tickers/listing-fate";
 import { splitSymbolArgs, stripStrayEdges } from "../symbol-args";
 import { readNameEntries } from "../name-entries";
-import { bankFigurePointer, bankWordPointer } from "../known-gaps";
+import { appCommandStop, bankFigurePointer, bankWordPointer } from "../known-gaps";
 import { findCatalogSeries, type SeriesSource } from "../series-search";
 import type { PluginCodeCommands, PluginCodeStop } from "./plugin-code";
-import { readTerminalCodeArg } from "../../tickers/company-name-listing";
-import { unknownBloombergMarket, unreadBloombergCode } from "../../tickers/terminal-codes";
+import { findListingOfCompanyName, isCompanyNameInput, readTerminalCodeArg } from "../../tickers/company-name-listing";
+import { readNearMissListing, unknownBloombergMarket, unreadBloombergCode } from "../../tickers/terminal-codes";
 import { notATickerWords } from "../company-name-hint";
 import type { MarketContext } from "../types";
 import { shellWord } from "../../utils/shell-word";
@@ -257,7 +259,7 @@ export async function applyListingArgument(
   // "Elbit Systems" as ESLT:NASDAQ (Elbit Systems Ltd.); also ESLT:TASE."); one search finds no company for stops
   // before a report of dashes is drawn, as `quote` words a name that is no ticker.
   let named: CliListing | null = null;
-  if (takesOneTicker && /\s/.test(args.arg) && !await readTerminalCodeArg(context.dataProvider, args.arg)) {
+  if (takesOneTicker && /\s/.test(args.arg) && !readNearMissListing(args.arg) && !await readTerminalCodeArg(context.dataProvider, args.arg)) {
     // A line written as a code with a market no venue answers to ("AAPL GP") is refused as the resolver words it.
     // So is a code no symbol is read from ("GTJPY10Y Govt"), with what has it instead.
     if (unknownBloombergMarket(args.arg) || unreadBloombergCode(args.arg)) await resolveCliListing(args.arg, undefined, context);
@@ -267,7 +269,8 @@ export async function applyListingArgument(
   }
   const { exchange: _exchange, ...options } = args.options;
   // A list entry with spaces, or an argument of words, is a company's name search finds, or the symbols it holds.
-  const entered = takesOneTicker ? [args.arg] : await readNameEntries(splitSymbolArgs([args.arg], { phrases: true }), context.dataProvider);
+  const rawListArgs = !watchlist && args.quotedWords?.length ? args.quotedWords : [args.arg];
+  const entered = takesOneTicker ? [args.arg] : await readNameEntries(splitSymbolArgs(rawListArgs, { phrases: true }), context.dataProvider);
   if (entered.length === 0) return args;
   // A symbol the function reads as another (OPX's BTC is the coin, BTC-USD) is named in a note; --exchange keeps it as typed.
   const aliases = exchange ? [] : entered.map((raw) => headless?.symbolAlias?.(raw) ?? null);
@@ -276,9 +279,18 @@ export async function applyListingArgument(
   // A long list is a batch of tickers: its words cost no quote each to be read as companies' names, nor its codes
   // no source quotes to be read on their listings abroad.
   const companyWord = typed.length <= MAX_CHOICE_LOOKUPS;
-  let listings = named ? [named] : await Promise.all(typed.map((raw) => resolveCliListing(raw, exchange, context, {
-    ownExchangeWins: typed.length > 1, venueSuffix: true, companyWord, listingAbroad: companyWord,
-  })));
+  const optionCoverage = headless?.usListingsOnly === "Options data" || headless?.usListingsOnly?.startsWith("Implied volatility") === true;
+  const qualifyBareAbroad = optionCoverage || found.pane.id === "realized-vol" || found.pane.id === "options";
+  let listings = named ? [named] : await Promise.all(typed.map((raw): Promise<CliListing> => {
+    const series = !exchange && headless?.fredSeriesArgument ? fredSeriesArgument(raw) : null;
+    if (series) {
+      const symbol = `FRED:${series}`;
+      return Promise.resolve({ symbol, key: symbol, exchange: "", saved: null, request: { symbol, exchange: "" } });
+    }
+    return resolveCliListing(raw, exchange, context, {
+      ownExchangeWins: typed.length > 1, venueSuffix: true, companyWord, listingAbroad: companyWord || optionCoverage, qualifyBareAbroad,
+    });
+  }));
   // A separator stuck to the end of a pasted list (`UPST;`) is not part of a symbol; it is named.
   const notes: string[] = takesOneTicker ? [] : stripStrayEdges(args.arg).notes;
   notes.push(...aliases.flatMap((alias) => alias ? [alias.note] : []));
@@ -295,59 +307,53 @@ export async function applyListingArgument(
   }
   // What a list leaves out, and why, for an export's rows.
   const refused: Array<{ symbol: string; reason: string }> = [];
+  const excludeListings = (
+    items: ReadonlyArray<{ listing: CliListing; message: string; details?: string }>,
+    noteLines?: () => string[],
+  ) => {
+    if (items.length === 0) return;
+    const dropped = new Set(items.map((item) => item.listing));
+    listings = listings.filter((listing) => !dropped.has(listing));
+    if (listings.length === 0) {
+      const details = items.flatMap((item) => (item.details ? [item.details] : [])).join("\n");
+      throw new ListingArgError(items.map((item) => item.message).join("\n"), details || undefined);
+    }
+    notes.push(...(noteLines
+      ? noteLines()
+      : items.map((item) => [item.message, item.details?.replaceAll("\n", " ")].filter(Boolean).join(" "))));
+    refused.push(...items.map(({ listing, message }) => ({ symbol: listing.key, reason: message })));
+  };
   // A function with company data answers an index or an ETF with what it is and where its data is, before
   // any request: its source would only say "Unknown ticker" or come back empty. A list leaves it out.
   const covered = found.pane.instruments;
   if (covered?.length) {
     const outside = (await Promise.all(listings.map(async (listing) => {
       const instrument = await listingInstrument(listing, context);
-      return instrument && uncoveredInstrumentKind(covered, instrument.kind) ? { listing, instrument } : null;
+      return instrument && uncoveredInstrumentKind(covered, instrument.kind)
+        ? { listing, instrument, message: uncoveredInstrumentMessage(token, covered, instrument), details: `Try: ${uncoveredInstrumentCommand(instrument)}` }
+        : null;
     }))).filter((entry) => entry != null);
-    if (outside.length > 0) {
-      const answers = outside.map(({ instrument }) => ({
-        message: uncoveredInstrumentMessage(token, covered, instrument),
-        details: `Try: ${uncoveredInstrumentCommand(instrument)}`,
-      }));
-      listings = listings.filter((listing) => !outside.some((entry) => entry.listing === listing));
-      if (listings.length === 0) {
-        throw new ListingArgError(answers.map((answer) => answer.message).join("\n"), answers.map((answer) => answer.details).join("\n"));
-      }
-      // Several are said in one line (a portfolio's futures and funds), each one's own command left out.
-      notes.push(...outside.length > 1
-        ? [uncoveredInstrumentsMessage(token, covered, outside.map(({ instrument }) => instrument))]
-        : answers.map((answer) => `${answer.message} ${answer.details}`));
-      refused.push(...outside.map(({ listing }, index) => ({ symbol: listing.key, reason: answers[index]!.message })));
-    }
+    // Several are said in one line (a portfolio's futures and funds), each one's own command left out.
+    excludeListings(outside, outside.length > 1 ? () => [uncoveredInstrumentsMessage(token, covered, outside.map(({ instrument }) => instrument))] : undefined);
   }
   // A listing the function has nothing for (OPX's SOL-USD) says what exists instead; a list leaves it out.
   const refusals = headless?.refuseSymbol ? listings.flatMap((listing) => {
     const refusal = headless.refuseSymbol!(listing.key);
-    return refusal ? [{ listing, refusal }] : [];
+    return refusal ? [{ listing, message: refusal.message, details: refusal.details }] : [];
   }) : [];
-  if (refusals.length > 0) {
-    listings = listings.filter((listing) => !refusals.some((entry) => entry.listing === listing));
-    if (listings.length === 0) {
-      const details = refusals.flatMap(({ refusal }) => refusal.details ? [refusal.details] : []).join("\n");
-      throw new ListingArgError(refusals.map(({ refusal }) => refusal.message).join("\n"), details || undefined);
-    }
-    notes.push(...refusals.map(({ refusal }) => [refusal.message, refusal.details].filter(Boolean).join(" ")));
-    refused.push(...refusals.map(({ listing, refusal }) => ({ symbol: listing.key, reason: refusal.message })));
-  }
+  excludeListings(refusals);
   const usOnly = headless?.usListingsOnly;
-  const abroad = usOnly ? listings.filter((listing) => listingAbroadVenue(listing.key) != null) : [];
+  const abroad = usOnly ? listings.filter((listing) => {
+    const venue = listingAbroadVenue(listing.key);
+    return venue && !headless?.additionalListingVenues?.includes(venue);
+  }) : [];
   if (usOnly && abroad.length > 0) {
-    const answers = await Promise.all(abroad.map(async (listing) => {
+    excludeListings(await Promise.all(abroad.map(async (listing) => {
       const answer = await usListingsOnlyMessage(usOnly, listing, context, (key) => `gloom ${command} ${token} ${key}`,
         { otc: headless?.usListingsOtc === true });
       const hint = headless?.usListingsOnlyHint?.(listing.key);
-      return hint ? { ...answer, details: `${answer.details}\n${hint}` } : answer;
-    }));
-    listings = listings.filter((listing) => !abroad.includes(listing));
-    if (listings.length === 0) {
-      throw new ListingArgError(answers.map((answer) => answer.message).join("\n"), answers.map((answer) => answer.details).join("\n"));
-    }
-    notes.push(...answers.map((answer) => `${answer.message} ${answer.details.replaceAll("\n", " ")}`));
-    refused.push(...abroad.map((listing, index) => ({ symbol: listing.key, reason: answers[index]!.message })));
+      return { listing, message: answer.message, details: hint ? `${answer.details}\n${hint}` : answer.details };
+    })));
   }
   notes.unshift(...watchlist?.notes ?? []);
   // One listing's notes come with its choice note; a list's are said here, with a coin's code read as a listing
@@ -364,6 +370,69 @@ export async function applyListingArgument(
 }
 
 /**
+ * `fn CSP SQ` is `fn CSP XYZ`: a ticker whose company moved (SQ became XYZ on
+ * 2025-01-21), with nothing new listed under it, is read as the symbol the
+ * company trades as now before the function asks for anything, and the report
+ * says so. Without this a function that reads a company's data by symbol
+ * answers the old one's dead end: a stale quote, no earnings, or a 13F source
+ * that gives up after 20 s. A pane that shows one ticker as Ticker Research
+ * does (`isTickerLinkPeer`), and a function that reads each symbol's fate
+ * itself (`readsSymbolFate`), refuse such a ticker instead and name the new
+ * one; a list longer than a few lookups is read as typed. Null when nothing
+ * moved.
+ */
+export async function withRenamedTickers(
+  context: MarketContext,
+  args: ParsedPaneFunctionArgs,
+  resolved: Pick<ResolvedPaneFunction, "headless" | "template" | "instance">,
+  linkPeer: boolean,
+): Promise<ParsedPaneFunctionArgs | null> {
+  const kind = resolved.headless?.argument.kind ?? resolved.template?.shortcut?.argKind;
+  if (linkPeer || resolved.headless?.readsSymbolFate || !args.arg.trim()
+    || !(kind === "ticker" || kind === "tickers" || kind === "symbol-list" || kind === "ticker-list")) return null;
+  const keys = kind === "ticker" ? [args.arg.trim()] : splitSymbolArgs([args.arg]);
+  if (keys.length === 0 || keys.length > MAX_CHOICE_LOOKUPS) return null;
+  const moved = await Promise.all(keys.map((key) => {
+    if (resolved.headless?.fredSeriesArgument && fredSeriesArgument(key)) return null;
+    // One ticker is asked for as the function will ask for it (on its saved venue); a list's by key.
+    const { symbol, exchange } = keys.length === 1 && args.listing ? args.listing.request : parsePublicTickerKey(key);
+    return movedListing({ symbol, exchange: exchange ?? "" }, context.dataProvider)
+      .catch(logFailure("cli.pane-functions-resolver", "Read whether a ticker moved failed", null));
+  }));
+  if (!moved.some(Boolean)) return null;
+  const listings = await Promise.all(keys.map(async (key, index) => {
+    const change = moved[index];
+    return change ? resolveCliListing(change.tradesAs, undefined, context)
+      .catch(logFailure("cli.pane-functions-resolver", "Read a moved ticker's new symbol failed", null)) : null;
+  }));
+  const read = keys.map((key, index) => listings[index]?.key ?? moved[index]?.tradesAs ?? key);
+  // The same company typed twice (SQ,XYZ) is read once.
+  const arg = [...new Set(read)].join(", ");
+  // One moved ticker is read on its new symbol's listing, or by that symbol alone when it could not be
+  // resolved: never on the old symbol's listing under the new symbol.
+  const { listing: typed, ...rest } = args;
+  const listing = keys.length === 1 ? listings[0] : typed;
+  return {
+    ...rest,
+    arg,
+    ...(listing ? { listing } : {}),
+    listingNotes: [...args.listingNotes ?? [], ...moved.flatMap((change) => change ? [movedListingNote(change)] : [])],
+  };
+}
+
+/**
+ * The function's code as typed when it is one of the function's codes (`DES`
+ * for Ticker Research, whose code is T), else its own: what a command line
+ * the report suggests (a renamed ticker's retry) starts with.
+ */
+export function typedFunctionCode(typed: string, resolved: Pick<ResolvedPaneFunction, "token" | "template">): string {
+  const word = typed.trim().toUpperCase();
+  const shortcut = resolved.template?.shortcut;
+  const codes = [shortcut?.prefix, ...shortcut?.aliases ?? []].filter((code): code is string => !!code);
+  return codes.some((code) => code.toUpperCase() === word) ? word : resolved.token;
+}
+
+/**
  * A chart's series typed in quotes that is a terminal's code for one listing
  * (`fn G "VOD LN"`, `"MC FP Equity"`) is that listing, as `quote`, `history`,
  * HP and GP read it, and says so: its words are not two series (VOD on NASDAQ
@@ -377,9 +446,16 @@ async function withChartTerminalCodes(args: ParsedPaneFunctionArgs, context: Mar
   const readEntry = async (entry: string) => {
     const typed = entry.trim();
     const code = /\s/.test(typed) ? await readTerminalCodeArg(context.dataProvider, typed) : null;
-    if (!code) return entry;
-    notes.push(`Read "${typed}" as ${code.key}.`);
-    return entry.replace(typed, code.key);
+    if (code) {
+      notes.push(`Read "${typed}" as ${code.key}.`);
+      return entry.replace(typed, code.key);
+    }
+    const nearMiss = /\s/.test(typed) ? readNearMissListing(typed) : null;
+    const named = !nearMiss && isCompanyNameInput(typed) ? await findListingOfCompanyName(context.dataProvider, typed) : null;
+    const symbol = nearMiss?.symbol ?? (named ? [named.symbol, named.exchange].filter(Boolean).join(":") : null);
+    if (!symbol) return entry;
+    notes.push(`Read "${typed}" as ${symbol}.`);
+    return entry.replace(typed, symbol);
   };
   const words = await Promise.all(args.quotedWords.map(async (word) => /\s/.test(word.trim())
     ? (await Promise.all(word.split(/([;,\n])/).map((part, index) => index % 2 === 1 ? part : readEntry(part)))).join("")
@@ -478,6 +554,9 @@ async function unknownPaneFunctionError(
   // NIM is one slip from NI, but a bank figure is in `fundamentals`, not in a function's statement lines.
   const bank = bankFigurePointer(name, arg);
   if (bank) return new UnknownPaneFunctionError(name, bank.details, null, bank.message);
+  // MCP is the app's assistant setup, not a slip from CMP: it says where it opens and where its steps are.
+  const appCommand = appCommandStop(name, arg);
+  if (appCommand) return new UnknownPaneFunctionError(name, appCommand.details, null, appCommand.message);
   const word = /^[\w.:-]+$/.test(name) ? name : JSON.stringify(name);
   const argument = arg.trim() ? ` ${/^[\w.:,=%+@/$^-]+$/.test(arg.trim()) ? arg.trim() : JSON.stringify(arg.trim())}` : "";
   // A plugin's code (HN, SOC) says which plugin and what to do: install it, turn it on, or open it where it runs.
@@ -519,6 +598,8 @@ export async function resolvePaneFunction(
   parsedArgs: ParsedPaneFunctionArgs,
   resolutionSettings: {
     strictHeadlessOptions?: boolean;
+    /** `fn`: a rendered view refuses a flag it neither declares nor has a setting for (`normalizeCapabilityOptions`). */
+    strictRenderedOptions?: boolean;
     tableSection?: boolean;
     /** `fn`: a `--limit` or `--tail` the function takes no option for picks the report's rows (`rowWindow`). */
     rowWindow?: boolean;
@@ -564,8 +645,6 @@ export async function resolvePaneFunction(
   // What the user types for the function, which every error about it names.
   const token = paneFunctionCode(template, pane, registry);
   // A word after a function that takes none is most often one of its option values (`fn JODI gas`).
-  // Every function the catalog lists with no argument refuses one, a rendered view (HALT) as a report (CBR).
-  // The catalog lists templates and the panes no template opens (HELP); a pane opened by its id stands for its templates.
   const listed = template !== undefined || ![...registry.paneTemplates.values()].some((entry) => entry.paneId === pane.id);
   const refusesArgument = listed ? takesNoArgument(paneFunctionArgument(template, pane)) : headless?.argument.kind === "none";
   if (refusesArgument && args.arg?.trim()) {
@@ -581,6 +660,7 @@ export async function resolvePaneFunction(
     strict: args.requireBotSafe || capability.strictOptions === true || (!!headless && resolutionSettings.strictHeadlessOptions === true),
     code: token,
     argument: args.arg || null,
+    strictRendered: resolutionSettings.strictRenderedOptions === true,
   });
   const settings = {
     // A view that takes only its declared options gets only their settings.

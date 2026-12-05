@@ -1,7 +1,9 @@
+import { useKeybindings } from "../../app/keybindings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useUiHost, type InputRenderable } from "../../ui";
-import { type PromptContext, useDialogKeyboard } from "../../ui/dialog";
+import { type DialogApi, type PromptContext, useDialogKeyboard } from "../../ui/dialog";
 import { useThemeColors } from "../../theme/theme-context";
+import { logFailure } from "../../utils/log-failure";
 import { t } from "../../i18n";
 import { DialogFrame, fitDialogWidth } from "./frame";
 import { ListView, listCursorMove, type ListViewItem } from "./list-view";
@@ -17,6 +19,8 @@ export interface ChoiceDialogChoice {
   group?: string;
   description?: string;
   detail?: string;
+  /** Other words typing in the filter box finds the choice by, never shown: `nrr` for Net revenue retention. */
+  keywords?: readonly string[];
   disabled?: boolean;
   /** Tints the label, e.g. a status in its tone. */
   color?: string;
@@ -36,9 +40,9 @@ function getChoiceDescription(choice: ChoiceDialogChoice | undefined): string {
   return choice?.description ?? "";
 }
 
-/** What typing in a long list's filter box matches: the words on the row and its group. */
+/** What typing in a long list's filter box matches: the words on the row, its group and its keywords. */
 function matchesChoice(choice: ChoiceDialogChoice, needle: string): boolean {
-  return [choice.label, choice.group, choice.description, choice.detail]
+  return [choice.label, choice.group, choice.description, choice.detail, ...(choice.keywords ?? [])]
     .some((text) => text?.toLowerCase().includes(needle));
 }
 
@@ -88,6 +92,7 @@ export function ChoiceDialog({
   bgColor,
 }: ChoiceDialogProps) {
   const colors = useThemeColors();
+  const navigation = useKeybindings();
   const desktop = useUiHost().kind === "desktop-web";
   // A list longer than its rows gets a filter box over it in the terminal, as a long
   // multi-select has (review, 12 Nov 2026: EQS's forty fields had none).
@@ -160,7 +165,7 @@ export function ChoiceDialog({
       }
     }
     event.stopPropagation();
-    const move = listCursorMove(event, MAX_VISIBLE_CHOICE_ROWS - 1);
+    const move = listCursorMove(event, MAX_VISIBLE_CHOICE_ROWS - 1, navigation);
     const rows = shown.current;
     if (move) {
       selectIndex(move(rows, cursor.current));
@@ -192,4 +197,23 @@ export function ChoiceDialog({
       </Box>
     </DialogFrame>
   );
+}
+
+export type ChoiceDialogOptions = Omit<ChoiceDialogProps, keyof PromptContext<string>> & {
+  closeOnClickOutside?: boolean;
+  /** Subsystem tag for failure logging when opening the dialog fails. */
+  logSource?: string;
+  logMessage?: string;
+};
+
+/** Opens a ChoiceDialog and resolves the chosen id, or undefined when dismissed or cancelled. */
+export async function choiceDialog(
+  dialog: DialogApi,
+  { closeOnClickOutside = true, logSource = "ui.choice-dialog", logMessage = "Open choice dialog failed", ...props }: ChoiceDialogOptions,
+): Promise<string | undefined> {
+  const value = await dialog.prompt<string>({
+    closeOnClickOutside,
+    content: (context: PromptContext<string>) => <ChoiceDialog {...context} {...props} />,
+  }).catch(logFailure(logSource, logMessage));
+  return value || undefined;
 }

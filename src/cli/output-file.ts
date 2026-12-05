@@ -2,6 +2,7 @@ import { lstat, mkdir } from "fs/promises";
 import { homedir } from "os";
 import { posix, win32 } from "path";
 import { NOT_A_PLAIN_FILE, writePrivateFile } from "../utils/private-files";
+import { errorMessage } from "../utils/errors";
 
 interface OutputPathContext {
   cwd?: string;
@@ -13,11 +14,8 @@ interface OutputPathContext {
 const WINDOWS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 
 /**
- * The absolute path `--output <path>` names, in any form a shell passes it:
- * relative to the folder the command runs in, absolute, or under the home
- * folder (`~/Desktop/rv.csv`, which a shell leaves as typed after
- * `--output=`). A Windows path is read as one on Windows; anywhere else it
- * is refused, since it would write a file named after the whole path.
+ * The absolute path `--output <path>` names, in any form a shell passes it: relative to the folder the
+ * command runs in, absolute, or under the home folder (`~/Desktop/rv.csv`, which a shell leaves as typed after `--output=`).
  */
 export function resolveOutputPath(raw: string, context: OutputPathContext = {}): string {
   const platform = context.platform ?? process.platform;
@@ -82,7 +80,7 @@ export async function createOutputFolder(path: string, platform: NodeJS.Platform
     if (code === "EACCES" || code === "EPERM") throw new Error(`${lead}: permission denied.`);
     if (code === "EROFS") throw new Error(`${lead}: the disk is read-only.`);
     if (code === "ENOTDIR" || code === "EEXIST") throw new Error(`${lead}: a file stands where one of its folders would be.`);
-    throw new Error(`${lead}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`${lead}: ${errorMessage(error)}`);
   }
 }
 
@@ -113,5 +111,5 @@ function writeFailure(path: string, paths: typeof posix, error: unknown): Error 
   if (code === NOT_A_PLAIN_FILE || code === "ENXIO") return isNotAFile(path);
   if (code === "EACCES" || code === "EPERM") return new Error(`Cannot write ${path}: permission denied.`);
   if (code === "ENOTDIR" || code === "EEXIST") return new Error(`Cannot write ${path}: a file stands where one of its folders would be.`);
-  return new Error(`Cannot write ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  return new Error(`Cannot write ${path}: ${errorMessage(error)}`);
 }

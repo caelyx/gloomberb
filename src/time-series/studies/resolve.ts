@@ -1,7 +1,7 @@
 import { effectiveTimeSeriesPointTime } from "../alignment";
 import { mergePriceHistoryIntegrity } from "../../utils/price-history-integrity";
 import { isRealizedVolatilityEstimator, realizedVolatilityCadenceIssue } from "../../market-data/realized-volatility";
-import type { ManualChartResolution } from "../resolution";
+import type { ChartBarSize, ManualChartResolution } from "../resolution";
 import type { ChartStudyKind, ChartStudySpec, ResolvedSeries, TimeSeriesPoint } from "../types";
 import { studyMessageName } from "../series-name";
 import { isLeverageFactor, leverageFactorLabel, leverageSymbol, type StudyAnchor } from "../leverage";
@@ -59,11 +59,7 @@ function requiredInputs(kind: ChartStudyKind): number {
   return kind === "ratio" || kind === "spread" || kind === "correlation" || kind === "leverage-decay" ? 2 : 1;
 }
 
-/**
- * A contradictory observation interrupts the input history. Running studies on
- * each continuous segment keeps finite windows from skipping the missing bar
- * and makes recursive indicators warm up again from valid observations.
- */
+/** A contradictory observation interrupts the input history. */
 function resolveInterruptedStudy(
   inputs: readonly ResolvedSeries[],
   spec: ChartStudySpec,
@@ -125,9 +121,7 @@ function resolveInterruptedStudy(
       const points = output.points.filter((point) => effectiveTimeSeriesPointTime(point) > start);
       const gap = gaps.get(start);
       if (gap && !isLevelFormula(spec.kind) && spec.kind !== "volume") {
-        // A gap just outside the visible window still invalidates the next
-        // warmup observations. Keep those nulls and their original diagnostic
-        // explicit so clipping cannot hide why a study is unavailable.
+        // A gap just outside the visible window still invalidates the next warmup observations.
         const firstComputed = points[0] ? effectiveTimeSeriesPointTime(points[0]) : Number.POSITIVE_INFINITY;
         points.unshift(...segmentInputs[0]!.points.filter((point) => effectiveTimeSeriesPointTime(point) < firstComputed).map((point) => ({
           date: new Date(point.date), observedAt: new Date(point.observedAt),
@@ -161,10 +155,8 @@ export function activeStudyInputSeriesIds(
 }
 
 /**
- * `anchors`: where each input series is measured from and to, for studies
- * that read returns over the chart's period (a leveraged fund's daily line and
- * its decay start where a comparison starts its legs). Without one, a series'
- * own first and last observations.
+ * `anchors`: where each input series is measured from and to, for studies that read returns over the
+ * chart's period (a leveraged fund's daily line and its decay start where a comparison starts its legs).
  */
 export function resolveStudies(
   baseSeries: readonly ResolvedSeries[],
@@ -172,11 +164,12 @@ export function resolveStudies(
   marketResolution?: ManualChartResolution,
   historicalPriceSeries?: ReadonlyMap<string, ResolvedSeries>,
   anchors?: ReadonlyMap<string, StudyAnchor>,
+  barSize?: ChartBarSize,
 ): StudyResolutionResult {
   // With one security on the chart its volume is just "Volume"; beside a
   // comparison the legend names whose volume it is.
   const nameVolumeInput = baseSeries.filter((series) => series.observationKind === "market").length > 1;
-  return resolveStudySpecs(baseSeries, studySpecs, nameVolumeInput, marketResolution, historicalPriceSeries, anchors);
+  return resolveStudySpecs(baseSeries, studySpecs, nameVolumeInput, marketResolution, historicalPriceSeries, anchors, barSize);
 }
 
 function resolveStudySpecs(
@@ -186,6 +179,7 @@ function resolveStudySpecs(
   marketResolution?: ManualChartResolution,
   historicalPriceSeries?: ReadonlyMap<string, ResolvedSeries>,
   anchors?: ReadonlyMap<string, StudyAnchor>,
+  barSize?: ChartBarSize,
 ): StudyResolutionResult {
   const byId = new Map(baseSeries.map((series) => [series.id, series]));
   // A formula never takes a colour a series on the chart has: a crack in euros is not drawn in its EURUSD leg's yellow.
@@ -236,7 +230,7 @@ function resolveStudySpecs(
         errors.push(`${studyMessageName(spec)}: choose a nonzero leverage factor of at most 5.`);
         return;
       }
-      const issue = inputs.map((entry) => dailyBarsIssue(spec, entry!, marketResolution)).find(Boolean);
+      const issue = inputs.map((entry) => dailyBarsIssue(spec, entry!, marketResolution, barSize)).find(Boolean);
       if (issue) {
         warnings.push(issue);
         return;
@@ -258,8 +252,11 @@ function resolveStudySpecs(
         return;
       }
       const inputResolution = input.historyResolution === undefined ? marketResolution : input.historyResolution;
+      // A chart that builds 2D bars reads daily closes here, but its bars are not daily: the study's points would not fall on them.
+      const built = byId.get(input.id)?.barSize ?? input.barSize ?? barSize;
       if (input.nativeFrequency !== "daily"
         || (inputResolution !== undefined && inputResolution !== "1d")
+        || (built !== undefined && built !== "1d")
         || (input.timeBasis?.cadenceMs !== undefined && input.timeBasis.cadenceMs !== 86_400_000)
         || !(input.unitGroup === "price" || input.unitGroup.startsWith("price:"))) {
         errors.push(`${studyMessageName(spec)}: realized volatility requires daily prices. Choose Auto or 1D resolution and a daily price source.`);

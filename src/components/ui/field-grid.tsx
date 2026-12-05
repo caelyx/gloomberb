@@ -5,13 +5,10 @@ import { formatNumber } from "../../utils/format";
 import { isPlainKey } from "../../utils/keyboard";
 import { useShortcut } from "../../react/input";
 import { Button } from "./button";
+import { NATIVE_CLIP_STYLE } from "./clip-style";
 import { NumberField, TextField } from "./fields";
 
-/**
- * One cell of a FieldGrid: an input a calculator or sizer reads its answer
- * from. Numbers edit `value` (a fraction when `percent`); text edits
- * `valueText` live; a field with only `onPress` is an action cell.
- */
+/** One cell of a FieldGrid: an input a calculator or sizer reads its answer from. */
 export interface GridField {
   id: string;
   label: string;
@@ -30,10 +27,7 @@ export interface GridField {
   onClear?: () => void;
   onPress?: () => void;
   tone?: "neutral" | "positive" | "negative";
-  /**
-   * False for a cell Tab never lands on, such as a text cell that applies
-   * when it is left: Tab leaves it like Esc.
-   */
+  /** False for a cell Tab never lands on, such as a text cell that applies when it is left: Tab leaves it like Esc. */
   tabStop?: boolean;
 }
 
@@ -60,21 +54,7 @@ export function fieldGridColumns(width: number): number {
 
 /** Rows a FieldGrid takes, so panes can size what sits below it. */
 export function fieldGridRows(fields: GridField[], columns: number): number {
-  let rows = 0;
-  let used = columns;
-  for (const field of fields) {
-    if (field.wide) {
-      rows += 1;
-      used = columns;
-      continue;
-    }
-    if (used >= columns) {
-      rows += 1;
-      used = 0;
-    }
-    used += 1;
-  }
-  return rows;
+  return layoutRows(fields, columns).length;
 }
 
 function layoutRows(fields: GridField[], columns: number): GridField[][] {
@@ -92,15 +72,7 @@ function layoutRows(fields: GridField[], columns: number): GridField[][] {
   return rows;
 }
 
-/**
- * The inputs of a calculator, sizer or form-like pane as one aligned sheet:
- * label, value and unit per cell. The terminal draws cells as text on the pane
- * background; the desktop draws a band of hairline-split cells that matches
- * the query bar above it. The pane keeps which field is active and how
- * editing starts. While a cell is being edited, Tab and Shift+Tab walk the
- * cells and let go past either end, so the next Tab moves to the next pane,
- * and Esc leaves.
- */
+/** The inputs of a calculator, sizer or form-like pane as one aligned sheet: label, value and unit per cell. */
 export function FieldGrid({
   fields,
   activeId,
@@ -148,6 +120,7 @@ export function FieldGrid({
             <GridFieldView
               key={field.id}
               labelWidth={Math.min(labelChars + 1, Math.max(7, Math.floor(fieldWidth * 0.5)))}
+              labelChars={labelChars}
               field={field}
               active={activeId === field.id}
               focused={focused}
@@ -175,6 +148,9 @@ function formatInputNumber(value: number, percent = false): string {
   return formatNumber(scaled, decimals).replace(/,/g, "");
 }
 
+/** The desktop's label column outside a grid, in characters: the stylesheet's `--field-label-w` fallback. */
+const STANDALONE_LABEL_CHARS = 9;
+
 function truncate(value: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
   if (value.length <= maxWidth) return value;
@@ -191,6 +167,7 @@ export function GridFieldView({
   onFocus,
   onDone,
   labelWidth: labelWidthProp,
+  labelChars = STANDALONE_LABEL_CHARS,
 }: {
   field: GridField;
   active: boolean;
@@ -200,6 +177,8 @@ export function GridFieldView({
   onDone?: () => void;
   /** Terminal label column; a grid passes one width so values line up. */
   labelWidth?: number;
+  /** Desktop label column, in characters: the grid's `--field-label-w`. */
+  labelChars?: number;
 }) {
   const colors = useThemeColors();
   const { nativePaneChrome } = useUiCapabilities();
@@ -354,8 +333,14 @@ export function GridFieldView({
     fieldRef.current.onPress?.();
   }, { enabled: actionCell && active && focused });
 
+  // A desktop label longer than its column ends in a `…` there, as StatGrid's does: a text box draws past its width
+  // by default, and the label ran on under the value.
   const labelNode = (
-    <Text fg={active && !nativePaneChrome ? colors.selectedText : colors.textDim} data-gloom-role="field-grid-label">
+    <Text
+      fg={active && !nativePaneChrome ? colors.selectedText : colors.textDim}
+      data-gloom-role="field-grid-label"
+      style={nativePaneChrome && field.label.length > labelChars ? NATIVE_CLIP_STYLE : undefined}
+    >
       {nativePaneChrome ? field.label : truncate(field.label, labelWidth - 1).padEnd(labelWidth)}
     </Text>
   );
@@ -449,7 +434,7 @@ export function GridFieldView({
         {active || text ? input : (
           <Button
             label={`Edit ${field.label}`}
-            displayLabel={truncate(displayValue, valueWidth)}
+            displayLabel={nativePaneChrome ? displayValue : truncate(displayValue, valueWidth)}
             width={valueWidth}
             variant="plain"
             compact

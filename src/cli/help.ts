@@ -1,4 +1,5 @@
 import type { CliCommandDef } from "../types/plugin";
+import { editDistance } from "../utils/typo-distance";
 import { CLI_EXIT_CODES } from "./exit-codes";
 import {
   cliStyles,
@@ -78,10 +79,7 @@ function commandGroup(entry: CliHelpEntry): string {
   return entry.command.help?.group ?? (entry.source === "plugin" ? PLUGIN_COMMANDS_GROUP : OTHER_GROUP);
 }
 
-/**
- * A usage line as typed. Plugin help written before the rename may start
- * with the old command name, which prints as `gloom`.
- */
+/** A usage line as typed. */
 function withProgramName(invocation: string): string {
   if (invocation.startsWith("gloom ")) return invocation;
   return `gloom ${invocation.startsWith("gloomberb ") ? invocation.slice("gloomberb ".length) : invocation}`;
@@ -173,8 +171,11 @@ export function renderCommandHelp(command: CliCommandDef): string {
       { width, termStyle: cliStyles.command },
     ));
   }
-  lines.push("", renderSection("Output And Row Limits"));
-  lines.push(...renderDefinitions(GLOBAL_OPTIONS.filter(([flag]) => ["--csv", "--limit <n>", "--tail <n>"].includes(flag)), { width, termStyle: cliStyles.command }));
+  // A command that prints no rows has no export of them and none to keep: `shot` refuses --limit and --tail.
+  if (help.rowOutput !== false) {
+    lines.push("", renderSection("Output And Row Limits"));
+    lines.push(...renderDefinitions(GLOBAL_OPTIONS.filter(([flag]) => ["--csv", "--limit <n>", "--tail <n>"].includes(flag)), { width, termStyle: cliStyles.command }));
+  }
 
   for (const section of help.sections ?? []) {
     lines.push("", renderSection(section.title));
@@ -204,19 +205,6 @@ export function describeCliCommand(command: CliCommandDef) {
     options: command.help?.options ?? [],
     examples: command.help?.examples ?? [],
   };
-}
-
-function editDistance(left: string, right: string): number {
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let row = 1; row <= left.length; row += 1) {
-    const current = [row];
-    for (let column = 1; column <= right.length; column += 1) {
-      const cost = left[row - 1] === right[column - 1] ? 0 : 1;
-      current[column] = Math.min(previous[column]! + 1, current[column - 1]! + 1, previous[column - 1]! + cost);
-    }
-    previous = current;
-  }
-  return previous[right.length]!;
 }
 
 function closestName(needle: string, candidates: Iterable<string>): string | null {

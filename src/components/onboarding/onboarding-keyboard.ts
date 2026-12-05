@@ -2,7 +2,7 @@ import type { Dispatch, SetStateAction } from "react";
 import type { AppConfig, OnboardingProgress, OnboardingStage } from "../../types/config";
 import type { BrokerConfigField } from "../../types/broker";
 import { useShortcut, type KeyEventLike } from "../../react/input";
-import { matchKeybinding, matchesKeybindingAction, type ResolvedKeybindings } from "../../app/keybindings";
+import { matchKeybinding, matchesKeybindingAction, matchesNavigationKey, type ResolvedKeybindings } from "../../app/keybindings";
 import { isPlainKey } from "../../utils/keyboard";
 import { keepEscapeFromClosing } from "../../utils/double-escape-close";
 import { isCopyShortcut, isPasteShortcut } from "../../utils/selection-clipboard";
@@ -16,33 +16,48 @@ import type { OnboardingSectionId } from "./onboarding-frame";
 import type { useOnboardingAccount } from "./wizard-account";
 import { POSITION_FIELDS, type useOnboardingPositions } from "./wizard-positions";
 import { toggleDeskChoice } from "./desks-step";
+import { ONBOARDING_RECOMMENDED_PLUGINS, toggleOnboardingPlugin } from "./plugins-step";
 import { DESKS, type DeskKey } from "../../layout/desks";
 import type { OnboardingTickersState } from "./wizard-tickers";
 import type { TickerPick } from "./tickers-step-model";
 
-/**
- * Card keys, shown on the buttons they press. Letters only act while no field
- * is being typed in (Esc leaves the field first), and Tab from a field reaches
- * the buttons too. F10, the old skip key, leaves setup wherever it can be left
- * (a run from Settings, the later steps). On the first run's portfolio step,
- * holding nothing, and on its Desks step it presses Skip instead, the one key
- * that button shows on both (review, 12 Nov 2026: F10 on one step and s on
- * the next).
- */
+/** Card keys, shown on the buttons they press. */
 export const SKIP_SETUP_KEY = "s";
 export const KEEP_FREE_KEY = "f";
 export const CONNECT_BROKER_KEY = "b";
 export const BROWSER_SIGN_IN_KEY = "b";
 export const SKIP_DESKS_KEY = "s";
+export const SKIP_PLUGINS_KEY = "s";
 /**
- * "Which tickers do you follow?" opens in its search field, where a letter is
- * typed: Esc skips it once the search is empty (the first Esc clears a typed
- * search, as in the app's other search fields), and F10 skips it at once.
+ * "Which tickers do you follow?" opens in its search field, where a letter is typed: Esc skips it once
+ * the search is empty (the first Esc clears a typed search, as in the app's other search fields), and F10 skips it at once.
  */
 export const SKIP_TICKERS_KEY = "Esc";
-export const SKIP_PORTFOLIO_KEY = "s";
-/** What presses the first run's Skip on its portfolio and Desks steps, in a field or not. */
-export const SKIP_KEY = "F10";
+const SKIP_PORTFOLIO_KEY = "s";
+/**
+ * What presses the first run's Skip on its portfolio and Desks steps, in the Ticker field or not,
+ * whatever is typed there (`positionsEscape`).
+ */
+export const SKIP_KEY = "Esc";
+
+/** What Esc does on the portfolio step's positions: leave the Ticker field, press Skip, or leave setup. */
+type PositionsEscape = "leave-field" | "skip" | "leave-setup";
+
+/** Esc on the portfolio step's positions. */
+export function positionsEscape(state: { editingField: boolean; positionCount: number; rerun: boolean; submitting: boolean }): PositionsEscape {
+  const firstRunEmpty = state.positionCount === 0 && !state.rerun;
+  if (state.editingField && (!firstRunEmpty || state.submitting)) return "leave-field";
+  return firstRunEmpty ? "skip" : "leave-setup";
+}
+
+/**
+ * The key the portfolio step's Skip shows (it shows only while nothing is held): on the first run Esc,
+ * in the Ticker field or not (`positionsEscape`), and outside the field on the desktop its letter, which reads easier there.
+ */
+export function positionsSkipKey(state: { editingField: boolean; rerun: boolean; desktop: boolean }): string | undefined {
+  if (state.rerun) return state.editingField ? undefined : SKIP_PORTFOLIO_KEY;
+  return state.desktop && !state.editingField ? SKIP_PORTFOLIO_KEY : SKIP_KEY;
+}
 /** The portfolio step's buttons Tab reaches from its fields, in the order they are drawn. */
 export type PositionsButton = "broker" | "skip" | "continue";
 /** Each step's primary button (Continue, Start exploring) and its Back. */
@@ -52,24 +67,18 @@ export const BACK_KEY = "Esc";
 /** Digits jump straight to a section the header would let you click. */
 const SECTION_DIGITS: Record<string, OnboardingSectionId> = { "1": "portfolio", "2": "cloud", "3": "pro" };
 
-/**
- * Whether a key the onboarding card did not use may still reach the app
- * behind it. Toasts float above the card, copy and paste work anywhere, and
- * Help is the way out (the card steps aside while Help has focus). A field
- * keeps its typing and editing keys; of the chords that reach app shortcuts
- * while typing, only the ones the app binds are held back. Everything else
- * would act on a pane hidden behind the scrim.
- */
+/** Whether a key the onboarding card did not use may still reach the app behind it. */
 export function keyReachesPastOnboardingModal(event: KeyEventLike, keybindings: ResolvedKeybindings): boolean {
   if (isCopyShortcut(event) || isPasteShortcut(event)) return true;
   const match = matchKeybinding(keybindings, event);
   const action = match?.kind === "action" ? match.id : null;
   if (action === "notification-action" || action === "notification-dismiss") return true;
+  if (action === "help" || action === "function-help") return false;
   if (event.targetEditable) {
     const chord = event.ctrl || event.meta || event.super === true;
     return !chord || !match;
   }
-  return action === "help";
+  return false;
 }
 
 export function useOnboardingKeyboard({
@@ -79,9 +88,11 @@ export function useOnboardingKeyboard({
   submitAccountField, backPortfolio, continuePortfolio, setPortfolioOptionIdx, activeBrokerFields,
   brokerFieldIdx, setBrokerSelectIdx, brokerChoices, openBrokerGuide, chosenDesks, finishDesks,
   setDeskCursor, deskCursor, setChosenDesks, continueAccount, skipSetup, primaryUpgradeAction,
-  setBillingInterval, keybindings, dialogOpen, commandBarOpen, saveProgressInBackground, goBack, coachAside = false,
+  setBillingInterval, togglePlan, keybindings, dialogOpen, commandBarOpen, saveProgressInBackground, goBack, coachAside = false,
   inputCaptured = false, positionsButtons = [], positionsButton = null, setPositionsButton = () => {},
-  tickers, finishTickers = () => {}, buildingWorkspace = false,
+  tickers, finishTickers = () => {}, chosenPlugins = [], setChosenPlugins = () => {}, pluginCursor = 0,
+  setPluginCursor = () => {}, installedPluginIds = new Set<string>(), finishPlugins = () => {},
+  buildingWorkspace = false, cloudPrompts = true,
 }: {
   stage: OnboardingStage;
   progress: OnboardingProgress;
@@ -122,6 +133,8 @@ export function useOnboardingKeyboard({
   skipSetup: () => void;
   primaryUpgradeAction: () => void;
   setBillingInterval: Dispatch<SetStateAction<CloudBillingInterval>>;
+  /** Moves the plan step between Plus and Pro; null where it offers one plan. */
+  togglePlan: (() => void) | null;
   keybindings: ResolvedKeybindings;
   dialogOpen: boolean;
   commandBarOpen: boolean;
@@ -141,10 +154,18 @@ export function useOnboardingKeyboard({
   tickers?: OnboardingTickersState;
   /** Leaves it with the picks, or with none when skipped. */
   finishTickers?: (picks: readonly TickerPick[], skipped: boolean) => void;
+  chosenPlugins?: string[];
+  setChosenPlugins?: Dispatch<SetStateAction<string[]>>;
+  pluginCursor?: number;
+  setPluginCursor?: Dispatch<SetStateAction<number>>;
+  installedPluginIds?: ReadonlySet<string>;
+  finishPlugins?: (pluginIds: readonly string[]) => void;
   /** The workspace is being built: the step's keys wait. */
   buildingWorkspace?: boolean;
+  /** False when Gloom Cloud is disabled: suppresses the Connect free Cloud shortcut on the coach card. */
+  cloudPrompts?: boolean;
 }) {
-  const activeSection: OnboardingSectionId = stage === "portfolio" || stage === "desks" || stage === "tickers"
+  const activeSection: OnboardingSectionId = stage === "portfolio" || stage === "desks" || stage === "tickers" || stage === "plugins"
     ? "portfolio"
     : stage === "upgrade" || (stage === "ready" && progress.accountStatus === "signed-in")
       ? "pro"
@@ -152,12 +173,7 @@ export function useOnboardingKeyboard({
   const accountForm = account.accountSub === "signup" || account.accountSub === "login";
   const modalShown = !helpFocused && stage !== "research";
 
-  /**
-   * The card's keys. The card is modal: whatever it does not use stops here,
-   * so nothing reaches the workspace behind the scrim. The scope carries the
-   * stage so each step registers afresh and runs ahead of any pane that
-   * mounted since (the first-run workspace mounts after the wizard).
-   */
+  /** The card's keys. */
   useShortcut((event) => {
     const name = event.name ?? event.key ?? "";
     const chord = event.ctrl || event.meta || event.super === true || event.alt;
@@ -165,12 +181,20 @@ export function useOnboardingKeyboard({
     const escape = !chord && (name === "escape" || name === "backspace");
     const letter = (key: string) => !chord && !event.shift && name === key;
     const tab = !chord && name === "tab";
+    const up = () => matchesNavigationKey(keybindings, "up", event, {
+      allowEditable: true, defaultMatches: !chord && (name === "up" || name === "k"),
+    });
+    const down = () => matchesNavigationKey(keybindings, "down", event, {
+      allowEditable: true, defaultMatches: !chord && (name === "down" || name === "j"),
+    });
     const sectionDigit = !chord && !editingField && !event.targetEditable ? SECTION_DIGITS[name] : undefined;
 
     const handled = ((): boolean => {
       if (!chord && name === "escape" && stage === "portfolio" && portfolioSub === "positions" && !isBrokerCommitting) {
-        if (editingField) setEditingField(false);
-        else if (positionCount === 0 && !progress.rerun) skipPositions();
+        // The first run, holding nothing: Esc is the key Skip shows, so it presses Skip from the Ticker field too.
+        const action = positionsEscape({ editingField, positionCount, rerun: !!progress.rerun, submitting: positions.submitting });
+        if (action === "leave-field") setEditingField(false);
+        else if (action === "skip") skipPositions();
         else skipSetup();
         return true;
       }
@@ -189,9 +213,13 @@ export function useOnboardingKeyboard({
           finishDesks([]);
           return true;
         }
+        if (stage === "plugins") {
+          finishPlugins([]);
+          return true;
+        }
         // The first run needs a holding; a run from Settings can be left as it was.
         if (isBrokerCommitting || ((stage === "portfolio" || stage === "desks") && !progress.rerun)) return true;
-        if (stage === "upgrade" && !planAccess.hasProAccess) continueFree();
+        if (stage === "upgrade" && !planAccess.hasLiveAccess) continueFree();
         else void finish(true);
         return true;
       }
@@ -253,9 +281,9 @@ export function useOnboardingKeyboard({
           openBrokerConnect();
         } else if (letter(SKIP_PORTFOLIO_KEY) && positionCount === 0) {
           skipPositions();
-        } else if (!chord && (name === "up" || name === "k")) {
+        } else if (up()) {
           movePositionCursor(-1);
-        } else if (!chord && (name === "down" || name === "j")) {
+        } else if (down()) {
           movePositionCursor(1);
         } else if (letter(REMOVE_POSITION_KEY) || (!chord && name === "delete")) {
           removePositionAtCursor();
@@ -285,10 +313,10 @@ export function useOnboardingKeyboard({
           continuePortfolio();
         } else if (escape) {
           backPortfolio();
-        } else if (!chord && (name === "up" || name === "k")) {
+        } else if (up()) {
           if (portfolioSub === "choose") setPortfolioOptionIdx((index) => Math.max(0, index - 1));
           else if (activeBrokerFields[brokerFieldIdx]?.type === "select") setBrokerSelectIdx((index) => Math.max(0, index - 1));
-        } else if (!chord && (name === "down" || name === "j")) {
+        } else if (down()) {
           if (portfolioSub === "choose") setPortfolioOptionIdx((index) => Math.min(brokerChoices.length - 1, index + 1));
           else if (activeBrokerFields[brokerFieldIdx]?.type === "select") {
             const optionCount = activeBrokerFields[brokerFieldIdx]?.options?.length ?? 0;
@@ -311,9 +339,9 @@ export function useOnboardingKeyboard({
           else if (desk) setChosenDesks((current) => toggleDeskChoice(current, desk.key));
         } else if (letter(SKIP_DESKS_KEY) || (!chord && name === "escape")) {
           finishDesks([]);
-        } else if (!chord && (name === "up" || name === "k")) {
+        } else if (up()) {
           setDeskCursor((index) => Math.max(0, index - 1));
-        } else if (!chord && (name === "down" || name === "j")) {
+        } else if (down()) {
           setDeskCursor((index) => Math.min(DESKS.length - 1, index + 1));
         } else if (!chord && (name === "space" || event.sequence === " ")) {
           const desk = DESKS[deskCursor];
@@ -351,6 +379,24 @@ export function useOnboardingKeyboard({
         return true;
       }
 
+      if (stage === "plugins") {
+        if (enter) {
+          finishPlugins(chosenPlugins);
+        } else if (letter(SKIP_PLUGINS_KEY) || (!chord && name === "escape")) {
+          finishPlugins([]);
+        } else if (up()) {
+          setPluginCursor((index) => Math.max(0, index - 1));
+        } else if (down()) {
+          setPluginCursor((index) => Math.min(ONBOARDING_RECOMMENDED_PLUGINS.length - 1, index + 1));
+        } else if (!chord && (name === "space" || event.sequence === " ")) {
+          const plugin = ONBOARDING_RECOMMENDED_PLUGINS[pluginCursor];
+          if (plugin) setChosenPlugins((current) => toggleOnboardingPlugin(current, plugin.id, installedPluginIds));
+        } else {
+          return false;
+        }
+        return true;
+      }
+
       if (stage === "account") {
         if (enter) {
           continueAccount();
@@ -374,12 +420,15 @@ export function useOnboardingKeyboard({
           primaryUpgradeAction();
         } else if (escape) {
           goBack();
-        } else if (!planAccess.hasProAccess && letter(KEEP_FREE_KEY)) {
+        } else if (!planAccess.hasLiveAccess && letter(KEEP_FREE_KEY)) {
           continueFree();
-        } else if (!planAccess.hasProAccess && (isPlainKey(event, "left") || letter("h"))) {
+        } else if (!planAccess.hasLiveAccess && matchesNavigationKey(keybindings, "left", event)) {
           setBillingInterval("month");
-        } else if (!planAccess.hasProAccess && (isPlainKey(event, "right") || letter("l"))) {
+        } else if (!planAccess.hasLiveAccess && matchesNavigationKey(keybindings, "right", event)) {
           setBillingInterval("year");
+        } else if (!planAccess.hasLiveAccess && togglePlan && (up() || down())) {
+          // Left and right belong to billing, as on the upgrade sheet; up and down pick the plan.
+          togglePlan();
         } else {
           return false;
         }
@@ -423,7 +472,7 @@ export function useOnboardingKeyboard({
   useShortcut((event) => {
     // A terminal reports Alt as meta, which reaches a handler even in a field: the field keeps it.
     if (event.targetEditable === true) return;
-    const connect = matchesKeybindingAction(keybindings, "notification-action", event);
+    const connect = cloudPrompts && matchesKeybindingAction(keybindings, "notification-action", event);
     const dismiss = matchesKeybindingAction(keybindings, "notification-dismiss", event) || isPlainKey(event, "f10");
     if (!connect && !dismiss) return;
     event.preventDefault();

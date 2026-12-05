@@ -1,6 +1,6 @@
 import { logFailure } from "../../utils/log-failure";
 import type { PriceHistoryResult } from "../../types/price-history";
-import type { ResourceStore } from "../../data/resource-store";
+import type { AppResourceStorePort } from "../../core/app-service-ports";
 import type { ConnectionHealthRegistry } from "../../core/connection-health";
 import type { PluginRegistry } from "../../plugins/registry";
 import type { BrokerAdapter } from "../../types/broker";
@@ -18,11 +18,13 @@ import type {
   QuoteSubscriptionTarget,
   SearchRequestContext,
   SecFilingItem,
+  SecFilingsPage,
+  SecFilingsPageQuery,
   TickerFinancialsBatchResult,
 } from "../../types/data-provider";
 import type { CapabilityRouteSource } from "../../types/capability-route-source";
 import { routeSourcePriority } from "../../types/capability-route-source";
-import type { AnalystResearchData, CorporateActionsData, HolderData, OptionsChain, PricePoint, Quote, QuoteContributionMap, QuoteMetadata, TickerFinancials } from "../../types/financials";
+import type { AnalystResearchData, CorporateActionsData, HolderData, OptionsChain, PricePoint, Quote, QuoteContributionMap, QuoteMetadata, SplitAction, SplitHistory, TickerFinancials } from "../../types/financials";
 import { datedCloseListingKey, PreviousCloseDates, type DatedCloseListing } from "../../market-data/market/dated-previous-close";
 import { mergeQuoteMetadata, quoteMetadataFromQuote, quoteMetadataMatchesTarget } from "../../market-data/quotes/metadata";
 import type { NewsArticle, NewsQuery } from "../../news/types";
@@ -57,8 +59,11 @@ import { ProviderRouterSearchRoutes } from "./search";
 import { collectCapabilityRouteSources, mergeRouteSourcesById, normalizeRouteSource } from "./sources";
 import type { ProviderRouterCoreDeps } from "./route-types";
 import { withProviderConnectionHealth } from "./connection-health";
+import { secFilingsPageFromList } from "./sec-filings-page";
 import { withFiledTrailingEps } from "../../time-series/filed-trailing-eps";
 import { withShareMultiples } from "../../utils/share-multiples";
+import { mayPredateSplit, withStatementsOnTradingBasis } from "../../market-data/statement-split-basis";
+import { settleWithin } from "../../utils/async-deadline";
 import {
   contextFromCachedTarget,
   getBrokerCandidates,
@@ -69,6 +74,9 @@ import {
   type BrokerCandidate,
 } from "./brokers";
 
+/** The whole list a source without pages is read to, as INS read it before pages: SEC lists cap at this many. */
+const SEC_FILINGS_LIST_LIMIT = 20_000;
+
 /**
  * One trailing EPS and P/E for every view of a listing: the filed quarters', as PEB and GE read them
  * (withFiledTrailingEps), and none where the price over it is no multiple of the share (withShareMultiples).
@@ -78,11 +86,14 @@ const withTrailingMultiples = <T extends Parameters<typeof withFiledTrailingEps>
 
 const providerLog = debugLog.createLogger("asset-data-router");
 
+/** How long a financials answer whose statements may predate a split waits for the listing's split history. */
+const STATEMENT_SPLITS_WAIT_MS = 3_000;
+/** Split histories read for statements, kept for the cached answers; the oldest leaves first. */
+const STATEMENT_SPLITS_KEPT = 200;
+
 /**
- * How long a short-lived process (the CLI) waits in all, per request that
- * prints what its moves are from, for the daily closes that date them. The
- * long-lived app never waits: it answers with what was read and dates the
- * copies after.
+ * How long a short-lived process (the CLI) waits in all, per request that prints what its moves are
+ * from, for the daily closes that date them.
  */
 const CHANGE_BASIS_WAIT_MS = 2_500;
 
@@ -92,6 +103,8 @@ export class AssetDataRouter implements DataProvider {
   readonly priority = Number.MAX_SAFE_INTEGER;
 
   private registry: PluginRegistry | null = null;
+  /** The split histories statements were put on their listing's trading basis with, by listing (onTradingBasis). */
+  private readonly statementSplits = new Map<string, SplitAction[]>();
   private getConfigFn: () => AppConfig = () => createDefaultConfig("");
   private readonly fallbackSource: CapabilityRouteSource | null;
   private readonly extraSources: CapabilityRouteSource[];
@@ -108,13 +121,7 @@ export class AssetDataRouter implements DataProvider {
   private realtimeCloudAccess: RealtimeCloudAccess = createSignedInRealtimeCloudAccess();
   /** A short-lived process exits before a background refresh can land, so it must await stale entries. */
   private revalidateInBackground = true;
-  /**
-   * Every quote this router answers names the day its previous close is from,
-   * where the venue's calendar cannot. The closes come from the providers
-   * alone, the chart's month of them shared: a broker is never asked once
-   * per listing. A read that lands dates the latest copy for its listing's
-   * stream subscribers.
-   */
+  /** Every quote this router answers names the day its previous close is from, where the venue's calendar cannot. */
   private readonly previousCloseDates = new PreviousCloseDates(
     (listing) => this.historyRoutes.getPriceHistory(listing.symbol, listing.exchange, "1M", listingHistoryContext(listing.context), { askBrokers: false }),
     { onDated: (listing, quote) => { for (const listener of this.datedQuoteListeners.get(datedCloseListingKey(listing)) ?? []) listener(quote); } },
@@ -124,7 +131,7 @@ export class AssetDataRouter implements DataProvider {
   constructor(
     fallbackSource: CapabilityRouteSource | DataProvider | null = null,
     extraSources: Array<CapabilityRouteSource | DataProvider> = [],
-    private readonly resources?: ResourceStore,
+    private readonly resources?: AppResourceStorePort,
     private readonly connectionHealth?: ConnectionHealthRegistry,
   ) {
     this.fallbackSource = fallbackSource ? normalizeRouteSource(fallbackSource) : null;
@@ -147,7 +154,11 @@ export class AssetDataRouter implements DataProvider {
       getQuote: (ticker, exchange, context) => this.financialRoutes.getQuote(ticker, exchange, context),
       getTickerFinancials: (ticker, exchange, context) => this.financialRoutes.getTickerFinancials(ticker, exchange, context),
     });
-    this.historyRoutes = new ProviderRouterHistoryRoutes({ ...routeDeps, revalidatesInBackground: () => this.revalidateInBackground });
+    this.historyRoutes = new ProviderRouterHistoryRoutes({
+      ...routeDeps,
+      revalidatesInBackground: () => this.revalidateInBackground,
+      recordedSplits: async (ticker, exchange, context) => (await this.getCorporateActions(ticker, exchange, context)).splits ?? [],
+    });
     this.newsRoutes = new ProviderRouterNewsRoutes({
       newsSourcesInPriorityOrder: () => this.newsSourcesInPriorityOrder(),
       logProviderError: (message) => providerLog.error(message),
@@ -226,7 +237,7 @@ export class AssetDataRouter implements DataProvider {
     for (const target of valid) {
       const key = target.symbol.toUpperCase();
       const financials = cached.get(key);
-      if (financials) cached.set(key, withTrailingMultiples(this.knownFinancials(financials, listingOf(target, contextFromCachedTarget(target)))));
+      if (financials) cached.set(key, withTrailingMultiples(this.knownTradingBasis(this.knownFinancials(financials, listingOf(target, contextFromCachedTarget(target))), target.symbol, target.exchange)));
     }
     return cached;
   }
@@ -279,12 +290,12 @@ export class AssetDataRouter implements DataProvider {
     const quoted = answered.flatMap((result) => result.financials?.quote ? [{ quote: result.financials.quote, listing: listingOfResult(result) }] : []);
     const dated = await this.datedAnswers(quoted, options.datesChangeBasis);
     let next = 0;
-    const results = answered.map((result) => {
+    const results = await Promise.all(answered.map(async (result) => {
       if (!result.financials) return result;
       const quoted = result.financials.quote ? this.withDatedQuote(result.financials, dated[next++]!, listingOfResult(result)) : result.financials;
-      const financials = withTrailingMultiples(quoted);
+      const financials = withTrailingMultiples(await this.onTradingBasis(quoted, result.target.symbol, result.target.exchange));
       return financials === result.financials ? result : { ...result, financials };
-    });
+    }));
     const restored = new Map(results.map((result) => {
       const target = mapped.original(result.target);
       return [target, { ...result, target }] as const;
@@ -296,12 +307,48 @@ export class AssetDataRouter implements DataProvider {
   async getTickerFinancials(ticker: string, exchange?: string, requestContext?: MarketDataRequestContext): Promise<TickerFinancials> {
     const { context, datesChangeBasis } = splitDating(requestContext);
     exchange = this.resolvePublicExchange(ticker, exchange, context);
-    const financials = await this.financialRoutes.getTickerFinancials(ticker, exchange, context);
+    const read = await this.financialRoutes.getTickerFinancials(ticker, exchange, context);
+    // Statements on the share basis the listing's prices are on, before any multiple is read from them.
+    const financials = await this.onTradingBasis(read, ticker, exchange, context);
     if (!financials.quote) return withTrailingMultiples(financials);
     const listing = listingOf({ symbol: ticker, exchange }, context);
     const [quote] = await this.datedAnswers([{ quote: financials.quote, listing }], datesChangeBasis);
     // One trailing EPS and P/E for every view of the listing: the filed quarters', as PEB and GE read them.
     return withTrailingMultiples(this.withDatedQuote(financials, quote!, listing));
+  }
+
+  /**
+   * The financials with their statements on the share basis the listing trades on (withStatementsOnTradingBasis):
+   * only statements that may predate a split read the listing's split history, waiting a few seconds for it at most.
+   */
+  private async onTradingBasis(
+    financials: TickerFinancials,
+    ticker: string,
+    exchange: string | undefined,
+    context?: MarketDataRequestContext,
+  ): Promise<TickerFinancials> {
+    if (!mayPredateSplit(financials)) return financials;
+    const key = `${ticker.trim().toUpperCase()}|${(exchange ?? "").toUpperCase()}`;
+    const { cacheMode: _cacheMode, statementHistory: _history, batch: _batch, ...listingContext } = context ?? {};
+    // A history that lands after the wait is kept all the same, so the next load of the listing reads it.
+    const read = this.getCorporateActions(ticker, exchange, listingContext).then((actions) => {
+      const splits = actions && actions.coverage?.splits !== "unavailable" ? actions.splits ?? [] : null;
+      if (splits) {
+        this.statementSplits.delete(key);
+        if (this.statementSplits.size >= STATEMENT_SPLITS_KEPT) this.statementSplits.delete(this.statementSplits.keys().next().value!);
+        this.statementSplits.set(key, splits);
+      }
+      return splits;
+    });
+    const splits = await settleWithin(read, STATEMENT_SPLITS_WAIT_MS);
+    return withStatementsOnTradingBasis(financials, splits ?? this.statementSplits.get(key) ?? null);
+  }
+
+  /** onTradingBasis for a cached answer, with the split history read already; none withholds what it cannot place. */
+  private knownTradingBasis(financials: TickerFinancials, ticker: string, exchange: string | undefined): TickerFinancials {
+    if (!mayPredateSplit(financials)) return financials;
+    const key = `${ticker.trim().toUpperCase()}|${(exchange ?? "").toUpperCase()}`;
+    return withStatementsOnTradingBasis(financials, this.statementSplits.get(key) ?? null);
   }
 
   async getQuote(ticker: string, exchange?: string, requestContext?: MarketDataRequestContext): Promise<Quote> {
@@ -413,6 +460,14 @@ export class AssetDataRouter implements DataProvider {
     return this.providersInPriorityOrder().some((provider) => provider.knownUsStock?.(symbol) === true);
   }
 
+  /** The first source that answers a batch of split histories; null when none can or it fails. */
+  async getSplitHistoryBatch(symbols: string[], options?: { signal?: AbortSignal }): Promise<Map<string, SplitHistory | null> | null> {
+    const provider = this.providersInPriorityOrder().find((candidate) => candidate.getSplitHistoryBatch);
+    if (!provider) return null;
+    return await provider.getSplitHistoryBatch!(symbols, options)
+      .catch(logFailure("sources.provider-router.index", "Batched split histories failed", null));
+  }
+
   /** The first source that answers a batch of symbol changes; null when none can or it fails. */
   async getTickerChangesBatch(symbols: string[], options?: { signal?: AbortSignal }): Promise<Map<string, TickerChanges | null> | null> {
     const provider = this.providersInPriorityOrder().find((candidate) => candidate.getTickerChangesBatch);
@@ -435,7 +490,7 @@ export class AssetDataRouter implements DataProvider {
   }
 
   /** The first source that holds the company's listings; one that fails is passed over. */
-  async getIssuerListings(symbol: string, exchange?: string, options?: { signal?: AbortSignal }): Promise<IssuerListings | null> {
+  async getIssuerListings(symbol: string, exchange?: string, options?: { signal?: AbortSignal; related?: boolean }): Promise<IssuerListings | null> {
     for (const provider of this.providersInPriorityOrder()) {
       if (!provider.getIssuerListings) continue;
       try {
@@ -455,6 +510,14 @@ export class AssetDataRouter implements DataProvider {
 
   async getSecFilings(ticker: string, count = 15, exchange?: string, context?: MarketDataRequestContext): Promise<SecFilingItem[]> {
     return (await this.getCachedQuery("getSecFilings", [ticker, count, exchange, context]).load({ force: context?.cacheMode === "refresh", background: this.revalidateInBackground })).value;
+  }
+
+  async getSecFilingsPage(ticker: string, query: SecFilingsPageQuery, exchange?: string, context?: MarketDataRequestContext): Promise<SecFilingsPage> {
+    // A source that lists filings but no page of some forms (a plugin's) answers from its whole list, cut here.
+    if (!this.providersInPriorityOrder().some((provider) => provider.getSecFilingsPage)) {
+      return secFilingsPageFromList(await this.getSecFilings(ticker, SEC_FILINGS_LIST_LIMIT, exchange, context), query);
+    }
+    return (await this.getCachedQuery("getSecFilingsPage", [ticker, query, exchange, context]).load({ force: context?.cacheMode === "refresh", background: this.revalidateInBackground })).value;
   }
 
   async getSecFilingDocuments(filing: SecFilingItem) {
@@ -659,6 +722,16 @@ export class AssetDataRouter implements DataProvider {
   primaryMarketSourceName(): string | null {
     return this.providersInPriorityOrder()[0]?.name ?? null;
   }
+
+  /**
+   * What a quote's `providerId` is called where a report names its source: the
+   * broker or the registered data provider of that id, by its own name. Null for
+   * an id nothing here answers to, which a report then leaves unnamed.
+   */
+  readonly sourceNameOf = (providerId: string): string | null =>
+    this.registry?.brokers.get(providerId)?.name
+      ?? this.providersInPriorityOrder().find((provider) => provider.id === providerId)?.name
+      ?? null;
 
   /**
    * Whether reads of `method` asked together go out as batch requests: only

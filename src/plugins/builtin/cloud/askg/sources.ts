@@ -10,14 +10,14 @@ import {
   takesNoArgument,
 } from "../../../../cli/pane-functions/capabilities";
 import type { PaneDef, PaneTemplateDef } from "../../../../types/plugin";
+import { stableStringify } from "../../../../utils/hash";
 import { isSourceRef, type ASKGToolRow, type ASKGTurn } from "./model";
 import type { JsonValue } from "./protocol";
 import { resolveRemoteToolBinding } from "./manifest";
 
 /**
- * Where a figure in an answer came from, as the person can open it: the
- * function, what it was run on and the options it was run with. Opening it is
- * `fn` and `shot` with the same words, in a pane.
+ * Where a figure in an answer came from, as the person can open it: the function, what it was run on
+ * and the options it was run with.
  */
 export interface ASKGSourceCommand {
   /** The function's code as typed: `HP`. */
@@ -147,6 +147,46 @@ const SERVER_TOOL_SOURCES: Record<string, ServerToolSource> = {
   "company.hiring": onTicker("JOBS", "ticker"),
   "hiring.momentum": onTicker("HIRE"),
   "apps.attention": onTicker("APPS"),
+  "company.supply_chain": onTicker("SPLC"),
+  "company.revenue_breakdown": onTicker("SEG"),
+  "company.debt_maturities": onTicker("DDIS"),
+  "company.awards": onTicker("AWARDS"),
+  "company.disclosures": onTicker("DISC"),
+  "market.disclosures": (args) => command("DISC", text(args.symbol).toUpperCase()),
+  "market.catalysts": (args) => command("CATL", text(args.symbol).toUpperCase()),
+  "catalysts.event": (args) => command("CATL", text(args.symbol).toUpperCase()),
+  "search.documents": (args) => {
+    const query = text(args.query);
+    return query ? command("SRCH", query) : null;
+  },
+  "hk.ccass": (args) => {
+    const sym = text(args.symbol) || text(args.code);
+    if (sym) return command("CCASS", listing(sym.toUpperCase(), sym.includes(":") || sym.includes(".") ? undefined : "HKEX"));
+    const participant = text(args.participantId) || text(args.id);
+    if (participant) return command("CCASSM", participant.toUpperCase());
+    if (args.depositsOnly === true) return command("CCASSM", "deposits");
+    if (text(args.view) === "concentration") return command("CCASSM", "conc");
+    return command("CCASSM", "big");
+  },
+  "altdata.store_footprints": (args) => {
+    const entity = text(args.entity) || symbols(args.entities)[0] || text(args.symbol);
+    return command("STORES", entity, { country: text(args.country).toUpperCase() || undefined });
+  },
+  "altdata.query_series": (args) => {
+    const entity = symbols(args.entities)[0] || text(args.entity) || text(args.symbol);
+    return command("AKPI", entity, { country: text(args.geography).toUpperCase() || undefined });
+  },
+  "altdata.utilization_pulse": (args) => command("AKPI", "", { country: text(args.geography).toUpperCase() || undefined }),
+  "altdata.ecommerce_velocity": (args) => {
+    const entity = symbols(args.entities)[0] || text(args.entity) || text(args.symbol);
+    return command("AKPI", entity);
+  },
+  "altdata.asia_filings_search": (args) => {
+    const cats = symbols(args.categories);
+    if (cats.includes("local_news")) return command("N");
+    const entity = symbols(args.entities)[0] || text(args.symbol);
+    return command("DISC", entity);
+  },
 };
 
 /**
@@ -157,17 +197,19 @@ const SERVER_TOOL_SOURCES: Record<string, ServerToolSource> = {
  * (a ticker, a search, a chamber), and without them it opens nothing rather
  * than a pane near what it read, like a bare news feed for a search.
  */
-const SERVER_TOOLS_WITHOUT_ARGS: ReadonlySet<string> = new Set(["macro.calendar", "macro.yield_curve"]);
-
-/** The tool names the table above places, for the test that holds each to a real function. */
-export const MAPPED_SERVER_TOOLS: readonly string[] = Object.keys(SERVER_TOOL_SOURCES);
+const SERVER_TOOLS_WITHOUT_ARGS: ReadonlySet<string> = new Set([
+  "macro.calendar",
+  "macro.yield_curve",
+  "altdata.store_footprints",
+  "altdata.utilization_pulse",
+]);
 
 /** The function a tool the platform ran shows its data in, or null when none does. */
-export function serverToolCommand(name: string, args: Record<string, JsonValue>): ASKGSourceCommand | null {
+function serverToolCommand(name: string, args: Record<string, JsonValue>): ASKGSourceCommand | null {
   return SERVER_TOOL_SOURCES[name]?.(args) ?? null;
 }
 
-interface CatalogFunction {
+export interface CatalogFunction {
   template?: PaneTemplateDef;
   pane: PaneDef;
 }
@@ -194,7 +236,7 @@ function functionsByToolName(catalog: PaneFunctionCatalog): Map<string, CatalogF
 }
 
 /** Functions by every code the app opens them by, upper case. */
-function functionsByCode(catalog: PaneFunctionCatalog): Map<string, CatalogFunction> {
+export function functionsByCode(catalog: PaneFunctionCatalog): Map<string, CatalogFunction> {
   const byCode = new Map<string, CatalogFunction>();
   for (const template of catalog.paneTemplates.values()) {
     const pane = catalog.panes.get(template.paneId);
@@ -241,7 +283,7 @@ function clientToolCommand(catalog: PaneFunctionCatalog, found: CatalogFunction,
  * argument it takes and only options it declares, with a value it lists. A
  * command that fails here is never drawn as a link.
  */
-function checkCommand(found: CatalogFunction | undefined, source: ASKGSourceCommand): boolean {
+export function checkCommand(found: CatalogFunction | undefined, source: ASKGSourceCommand): boolean {
   if (!found) return false;
   if (source.arg && takesNoArgument(paneFunctionArgument(found.template, found.pane))) return false;
   const capability = getPaneFunctionCapability(found.template, found.pane);
@@ -324,7 +366,7 @@ function citationRefs(group: string): number[] {
 }
 
 /** The source numbers an answer cites, in the order it first cites each. */
-export function citedRefs(answer: string): number[] {
+function citedRefs(answer: string): number[] {
   const refs: number[] = [];
   for (const match of withoutCode(withoutWrittenSourceLinks(answer)).matchAll(CITATION_RE)) {
     for (const ref of citationRefs(match[1]!)) if (!refs.includes(ref)) refs.push(ref);
@@ -344,10 +386,8 @@ export const SOURCE_LINK_SCHEME = "gloom-source:";
 const WRITTEN_SOURCE_LINK_RE = /(?<![!\\])\[((?:\\.|[^[\]\\])*)\]\(gloom-source:([^)\s]*)\)/g;
 
 /**
- * The answer with each source link it wrote itself turned back into the
- * citation of the source it opens (`[ 9 ](gloom-source:2)` is `[2]`), or into
- * its label when it opens none. Only `linkCitations` writes these links, from
- * the citations, so what a square shows is always the source it opens.
+ * The answer with each source link it wrote itself turned back into the citation of the source it
+ * opens (`[ 9 ](gloom-source:2)` is `[2]`), or into its label when it opens none.
  */
 function withoutWrittenSourceLinks(answer: string): string {
   if (!answer.includes(SOURCE_LINK_SCHEME)) return answer;
@@ -369,35 +409,85 @@ export function sourceRefFromHref(href: string): number | null {
   return isSourceRef(ref) ? ref : null;
 }
 
+/** What may stand between two citations that read as one: nothing, spaces, or a comma. */
+const CITATION_JOIN_RE = /^[ \t]*(?:,[ \t]*)?$/;
+
 /**
- * The answer with each citation that opens a pane written as a link
- * (`[ 3 ](gloom-source:3)`), which the pane draws as the square of the source
- * chip it opens, as wide as the `[3]` it stands for. A citation of a source
- * that opens nothing, or of no source at all, stays the text it was.
+ * The answer with each citation written by `write`, as the numbers of the
+ * sources it cites. Two numbers of one source are one, and a citation right
+ * after another that already shows every number it would is left out with
+ * what joined them, so `[3][4]` of one source reads `[3]`.
  */
-export function linkCitations(written: string, openable: ReadonlySet<number>): string {
-  const answer = withoutWrittenSourceLinks(written);
-  if (openable.size === 0) return answer;
-  const code = withoutCode(answer);
+function rewriteCitations(
+  answer: string,
+  numberOf: (ref: number) => number,
+  write: (numbers: readonly number[]) => string,
+): string {
   let result = "";
   let cursor = 0;
-  for (const match of code.matchAll(CITATION_RE)) {
+  // The numbers the citations just before this one show, while they run on.
+  let shown: number[] = [];
+  for (const match of withoutCode(answer).matchAll(CITATION_RE)) {
     const refs = citationRefs(match[1]!);
-    if (refs.length === 0 || !refs.some((ref) => openable.has(ref))) continue;
+    if (refs.length === 0) continue;
     const index = match.index!;
-    result += answer.slice(cursor, index);
-    result += refs.map((ref) => (
-      openable.has(ref) ? `[ ${ref} ](${SOURCE_LINK_SCHEME}${ref})` : `\\[${ref}\\]`
-    )).join("");
+    const between = answer.slice(cursor, index);
+    if (cursor === 0 || !CITATION_JOIN_RE.test(between)) shown = [];
+    const numbers = [...new Set(refs.map(numberOf))].filter((number) => !shown.includes(number));
+    if (numbers.length > 0) {
+      result += between + write(numbers);
+      shown.push(...numbers);
+    }
     cursor = index + match[0].length;
   }
   return result + answer.slice(cursor);
 }
 
+/** The number each cited read shows as: the number of the source it opens. */
+function citationNumbers(sources: readonly ASKGAnswerSource[]): (ref: number) => number {
+  const numbers = new Map<number, number>();
+  for (const source of sources) {
+    if (source.ref === null) continue;
+    for (const ref of source.cites) numbers.set(ref, source.ref);
+  }
+  return (ref) => numbers.get(ref) ?? ref;
+}
+
+/**
+ * The answer with each citation that opens a pane written as a link
+ * (`[ 3 ](gloom-source:3)`), which the pane draws as the square of the source
+ * chip it opens, as wide as the `[3]` it stands for. A citation of a source
+ * that opens nothing, or of no source at all, stays text. Either shows the
+ * number of its source's chip, once.
+ */
+export function linkCitations(written: string, sources: readonly ASKGAnswerSource[]): string {
+  const answer = withoutWrittenSourceLinks(written);
+  if (sources.length === 0) return answer;
+  const openable = new Set(sources.flatMap((source) => (
+    source.ref !== null && source.target.kind === "pane" ? [source.ref] : []
+  )));
+  return rewriteCitations(answer, citationNumbers(sources), (numbers) => (
+    numbers.some((number) => openable.has(number))
+      ? numbers.map((number) => (
+        openable.has(number) ? `[ ${number} ](${SOURCE_LINK_SCHEME}${number})` : `\\[${number}\\]`
+      )).join("")
+      : `[${numbers.join(", ")}]`
+  ));
+}
+
 /** One source under an answer: the number it is cited by, and what it opens. */
 export interface ASKGAnswerSource {
-  /** The number the answer cites it by; null for a read an answer from an older server could not cite. */
+  /**
+   * The number its chip and its citations show; null for a read an answer
+   * from an older server could not cite.
+   */
   ref: number | null;
+  /**
+   * The numbers the answer cites it by, as the server numbered its reads:
+   * several when several reads open the same pane, as reads of two sections
+   * of one transcript do.
+   */
+  cites: readonly number[];
   /** The call that read it; null when the answer cites a number no call carries. */
   row: ASKGToolRow | null;
   target: ASKGSourceTarget;
@@ -409,32 +499,67 @@ function readSomething(row: ASKGToolRow): boolean {
 }
 
 /**
- * The sources an answer lists. A cited number is looked up among every call
- * of the conversation up to this turn (numbers run on across it, so a
- * follow-up can cite what an earlier turn read). An answer that cites nothing
- * lists the reads its own turn made, so an answer from an older server, or
- * one that forgot to cite, still opens what it read.
+ * What makes two sources one chip: the words their pane opens with, or for a
+ * read no pane shows, the same tool asked the same thing. A number no read
+ * carries, or a read that cannot say what it asked, is only ever itself.
  */
-export function answerSources(
+function sourceKey(ref: number | null, row: ASKGToolRow | null, target: ASKGSourceTarget): string {
+  if (target.kind === "pane") return `pane:${formatSourceCommand(target.command)}`;
+  if (row?.writeTier === "read" && row.args !== undefined) {
+    return `read:${row.origin}:${row.name}:${stableStringify(row.args)}`;
+  }
+  return row ? `call:${row.toolCallId}` : `ref:${ref}`;
+}
+
+/**
+ * The sources each answer of a conversation lists, one per pane they open.
+ * A cited number is looked up among every call of the conversation up to its
+ * turn (numbers run on across it, so a follow-up can cite what an earlier
+ * turn read). An answer that cites nothing lists the reads its own turn made,
+ * so an answer from an older server, or one that forgot to cite, still opens
+ * what it read.
+ *
+ * Sources are numbered across the conversation in the order the answers cite
+ * them, so the numbers run 1, 2, 3 with no gaps, and a source keeps its number
+ * in every answer that cites it again. Reads that open the same pane share
+ * the number of the first one cited.
+ */
+export function answerSourcesByTurn(
   turns: readonly ASKGTurn[],
-  turnIndex: number,
   resolver: ASKGSourceResolver,
-): ASKGAnswerSource[] {
-  const turn = turns[turnIndex];
-  if (!turn) return [];
-  const refs = citedRefs(turn.answer);
-  if (refs.length === 0) {
-    return turn.tools
-      .filter((row) => readSomething(row) && resolver.target(row).kind === "pane")
-      .map((row) => ({ ref: row.ref ?? null, row, target: resolver.target(row) }));
-  }
+): ASKGAnswerSource[][] {
   const byRef = new Map<number, ASKGToolRow>();
-  for (const earlier of turns.slice(0, turnIndex + 1)) {
-    for (const row of earlier.tools) if (row.ref !== undefined && !byRef.has(row.ref)) byRef.set(row.ref, row);
-  }
-  return refs.map((ref) => {
-    const row = byRef.get(ref) ?? null;
-    return { ref, row, target: row ? resolver.target(row) : { kind: "none" } };
+  const numbers = new Map<string, number>();
+  const numberOf = (key: string): number => {
+    let number = numbers.get(key);
+    if (number === undefined) {
+      number = numbers.size + 1;
+      numbers.set(key, number);
+    }
+    return number;
+  };
+  return turns.map((turn) => {
+    for (const row of turn.tools) if (row.ref !== undefined && !byRef.has(row.ref)) byRef.set(row.ref, row);
+    const refs = citedRefs(turn.answer);
+    const read: Array<{ ref: number | null; row: ASKGToolRow | null; target: ASKGSourceTarget }> = refs.length > 0
+      ? refs.map((ref) => {
+        const row = byRef.get(ref) ?? null;
+        return { ref, row, target: row ? resolver.target(row) : { kind: "none" } };
+      })
+      : turn.tools
+        .filter((row) => readSomething(row) && resolver.target(row).kind === "pane")
+        .map((row) => ({ ref: row.ref ?? null, row, target: resolver.target(row) }));
+    const sources = new Map<string, ASKGAnswerSource & { cites: number[] }>();
+    for (const { ref, row, target } of read) {
+      const key = sourceKey(ref, row, target);
+      const kept = sources.get(key);
+      if (kept) {
+        if (ref !== null) kept.cites.push(ref);
+        continue;
+      }
+      sources.set(key, { ref: ref === null ? null : numberOf(key), cites: ref === null ? [] : [ref], row, target });
+    }
+    return [...sources.values()];
   });
 }
 
@@ -452,16 +577,24 @@ export function answerReadNothing(turn: ASKGTurn): boolean {
 }
 
 /**
- * An answer as it is shared: its text, then each source on a line of its own
- * with the link that opens it for whoever reads it (`[2] HP NVDA --range 6M
- * <link>`), or what it read when no pane shows it. Chat draws the links as
- * the chips they open.
+ * An answer as it is shared: its text, its citations numbered as its chips
+ * are, then each source on a line of its own with the link that opens it for
+ * whoever reads it (`[2] HP NVDA --range 6M <link>`), or what it read when no
+ * pane shows it. Chat draws the links as the chips they open.
  */
 export function answerWithSourceLinks(
   answer: string,
-  sources: ReadonlyArray<{ label: string; url: string | null }>,
+  sources: readonly ASKGAnswerSource[],
+  line: (source: ASKGAnswerSource) => { label: string; url: string | null },
 ): string {
-  const text = withoutWrittenSourceLinks(answer).trim();
-  const lines = sources.map((source) => (source.url ? `${source.label} ${source.url}` : source.label));
+  const text = rewriteCitations(
+    withoutWrittenSourceLinks(answer),
+    citationNumbers(sources),
+    (numbers) => `[${numbers.join(", ")}]`,
+  ).trim();
+  const lines = sources.map((source) => {
+    const { label, url } = line(source);
+    return url ? `${label} ${url}` : label;
+  });
   return lines.length > 0 ? `${text}\n\n${lines.join("\n")}` : text;
 }

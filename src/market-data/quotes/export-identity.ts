@@ -5,26 +5,23 @@ import { parsePublicTickerKey } from "../../utils/exchanges";
 import { INDEX_POINTS_EXPORT_UNIT, isIndexLevel, YIELD_INDEX_EXPORT_UNIT } from "../market/index-level";
 import { delayedFeedLagMs } from "../market/freshness";
 import { quoteHeadlineTime, quoteSessionStateLabel } from "../market/status";
-import { isQuoteStaleForCurrentSession } from "./freshness";
+import { isQuoteStaleForDisplay } from "./freshness";
 
 /** The quotes Gloom Cloud serves, which an export cites by that name. */
 const CLOUD_PROVIDER_ID = "gloomberb-cloud";
-const CLOUD_SOURCE = "Gloom Cloud";
+export const CLOUD_SOURCE = "Gloom Cloud";
 
 /**
- * The columns a pane's quote export ends each row with, as `quote --csv` does:
- * the session and feed its figures are from, why a figure is missing, then
- * what the row is (its listing with the venue, the unit its prices are in),
- * where it comes from and when its price was observed.
+ * The columns a pane's quote export ends each row with, as `quote --csv` does: the session and feed
+ * its figures are from, why a figure is missing, then what the row is (its listing with the venue, the unit its prices are in), where it comes from and when its price was observed.
  */
 export const QUOTE_EXPORT_IDENTITY_HEADERS = [
   "Session", "Feed", "status", "symbol_or_series", "currency_or_unit", "interval", "source", "as_of",
 ] as const;
 
 /**
- * The unit a quote's price is in, as `quote --csv` names it: index points for
- * an index level, pct for a Cboe yield index, a pair's quote currency per base
- * (JPY per USD), else its currency.
+ * The unit a quote's price is in, as `quote --csv` names it: index points for an index level, pct for
+ * a Cboe yield index, a pair's quote currency per base (JPY per USD), else its currency.
  */
 export function quoteExportUnit(symbol: string, quote: Pick<Quote, "currency" | "instrumentType"> | null | undefined): string | null {
   const bare = parsePublicTickerKey(symbol).symbol;
@@ -36,13 +33,16 @@ export function quoteExportUnit(symbol: string, quote: Pick<Quote, "currency" | 
   return currency;
 }
 
-/** A broker's name by the id its quotes carry (`ibkr`: Interactive Brokers); null for no broker of that id. */
+/**
+ * The name of a source by the id its quotes carry as `providerId`: a broker (`ibkr`: Interactive Brokers) or a
+ * plugin's data provider, by the name it gives itself. Null for an id nothing registered answers to.
+ */
 export type BrokerNameOf = (providerId: string) => string | null | undefined;
 
 /**
  * Where a quote is from, as an export's `source` names it: Gloom Cloud, or
- * the broker whose feed it is, by its name. Blank for a source with no name
- * to give, never its internal id.
+ * the broker or plugin data provider whose feed it is, by its name. Blank for
+ * a source with no name to give, never its internal id.
  */
 export function quoteSourceName(quote: Pick<Quote, "providerId" | "priceVenue"> | null | undefined, brokerName?: BrokerNameOf): string {
   if (!quote) return "";
@@ -50,6 +50,19 @@ export function quoteSourceName(quote: Pick<Quote, "providerId" | "priceVenue"> 
   if (quote.priceVenue && (!quote.providerId || quote.providerId === CLOUD_PROVIDER_ID)) return quote.priceVenue;
   if (!quote.providerId || quote.providerId === CLOUD_PROVIDER_ID) return CLOUD_SOURCE;
   return brokerName?.(quote.providerId)?.trim() || "";
+}
+
+/**
+ * Where a set of quotes is from, as a source line names it: each source once, by name, joined with `and`
+ * (`Coinbase and Kraken`, `Gloom Cloud and Interactive Brokers`). Blank when any of them has no name to give: the
+ * line then leaves its source out rather than name only some of them, or call them all Gloom Cloud.
+ */
+export function quotesSourceName(
+  quotes: Iterable<Pick<Quote, "providerId" | "priceVenue"> | null | undefined>,
+  brokerName?: BrokerNameOf,
+): string {
+  const names = [...new Set([...quotes].filter((quote) => quote != null).map((quote) => quoteSourceName(quote, brokerName)))];
+  return names.length > 0 && names.every(Boolean) ? names.join(" and ") : "";
 }
 
 /**
@@ -87,17 +100,25 @@ export function coinPriceVenueText(
 /** Whether a quote's feed is live, delayed or stale, as the Feed cell of `quote` says it. */
 export function quoteExportFeed(quote: Quote | null | undefined, now = Date.now()): string {
   if (!quote) return "";
-  if (isQuoteStaleForCurrentSession(quote, now)) return "stale";
+  if (isQuoteStaleForDisplay(quote, now)) return "stale";
   return quote.dataSource === "live" || quote.dataSource === "delayed" ? quote.dataSource : "";
 }
 
 /**
  * The cells `QUOTE_EXPORT_IDENTITY_HEADERS` name for one row: `listing` is the
  * row's listing with its venue (BA:LSE), the as-of the ISO instant its Last
- * was observed (each row its own: Hong Kong's close beside New York's).
+ * was observed (each row its own: Hong Kong's close beside New York's), as
+ * `quote` dates the headline (quoteHeadlineTime) unless the row says when its
+ * Last is from (`asOf`: a book's after-hours print at the latest print).
  */
-export function quoteExportIdentityCells(listing: string, quote: Quote | null | undefined, now = Date.now(), brokerName?: BrokerNameOf): string[] {
-  const asOf = quote?.lastUpdated ? new Date(quoteHeadlineTime(quote)).toISOString() : "";
+export function quoteExportIdentityCells(
+  listing: string,
+  quote: Quote | null | undefined,
+  now = Date.now(),
+  brokerName?: BrokerNameOf,
+  rowAsOf?: string | null,
+): string[] {
+  const asOf = rowAsOf !== undefined ? rowAsOf ?? "" : quote?.lastUpdated ? new Date(quoteHeadlineTime(quote)).toISOString() : "";
   return [
     quote ? quoteSessionStateLabel(quote, now) ?? "" : "",
     quoteExportFeed(quote, now),

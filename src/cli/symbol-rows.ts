@@ -20,7 +20,7 @@ import { isUsSymbolVenue, LOOKUP_TIMEOUT_MS, movedAwayChange, tickerChangeLine, 
 import { isVenueAbroad } from "../tickers/listing-fate";
 import { serviceMarkedOtherListing } from "../tickers/company-name-listing";
 import { companyNameCase, sameCompany, shortCompanyName } from "../tickers/company-name";
-import { tickerHasListingSuffix } from "../sources/listing-symbols";
+import { listingSuffixCandidate, resolvedListingKey, tickerHasListingSuffix } from "../sources/listing-symbols";
 import { canonicalExchange, exchangeLabel, isUsListingExchange, parsePublicTickerKey, resolveExchangeTimeZone, storedKeyListing } from "../utils/exchanges";
 import { resolveTickerInstrumentKind } from "../tickers/instrument-kind";
 import { futuresGenericListing, parseFuturesGeneric } from "../utils/futures-generic";
@@ -29,14 +29,7 @@ import { isCurrencyPairListing } from "../utils/fx-market-hours";
 import { isCurrencyCode } from "../utils/currency-pair";
 import { logFailure } from "../utils/log-failure";
 
-/**
- * What became of one symbol of an add or remove. `needs_choice`: a symbol of
- * an add whose company moved or merged away, whose listing stopped trading, or
- * that matched only a listing abroad; it is not added, and the row offers what
- * to add instead. `not_a_symbol`: an entry refused before any lookup (`N/A`,
- * `$$$`, a price). `not_looked_up`: Gloom Cloud kept refusing its lookup, so
- * it is neither found nor missing, and is worth adding again.
- */
+/** What became of one symbol of an add or remove. */
 export type SymbolStatus =
   | "added" | "already_listed" | "removed" | "not_listed" | "not_found" | "needs_choice" | "failed" | "not_a_symbol" | "not_looked_up";
 
@@ -58,21 +51,14 @@ export interface SymbolRow extends Record<string, unknown> {
   readAs?: string;
   /** A not-found symbol's nearest listing in search, as the line names it: `USDNGN=X (US Dollar/Nigerian Naira)`. Only when asked for and found. */
   suggestion?: string;
-  /**
-   * A bare coin ticker read as something other than the coin (ETH as a fund, SOL as
-   * Solvay), and the pair to use instead. Also in `notes` when the symbol was added.
-   */
+  /** A bare coin ticker read as something other than the coin (ETH as a fund, SOL as Solvay), and the pair to use instead. */
   hint: string | null;
   /** A bare symbol several companies list: the first listings to choose from, and how many there are in all. */
   choices?: readonly ListingChoice[];
   listingCount?: number;
   /** What became of a symbol that asks for a choice, as `search` says it: "NEP became XIFR on 2025-02-03". */
   successor?: string;
-  /**
-   * The symbol the company that held the symbol trades as now (COF for DFS),
-   * when it moved or merged away. A row that needs a choice offers it; its
-   * listing is the match that was not stored.
-   */
+  /** The symbol the company that held the symbol trades as now (COF for DFS), when it moved or merged away. */
   tradesAs?: string | null;
   /** An added row's line saying that company moved or merged away, so the listing stored is another's. */
   changeNote?: string;
@@ -121,9 +107,8 @@ export function failedRow(input: string, error: Error, status: SymbolStatus = fa
 }
 
 /**
- * Why a row was not added or removed, as its line's parentheses say it: the
- * listings to choose from after a choice it asks for ("Choose an exchange for
- * NEP: NEP:SET, NEP:XHAM"), and after them what became of the symbol.
+ * Why a row was not added or removed, as its line's parentheses say it: the listings to choose from
+ * after a choice it asks for ("Choose an exchange for NEP: NEP:SET, NEP:XHAM"), and after them what became of the symbol.
  */
 export function failedReason(row: SymbolRow, subject: string): string {
   const text = reason(row.message ?? "", subject);
@@ -156,17 +141,14 @@ function successorOf(resolution: Pick<CliTicker, "change" | "formerIssuer">): Sy
 }
 
 /**
- * How recently another company may have left a symbol for its new holder to
- * need a choice: a list kept from then means that company. Earlier reuse
- * (FSBC, 2021) is added, its line saying who had it.
+ * How recently another company may have left a symbol for its new holder to need a choice: a list kept
+ * from then means that company.
  */
 const RECENT_REUSE_MS = 2 * 365 * 24 * 60 * 60_000;
 
 /**
- * Whether a listing trades outside the US: on a venue in another country's
- * time zone (DFS:LSE), or, on one the app cannot place, in another currency
- * (GNTY:PSX in rupees). Coins and perpetual markets, on venues that keep UTC,
- * and currency pairs (USDJPY=X, quoted in yen) trade in no country.
+ * Whether a listing trades outside the US: on a venue in another country's time zone (DFS:LSE), or, on
+ * one the app cannot place, in another currency (GNTY:PSX in rupees).
  */
 function isListedAbroad(ticker: TickerRecord): boolean {
   const venue = canonicalExchange(ticker.metadata.exchange);
@@ -188,12 +170,8 @@ type SymbolDeps = { store: TickerSource; dataProvider: DataProvider };
 const NO_SAVED_ROWS = { loadTicker: async () => null, loadAllTickers: async () => [] };
 
 /**
- * Whether a bare symbol also names a US listing: a US company had or has it
- * (its change history: DFS was Discover Financial Services), or it lists on
- * a US venue, by the venues the lookup saw or, when it asked none (a saved
- * row, read with no search), by search now, else by the symbol's own quote,
- * which names its US line first. When neither answers it counts as naming
- * one, so the match stays a choice.
+ * Whether a bare symbol also names a US listing: a US company had or has it (its change history: DFS
+ * was Discover Financial Services), or it lists on a US venue, by the venues the lookup saw or, when it asked none (a saved row, read with no search), by search now, else by the symbol's own quote, which names its US line first.
  */
 async function namesUsListing(resolution: CliTicker, deps: SymbolDeps): Promise<boolean> {
   if (resolution.change || resolution.formerIssuer) return true;
@@ -225,10 +203,8 @@ function abroadOnlyNote(resolution: CliTicker): string {
 }
 
 /**
- * What a bare symbol listed only abroad was more likely typed for: a
- * currency (MXN, mixi Inc in Stuttgart) or a US ticker one slip away (APPL,
- * Aptus Pharma in Mumbai, for AAPL). "APPL is one slip from AAPL (Apple
- * Inc.)" or "MXN is also a currency"; null when the symbol is likely meant as typed.
+ * What a bare symbol listed only abroad was more likely typed for: a currency (MXN, mixi Inc in
+ * Stuttgart) or a US ticker one slip away (APPL, Aptus Pharma in Mumbai, for AAPL).
  */
 async function meantInstead(symbol: string, deps: SymbolDeps): Promise<string | null> {
   if (symbol !== "USD" && /^[A-Z]{3}$/.test(symbol) && isCurrencyCode(symbol)) return `${symbol} is also a currency`;
@@ -277,12 +253,16 @@ function within(day: string | null, ms: number, now: number): boolean {
  * perpetual markets and currency pairs, which trade in no one country, too.
  */
 function choiceNeeded(
+  input: string,
   resolution: CliTicker,
   { onlyAbroad, meant }: { onlyAbroad: boolean; meant: string | null },
   now = Date.now(),
 ): { message: string; successor: string | null } | null {
   const symbol = bareUsShapedSymbol(resolution);
-  if (!symbol) return null;
+  if (!symbol) {
+    return !parsePublicTickerKey(symbolInputKey(input)).exchange && resolution.listingEnd && resolution.ended
+      ? { message: resolution.ended, successor: null } : null;
+  }
   const history = successorOf(resolution);
   const label = savedListingName(resolution.ticker).label;
   // A company that left lately: the match is another's, or that company's own line, still quoted.
@@ -340,30 +320,41 @@ export const NO_MATCH = /^No ticker match found for /;
  * count is always there, the others when there are any, and the symbols that
  * went nowhere are named so the list can be fixed.
  */
-export function summarizeSymbolRows(rows: readonly SymbolRow[], verb: Verb, repeated: number): string {
+export function summarizeSymbolRows(rows: readonly SymbolRow[], verb: Verb, repeated: number, { names = Infinity }: {
+  /** The most symbols a group names, the rest counted (`and 12 more`): a notice has room for a few lines. */
+  names?: number;
+} = {}): string {
   // An entry that is no symbol, or was not looked up, is named as it was written: `$$$`, `philip morris intl`.
   const inputs = (status: SymbolStatus) => rows.filter((row) => row.status === status)
     .map((row) => status === "not_a_symbol" || status === "not_looked_up" ? row.input.trim() : symbolInputKey(row.input));
+  const listed = (named: readonly string[], separator = ", ") => named.length > names
+    ? `${named.slice(0, names).join(separator)} and ${named.length - names} more`
+    : named.join(separator);
   const counts = SETTLED[verb]
     .map(([status, word], index) => ({ count: inputs(status).length, word, index }))
     .filter(({ count, index }) => index === 0 || count > 0)
     .map(({ count, word }) => `${count} ${word}`);
   const missing = inputs("not_found");
-  if (missing.length > 0) counts.push(`${missing.length} not found: ${missing.join(", ")}`);
+  if (missing.length > 0) counts.push(`${missing.length} not found: ${listed(missing)}`);
   const groups = [counts.join(", ")];
   const choices = inputs("needs_choice");
-  if (choices.length > 0) groups.push(`${choices.length} need${choices.length === 1 ? "s" : ""} a choice: ${choices.join(", ")}`);
+  if (choices.length > 0) groups.push(`${choices.length} need${choices.length === 1 ? "s" : ""} a choice: ${listed(choices)}`);
   const failed = inputs("failed");
-  if (failed.length > 0) groups.push(`${failed.length} not ${verb === "add" ? "added" : "removed"}: ${failed.join(", ")}`);
+  // Codes left for a choice of exchange that all list on one venue: the flag that adds them there.
+  const shared = verb === "add" ? sharedExchangeChoice(rows) : null;
+  const flag = shared
+    ? ` (${shared.inputs.length === failed.length ? "each lists" : `${shared.inputs.length} of them list`} on ${shared.exchange}: add them with --exchange ${shared.exchange})`
+    : "";
+  if (failed.length > 0) groups.push(`${failed.length} not ${verb === "add" ? "added" : "removed"}: ${listed(failed)}${flag}`);
   const unanswered = inputs("not_looked_up");
-  if (unanswered.length > 0) groups.push(`${unanswered.length} not looked up: ${unanswered.join(", ")}`);
+  if (unanswered.length > 0) groups.push(`${unanswered.length} not looked up: ${listed(unanswered)}`);
   const junk = inputs("not_a_symbol");
   if (junk.length > 0) {
-    groups.push(`${junk.length} not ${junk.length === 1 ? "a symbol" : "symbols"}: ${junk.join(junk.some((input) => input.includes(",")) ? "; " : ", ")}`);
+    groups.push(`${junk.length} not ${junk.length === 1 ? "a symbol" : "symbols"}: ${listed(junk, junk.some((input) => input.includes(",")) ? "; " : ", ")}`);
   }
   if (repeated > 0) groups.push(`${repeated} repeat${repeated === 1 ? "" : "s"} skipped`);
   // An add names the rows that landed off the list's main venues, to check or name with their venue (BP:LSE).
-  const off = verb === "add" ? offVenueSummary(rows) : null;
+  const off = verb === "add" ? offVenueSummary(rows, listed) : null;
   if (off) groups.push(off);
   return `${groups.join("; ")}.`;
 }
@@ -376,33 +367,67 @@ const MAIN_VENUE_SHARE = 0.1;
 /**
  * The rows of an add that landed outside the venues most of the list is on: a
  * London and Tokyo book's BP on NYSE and NTT on Warsaw, which a bare symbol
- * or a name can land on. Null for a short list, or one with no row off them.
+ * or a name can land on. A symbol typed with its venue (DANGCEM:NGX) went
+ * where it was asked to. Null for a short list, or one with no row off them.
  */
 function offVenueRows(rows: readonly SymbolRow[]): { main: string[]; rows: SymbolRow[] } | null {
-  // A pair or a coin has no venue to be off; the US exchanges are one market.
-  const market = (row: SymbolRow) => isUsListingExchange(row.exchange!) ? "US" : canonicalExchange(row.exchange!);
+  const { main, landed } = mainVenues(rows);
+  if (landed.length < MAIN_VENUES_FROM) return null;
+  const off = landed.filter((row) => !main.includes(rowMarket(row)) && !typedWithItsVenue(row));
+  return main.length > 0 && off.length > 0 ? { main, rows: off } : null;
+}
+
+/** Whether a row was typed with the venue it landed on (DANGCEM:NGX, DANGCEM.LG): asked for there, not landed there. */
+function typedWithItsVenue(row: SymbolRow): boolean {
+  const typed = symbolInputKey(row.input);
+  const venue = parsePublicTickerKey(typed).exchange || listingSuffixCandidate(typed)?.exchange;
+  return !!venue && rowMarket({ ...row, exchange: venue }) === rowMarket(row);
+}
+
+/** A pair or a coin has no venue to be off; the US exchanges are one market. */
+function rowMarket(row: SymbolRow): string {
+  return isUsListingExchange(row.exchange!) ? "US" : canonicalExchange(row.exchange!);
+}
+
+/** The rows of an add that landed on a venue, and the venues most of them did, the most first (`MAIN_VENUE_SHARE`). */
+function mainVenues(rows: readonly SymbolRow[]): { main: string[]; landed: SymbolRow[] } {
   const landed = rows.filter((row) => (row.status === "added" || row.status === "already_listed") && row.exchange
     && !isCurrencyPairListing(row.symbol ?? undefined, row.exchange) && !UNVENUED.has(canonicalExchange(row.exchange)));
-  if (landed.length < MAIN_VENUES_FROM) return null;
   const counts = new Map<string, number>();
-  for (const row of landed) counts.set(market(row), (counts.get(market(row)) ?? 0) + 1);
+  for (const row of landed) counts.set(rowMarket(row), (counts.get(rowMarket(row)) ?? 0) + 1);
   const main = [...counts].filter(([, count]) => count >= landed.length * MAIN_VENUE_SHARE).sort((a, b) => b[1] - a[1]).map(([venue]) => venue);
-  const off = landed.filter((row) => !main.includes(market(row)));
-  return main.length > 0 && off.length > 0 ? { main, rows: off } : null;
+  return { main, landed };
+}
+
+/**
+ * The one exchange the codes of an add left for a choice of exchange ("Choose an exchange for 8058: 8058:JPX,
+ * 8058:HKEX") all list on, with those codes as typed: the list's main venue among the exchanges they share, else the
+ * only one they share. `--exchange` with it adds them all there. Null for fewer than two such codes, or none shared.
+ */
+export function sharedExchangeChoice(rows: readonly SymbolRow[]): { exchange: string; inputs: string[] } | null {
+  const asked = rows.filter((row) => row.status === "failed" && (row.choices?.length ?? 0) > 0 && !row.successor);
+  if (asked.length < 2) return null;
+  const venues = asked.map((row) => new Set(row.choices!.flatMap((choice) => {
+    const exchange = parsePublicTickerKey(choice.key).exchange;
+    return exchange ? [canonicalExchange(exchange)] : [];
+  })));
+  const shared = [...venues[0]!].filter((venue) => venues.every((set) => set.has(venue)));
+  const exchange = mainVenues(rows).main.find((venue) => shared.includes(venue)) ?? (shared.length === 1 ? shared[0] : undefined);
+  return exchange ? { exchange, inputs: asked.map((row) => symbolInputKey(row.input)) } : null;
 }
 
 /** Venues a row is on that are no market of listings: currencies, coins, perpetuals. */
 const UNVENUED = new Set(["CCY", "CRYPTO", "FX"]);
 
 /** "8 landed outside the list's main venues (LSE, JPX): BP:NYSE, NTT:WSE, ...", each as typed beside the listing it went to. */
-function offVenueSummary(rows: readonly SymbolRow[]): string | null {
+function offVenueSummary(rows: readonly SymbolRow[], listed: (named: readonly string[]) => string = (named) => named.join(", ")): string | null {
   const off = offVenueRows(rows);
   if (!off) return null;
   const named = off.rows.map((row) => {
     const typed = symbolInputKey(row.input);
     return row.listing && typed !== row.listing ? `${typed} as ${row.listing}` : row.listing ?? typed;
   });
-  return `${off.rows.length} landed outside the list's main venues (${off.main.join(", ")}): ${named.join(", ")}`;
+  return `${off.rows.length} landed outside the list's main venues (${off.main.join(", ")}): ${listed(named)}`;
 }
 
 /** A message in a line's parentheses, without the subject the line already names or its closing stop. */
@@ -522,18 +547,20 @@ async function keepListVenue(
 
 type AddTicker = (ticker: TickerRecord) => { changed: boolean; ticker: TickerRecord };
 
+function memberListingKey({ metadata }: TickerRecord): string {
+  return resolvedListingKey(metadata.ticker, metadata.exchange);
+}
+
 /** One symbol of an add, decided: its row, and the error it failed with, if it did. */
 interface AddOutcome {
   row: SymbolRow;
   error: Error | null;
+  ticker?: TickerRecord;
 }
 
 /**
- * What one looked-up symbol of an add comes to, the same for a list and a
- * symbol alone: added (or already there), left for a choice (`choiceNeeded`,
- * or nothing lists under it while its company trades as another), or failed.
- * A match left for a choice is dropped from `staged` unless `added` holds it,
- * a listing an earlier symbol of the same add went to.
+ * What one looked-up symbol of an add comes to, the same for a list and a symbol alone: added (or
+ * already there), left for a choice (`choiceNeeded`, or nothing lists under it while its company trades as another), or failed.
  */
 async function settleAdd(
   input: string,
@@ -542,6 +569,7 @@ async function settleAdd(
   dataProvider: DataProvider,
   add: AddTicker,
   added: Set<string>,
+  members = new Map<string, TickerRecord>(),
 ): Promise<AddOutcome> {
   if (lookup.error) {
     const { error } = lookup;
@@ -551,7 +579,7 @@ async function settleAdd(
       : { row: failedRow(input, error), error };
   }
   const abroad = await settleAbroad(lookup, { store: staged, dataProvider });
-  const choice = choiceNeeded(lookup, abroad) ?? quotelessChoice(lookup);
+  const choice = choiceNeeded(input, lookup, abroad) ?? quotelessChoice(lookup);
   if (choice) {
     // The lookup saved the listing it matched; one that is in no list of this run is not kept.
     if (!added.has(lookup.ticker.metadata.ticker)) staged.discard(lookup.ticker.metadata.ticker);
@@ -560,7 +588,11 @@ async function settleAdd(
     }), error: null };
   }
   // Read back: an earlier symbol may have added this listing already.
-  const current = await staged.loadTicker(lookup.ticker.metadata.ticker) ?? lookup.ticker;
+  const key = memberListingKey(lookup.ticker);
+  const member = members.get(key);
+  const lookedUpKey = lookup.ticker.metadata.ticker;
+  const memberKey = member?.metadata.ticker;
+  const current = await staged.loadTicker(memberKey ?? lookedUpKey) ?? member ?? lookup.ticker;
   let result: ReturnType<AddTicker>;
   try {
     result = add(current);
@@ -569,22 +601,19 @@ async function settleAdd(
     return { row: failedRow(input, error), error };
   }
   if (result.changed) await staged.saveTicker(result.ticker);
+  if (memberKey && memberKey !== lookedUpKey && !added.has(lookedUpKey)) staged.discard(lookedUpKey);
   added.add(result.ticker.metadata.ticker);
+  members.set(key, result.ticker);
   // Another company had the symbol: the row says which, and what it trades as now.
   const history = successorOf(lookup);
   const quoteless = quotelessNote(lookup);
   return { row: listingRow(input, result.changed ? "added" : "already_listed", result.ticker, {
     notes: quoteless ? [...lookup.notes, quoteless] : lookup.notes, ended: lookup.ended ?? quoteless, hint: lookup.coinNote, readAs: lookup.readAs,
     extra: { ...history ? { changeNote: history.note, tradesAs: history.successor } : {}, ...abroad.abroad ? { abroad: abroad.abroad } : {} },
-  }), error: null };
+  }), error: null, ticker: result.ticker };
 }
 
-/**
- * Resolves the symbols several at a time and adds each that resolves; one that
- * does not never stops the rest, and one whose match needs a choice
- * (`settleAdd`) is left out, with nothing of it saved. Every change is
- * written once, at the end, or not at all for a dry run.
- */
+/** Resolves the symbols several at a time and adds each that resolves. */
 export async function addSymbols({
   symbols,
   exchange,
@@ -633,6 +662,7 @@ export async function addSymbols({
   const rows: SymbolRow[] = [];
   // Listings a symbol of this list was added to, which a later symbol's choice must not drop.
   const added = new Set<string>();
+  const byListing = new Map(members.map((ticker) => [memberListingKey(ticker), ticker]));
   for (const input of symbols) {
     const refusal = rejected.get(input);
     const resolution = resolved.get(input);
@@ -640,7 +670,7 @@ export async function addSymbols({
       rows.push(failedRow(input, refusal ?? new Error("Not looked up.")));
       continue;
     }
-    const { row } = await settleAdd(input, resolution, staged, dataProvider, add, added);
+    const { row } = await settleAdd(input, resolution, staged, dataProvider, add, added, byListing);
     rows.push(resolution.error && row.status !== "needs_choice" && failure ? failedRow(input, failure(resolution.error)) : row);
   }
   if (!dryRun) await staged.commit();
@@ -648,9 +678,8 @@ export async function addSymbols({
 }
 
 /**
- * `resolveCliTicker` for a symbol a list takes outside an add (`portfolio
- * position set`): a bare symbol that read as a future keeps the list's venue,
- * or asks, as an add does (`keepListVenue`). Saves the listing it settles on.
+ * `resolveCliTicker` for a symbol a list takes outside an add (`portfolio position set`): a bare
+ * symbol that read as a future keeps the list's venue, or asks, as an add does (`keepListVenue`).
  */
 export async function resolveListTicker(
   symbol: string,
@@ -666,12 +695,8 @@ export async function resolveListTicker(
 }
 
 /**
- * One symbol added as a symbol of a list is (`settleAdd`), for `watchlist add`
- * and `portfolio add` given one: a match a list would leave for a choice is
- * left for it alone too, and nothing of it saved. The single add fails fast
- * where a list waits and looks again: a refused lookup is the error, to retry.
- * The lookup comes back with the row, for what the single add prints beside
- * it, and so does the error of one that failed.
+ * One symbol added as a symbol of a list is (`settleAdd`), for `watchlist add` and `portfolio add`
+ * given one: a match a list would leave for a choice is left for it alone too, and nothing of it saved.
  */
 export async function addSymbol(
   input: string,
@@ -696,17 +721,16 @@ export async function addSymbol(
   } catch (caught) {
     lookup = { input, error: caught instanceof Error ? caught : new Error(String(caught)) };
   }
-  if (member) lookup = await keepListVenue(lookup, listVenues((await store.loadAllTickers()).filter(member)), { exchange, staged, dataProvider, retry });
-  const outcome = await settleAdd(input, lookup, staged, dataProvider, add, new Set());
+  const members = member ? (await store.loadAllTickers()).filter(member) : [];
+  if (member) lookup = await keepListVenue(lookup, listVenues(members), { exchange, staged, dataProvider, retry });
+  const outcome = await settleAdd(input, lookup, staged, dataProvider, add, new Set(), new Map(members.map((ticker) => [memberListingKey(ticker), ticker])));
   if (!dryRun) await staged.commit();
-  return { ...outcome, lookup: lookup.error ? null : lookup };
+  return { ...outcome, lookup: lookup.error ? null : { ...lookup, ticker: outcome.ticker ?? lookup.ticker } };
 }
 
 /**
- * How a typed symbol the command bar adds on its own is decided, as a symbol
- * of a pasted list is (`settleAdd`): a needs-choice row when it would not be
- * stored as it matched, else the row it would add, which says when it is
- * listed only abroad; null when nothing was looked up. Nothing is saved.
+ * How a typed symbol the command bar adds on its own is decided, as a symbol of a pasted list is
+ * (`settleAdd`): a needs-choice row when it would not be stored as it matched, else the row it would add, which says when it is listed only abroad; null when nothing was looked up.
  */
 export async function typedSymbolChoice(input: string, store: TickerSource, dataProvider: DataProvider): Promise<SymbolRow | null> {
   const symbol = input.trim().toUpperCase();

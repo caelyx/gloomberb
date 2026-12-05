@@ -1,7 +1,7 @@
 import { afterEach, expect, jest, test } from "bun:test";
 import { apiClient, setCloudApiFetchTransport, type AuthUser } from "../api-client";
 import { installTestWebSocket } from "../test-support/cloud-api";
-import { ChatController } from "../plugins/builtin/chat/controller";
+import { ChatController } from "../plugins/builtin/cloud/chat/controller";
 import { performEmailAuth } from "../account/auth-model";
 import { accountSession, registerAccountSession } from "../account/session";
 import type { AppState } from "../core/state/app/state";
@@ -331,6 +331,31 @@ test("a same-account credential refresh retires a pending write without resettin
   expect(h.baseline()).toBe(baseline);
   expect(h.memos()).toBe(memos);
   expect(h.controller.getStatus().revision).toBe(10);
+});
+
+test("a session check that confirms the restored account leaves the sync reading its workspace in flight", async () => {
+  let pulls = 0;
+  const asked = Promise.withResolvers<void>();
+  const pulled = Promise.withResolvers<Response>();
+  setCloudApiFetchTransport(async (url, init) => {
+    if (new URL(String(url)).pathname === "/auth/get-session") return Response.json({ user: accountA });
+    if (init?.method === "PUT") return Response.json({ revision: 11, updatedAt: "2026-10-25T00:00:00.000Z" });
+    pulls += 1;
+    asked.resolve();
+    return pulled.promise;
+  });
+  const h = sessionHarness(false);
+  const session = apiClient.getVerifiedSessionIdentity();
+  const sync = h.controller.requestSync({ reason: "startup" });
+  await asked.promise;
+  // Every launch: the restored session is checked while the first sync reads.
+  await apiClient.getSession();
+  pulled.resolve(Response.json({ snapshot: snapshot("cloud"), revision: 10, updatedAt: null }));
+  await sync;
+
+  expect(apiClient.getVerifiedSessionIdentity()).toBe(session);
+  expect(pulls).toBe(1);
+  expect(h.local()).toEqual({ account: "cloud" });
 });
 
 test("overlapping sign-ins publish readiness only after their credential changes finish in order", async () => {

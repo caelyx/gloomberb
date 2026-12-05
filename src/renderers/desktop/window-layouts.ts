@@ -4,7 +4,7 @@ import {
   type PaneRuntimeState,
 } from "../../core/state/app/state";
 import { createSavedLayoutId } from "../../layout/pane-layout-move";
-import { dockPane, floatAtRect, insertAtRootEdge, removePane } from "../../layout/pane-manager";
+import { detachPaneToFrame, dockPane, floatAtRect, insertAtRootEdge, removePane } from "../../layout/pane-manager";
 import {
   cloneLayout,
   createBlankLayout,
@@ -17,18 +17,7 @@ import type { DesktopSharedStateSnapshot, OtherWindowTab } from "../../types/des
 import { MAIN_WINDOW_ID, type ExtraWindowRecord } from "./screen-setup";
 import { applyProfileEdits, diffProfile, type ProfileJson } from "../../data/profile-merge";
 
-/**
- * Every full desktop window shows its own layout tabs from one shared config.
- * The config keeps every tab, in one order; each tab belongs to exactly one
- * window, the main window by default. A window is sent its projection: the
- * config with only its own tabs, its active tab as `layout`, and its own pane
- * state and focus. What a window sends back is merged against what it last
- * held, so it only ever changes what it changed: a window still drawing a
- * state from a moment ago never undoes another window's edit.
- *
- * Nothing here knows about a shell; the backend keeps one of these and sends
- * each window its projection.
- */
+/** Every full desktop window shows its own layout tabs from one shared config. */
 
 export interface WindowView {
   activeLayoutId: string;
@@ -70,10 +59,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return leftKeys.every((key) => deepEqual(left[key], right[key]));
 }
 
-/**
- * Gives every tab an id, and a new one to a tab that repeats an earlier tab's
- * id: tabs belong to windows by id. Returns the same config when all are set.
- */
+/** Gives every tab an id, and a new one to a tab that repeats an earlier tab's id: tabs belong to windows by id. */
 function ensureLayoutIds(config: AppConfig): AppConfig {
   const seen = new Set<string>();
   let changed = false;
@@ -124,9 +110,8 @@ function viewFromTab(tab: SavedLayout, statusBarVisible: boolean): WindowView {
 }
 
 /**
- * Settles a state after a change: every window shows tabs it owns, a window
- * left without tabs is gone, the main window keeps at least one, and the
- * config's active layout is the main window's.
+ * Settles a state after a change: every window shows tabs it owns, a window left without tabs is gone,
+ * the main window keeps at least one, and the config's active layout is the main window's.
  */
 function settle(state: WindowLayouts): WindowLayouts {
   const ids = new Set(state.config.layouts.map(layoutId));
@@ -161,9 +146,8 @@ function settle(state: WindowLayouts): WindowLayouts {
 }
 
 /**
- * The windows as the backend starts them: the config, the main window's live
- * state, and the extra windows this machine kept. A kept window whose tabs
- * are all gone is not opened again.
+ * The windows as the backend starts them: the config, the main window's live state, and the extra
+ * windows this machine kept.
  */
 export function createWindowLayouts(
   source: AppConfig,
@@ -232,11 +216,8 @@ function paneTicker(state: WindowLayouts, paneId: string, seen: Set<string>): st
 }
 
 /**
- * The tickers of panes in other windows that panes on any of a window's tabs
- * follow, so a link survives a pane moving to another window and the window
- * switching tabs. A source with no ticker yet is listed too, as "": its
- * follower stays linked. A source on another tab of the same window is not
- * one: links stay within a tab there.
+ * The tickers of panes in other windows that panes on any of a window's tabs follow, so a link
+ * survives a pane moving to another window and the window switching tabs.
  */
 function linkedTickersFor(state: WindowLayouts, windowId: string, shownLayout: LayoutConfig): Record<string, string> {
   const shownId = state.views[windowId]?.activeLayoutId;
@@ -322,10 +303,8 @@ function inSentOrder(layouts: SavedLayout[], sentIds: readonly string[], owns: (
 }
 
 /**
- * The plugins' settings with what a window changed in them since `before`,
- * value by value, the window's value winning where both changed one: an
- * alert another window or a `gloom` command added since stays when this
- * window's alert check rewrote the same list.
+ * The plugins' settings with what a window changed in them since `before`, value by value, the
+ * window's value winning where both changed one: an alert another window or a `gloom` command added since stays when this window's alert check rewrote the same list.
  */
 function mergedPluginConfig(shared: AppConfig["pluginConfig"], before: AppConfig["pluginConfig"], after: AppConfig["pluginConfig"]): AppConfig["pluginConfig"] {
   if (deepEqual(shared, before)) return after;
@@ -334,15 +313,8 @@ function mergedPluginConfig(shared: AppConfig["pluginConfig"], before: AppConfig
 }
 
 /**
- * Applies what `windowId` sent on top of the shared state, counting only what
- * changed since `base`, the state the window drew from. Settings and lists
- * take the window's value when it changed them. Tabs are matched by id: the
- * window's new tabs join it, its deleted tabs go, its edited tabs replace
- * theirs, and a new order of its own tabs is kept. A tab the window sends
- * that another window owns, which only a pulled or imported config does,
- * takes the content and stays where it is.
- *
- * With no base, everything the window sends counts as its change.
+ * Applies what `windowId` sent on top of the shared state, counting only what changed since `base`,
+ * the state the window drew from.
  */
 export function mergeWindowSnapshot(
   state: WindowLayouts,
@@ -369,9 +341,7 @@ export function mergeWindowSnapshot(
   const owners = { ...state.owners };
   const owns = (id: string) => ownerOf({ owners, views: state.views }, id) === windowId;
   const seen = new Set<string>();
-  // A tab the window made has no id until it takes a state back; a sync sent
-  // before then carries it without one again. It is the window's tab of that
-  // name that it did not send by id, not one more tab.
+  // A tab the window made has no id until it takes a state back; a sync sent before then carries it without one again.
   const sentIds = new Set(after.config.layouts.flatMap((entry) => (entry.id ? [entry.id] : [])));
   const unclaimed = state.config.layouts.filter((entry) => owns(layoutId(entry)) && !sentIds.has(layoutId(entry)));
   const sentTabs = after.config.layouts.map((entry) => {
@@ -443,9 +413,8 @@ export function mergeWindowSnapshot(
 }
 
 /**
- * Takes a whole config the backend changed (a broker profile, a popped-out
- * window's frame), keeping which window shows which tab. Its active layout
- * and pane state are the main window's.
+ * Takes a whole config the backend changed (a broker profile, a popped-out window's frame), keeping
+ * which window shows which tab.
  */
 export function replaceSharedConfig(
   state: WindowLayouts,
@@ -486,10 +455,7 @@ function dockDetachedPanes(layout: LayoutConfig): LayoutConfig {
   return layout.detached.reduce((next, entry) => dockPane(next, entry.instanceId), layout);
 }
 
-/**
- * Moves a tab to another window, where it becomes the active tab. A window
- * left without tabs closes; the main window keeps its last tab.
- */
+/** Moves a tab to another window, where it becomes the active tab. */
 export function moveLayoutToWindow(state: WindowLayouts, id: string, targetWindowId: string): WindowLayouts {
   if (layoutMoveBlock(state, id, targetWindowId)) return state;
   const target = state.views[targetWindowId]!;
@@ -640,5 +606,87 @@ export function activateLayout(state: WindowLayouts, windowId: string, id: strin
   return settle({
     ...state,
     views: { ...state.views, [windowId]: viewFromTab(tab, view.statusBarVisible) },
+  });
+}
+
+function tabHolds(tab: SavedLayout | undefined, paneId: string): boolean {
+  return !!tab && !!findPaneInstance(tab.layout, paneId);
+}
+
+/** A tab without `paneId`, its pane state and focus with it. */
+function tabWithout(tab: SavedLayout, paneId: string): SavedLayout {
+  const { [paneId]: _gone, ...paneState } = tab.paneState ?? {};
+  return {
+    ...tab,
+    layout: removePane(tab.layout, paneId),
+    ...(tab.paneState ? { paneState } : {}),
+    ...(tab.focusedPaneId === paneId ? { focusedPaneId: null } : {}),
+  };
+}
+
+/**
+ * Popped-out panes at work keep their windows. Only the popped-out panes of
+ * the main window's shown tab have one, so while a pane there is at work (an
+ * Ask Gloom answer coming in, as its window reports) it stays in that tab,
+ * whatever changed the tab shown:
+ *
+ * - another tab shown there (a switch from any window, a pane focused from
+ *   another one, a pulled config) takes it along, out of the tab it left, as a
+ *   window's own switch takes a pane at work along (`core/state/app/busy-panes.ts`);
+ * - a change that leaves it out puts it back: a deleted tab, an undo, a
+ *   window's sync built on a state from before it came;
+ * - a sync built on a state from before it left does not put it back in the
+ *   tab it left, so it is in one tab only.
+ *
+ * It leaves only by what the person does to it: closing its window, which
+ * ends it, docking it, or moving it to another window (`closeDetachedPane`,
+ * `dockDetachedPane`, `movePaneToWindow`).
+ */
+export function keepBusyPopOuts(before: WindowLayouts, after: WindowLayouts, busyPaneIds: ReadonlySet<string>): WindowLayouts {
+  if (busyPaneIds.size === 0 || before === after) return after;
+  let next = after;
+  for (const paneId of busyPaneIds) {
+    const entry = before.config.layout.detached.find((candidate) => candidate.instanceId === paneId);
+    if (entry) next = keepPopOut(before, next, paneId, entry);
+  }
+  return next;
+}
+
+function keepPopOut(
+  before: WindowLayouts,
+  after: WindowLayouts,
+  paneId: string,
+  entry: LayoutConfig["detached"][number],
+): WindowLayouts {
+  const view = after.views[MAIN_WINDOW_ID]!;
+  const shownId = view.activeLayoutId;
+  const leftId = before.views[MAIN_WINDOW_ID]!.activeLayoutId;
+  const shownHolds = !!findPaneInstance(after.config.layout, paneId);
+  const heldBefore = (id: string) => tabHolds(before.config.layouts.find((tab) => layoutId(tab) === id), paneId);
+  // The tab it left, when it is not in the tab shown, and any tab it came back to.
+  const strays = after.config.layouts.filter((tab) => {
+    const id = layoutId(tab);
+    return id !== shownId && tabHolds(tab, paneId) && ((!shownHolds && id === leftId) || !heldBefore(id));
+  });
+  if (shownHolds && strays.length === 0) return after;
+
+  const instance = findPaneInstance(before.config.layout, paneId)!;
+  const layouts = after.config.layouts.map((tab) => {
+    if (strays.includes(tab)) return tabWithout(tab, paneId);
+    if (shownHolds || layoutId(tab) !== shownId) return tab;
+    const withInstance: LayoutConfig = {
+      ...tab.layout,
+      instances: [...tab.layout.instances.filter((candidate) => candidate.instanceId !== paneId), instance],
+    };
+    return { ...tab, layout: detachPaneToFrame(withInstance, paneId, entry) };
+  });
+  const livePaneState = before.views[MAIN_WINDOW_ID]!.paneState[paneId];
+  const keepPaneState = !shownHolds && livePaneState && !view.paneState[paneId];
+  return settle({
+    ...after,
+    config: { ...after.config, layouts },
+    views: keepPaneState
+      ? { ...after.views, [MAIN_WINDOW_ID]: { ...view, paneState: { ...view.paneState, [paneId]: livePaneState } } }
+      : after.views,
   });
 }

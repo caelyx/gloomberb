@@ -1,14 +1,17 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { AppPersistence } from "../data/app-persistence";
 import { TickerRepository } from "../data/ticker-repository";
+import type { Quote } from "../types/financials";
 import { createTestDataProvider, createTestQuote } from "../test-support/data-provider";
 import {
   joinCompanyNameWords, listCoinNotes, ListingArgError, listingChoiceNote, listingVenues, loadForListing, notTradedMessage, otherCompanyHomeNote,
-  parseListingArg, readShareClassCode, resolveCliListing, usListingsOnlyMessage,
+  parseListingArg, quotedListingChoiceNotes, readShareClassCode, resolveCliListing, usListingsOnlyMessage,
 } from "./listing-arg";
 import { LISTING_SEARCH_LIMIT } from "../tickers/search";
 import { FUTURES_CONTRACTS } from "../market-data/futures-board";
 import { resetBoardCoins } from "./board-coins";
+import { sameListingKey } from "./symbol-args";
+import { readSymbolList } from "./symbol-list";
 
 const persistences: AppPersistence[] = [];
 
@@ -21,6 +24,7 @@ afterEach(() => {
 
 test("VX=F, written as CL=F is for a root VIX futures do not list it for, is the front generic VX1, and says so", () => {
   expect(parseListingArg("vx=f")).toEqual({ symbol: "VX1", exchange: "", key: "VX1", readAs: "Read VX=F as VX1, the front VIX future.", readFromName: true });
+  expect(() => parseListingArg("vx=f", null, { currentSnapshot: true })).toThrow(ListingArgError);
 });
 
 test("SYM:EXCH and --exchange name the same listing through the exchange aliases, and must agree", () => {
@@ -50,6 +54,28 @@ test("SYM:EXCH and --exchange name the same listing through the exchange aliases
   expect(() => parseListingArg("SAN:EPA", "LON")).toThrow("SAN:EPA names exchange EPA, but --exchange names LSE.");
   // With several symbols, --exchange only fills in the ones without their own.
   expect(parseListingArg("SAN:EPA", "LSE", { ownExchangeWins: true }).key).toBe("SAN:EPA");
+  // So does a vendor's suffix: 9988.HK in a Tokyo paste added with --exchange JPX was looked for on JPX and not found.
+  expect(parseListingArg("9988.HK", "JPX", { ownExchangeWins: true, listingSuffix: true }).key).toBe("9988:HKEX");
+  expect(parseListingArg("8053", "JPX", { ownExchangeWins: true, listingSuffix: true }).key).toBe("8053:JPX");
+});
+
+test("an unquoted Hong Kong ticker with a suffix resolves to its exact exchange", async () => {
+  const deps = { store: { loadTicker: async () => null, loadAllTickers: async () => [] }, dataProvider: createTestDataProvider() };
+  expect(await resolveCliListing("0011.HK", undefined, deps, { venueSuffix: true })).toMatchObject({
+    symbol: "0011", exchange: "HKEX", key: "0011:HKEX", request: { symbol: "0011:HKEX", exchange: "HKEX" },
+  });
+});
+
+test("a quote list spots one listing however its entries write it: venue suffix, key or share-class separator", () => {
+  // quote D05.SI D05:SGX VOD.L VOD:LSE BRK-B BRK.B asks each listing once and names the repeats.
+  for (const same of [[["D05.SI"], ["D05:SGX"], ["d05:sgx"], ["D05", "SGX"]], [["VOD.L"], ["VOD:LSE"]],
+    [["0700.HK"], ["0700:HKEX"]], [["BRK-B"], ["BRK.B"], ["BRK/B"]]] as const) {
+    const keys = same.map(([typed, exchange]) => sameListingKey(typed, exchange));
+    expect(new Set(keys).size, keys.join(" ")).toBe(1);
+  }
+  // A share class's letter is no venue's suffix, and two venues are two listings.
+  expect(sameListingKey("BRK.B", null)).not.toBe(sameListingKey("BRK", null));
+  expect(sameListingKey("SAN", "EPA")).not.toBe(sameListingKey("SAN", "BME"));
 });
 
 test("a separator or quote marks left on a pasted ticker never reach the listing search, and a separator is named", () => {
@@ -58,6 +84,29 @@ test("a separator or quote marks left on a pasted ticker never reach the listing
   // Quote marks alone say nothing; an exchange still has to agree with --exchange.
   expect(parseListingArg("'AAPL'")).toEqual({ symbol: "AAPL", exchange: "", key: "AAPL" });
   expect(() => parseListingArg("SAN:EPA;", "LON")).toThrow("SAN:EPA names exchange EPA, but --exchange names LSE.");
+});
+
+test("pasted prices and dates are not listings, but numeric codes and venue suffixes are", async () => {
+  const figures = ["106.2p", "4.12.2026", "2026-12-04", "4/12/2026", "£1.06", "1.234,5", "106,2p"];
+  const inputs = ["4502:JPX", "6098", "7203.L", ...figures];
+  const typed = await readSymbolList({ args: inputs, stdinPiped: false });
+  const pasted = await readSymbolList({ args: ["-"], readStdin: async () => inputs.join("\n") });
+  for (const result of [typed, pasted]) {
+    expect(result.symbols).toEqual(inputs.slice(0, 3));
+    for (const figure of figures) expect(result.notes.join(" ")).toContain(figure);
+  }
+});
+
+test("an exact major home-market name wins over a bare match abroad, not an explicit listing", async () => {
+  const deps = { store: { loadTicker: async () => null, loadAllTickers: async () => [] }, dataProvider: createTestDataProvider({
+    getQuote: async (symbol) => createTestQuote({ symbol, exchangeName: "WSE", currency: "PLN" }),
+  }) };
+  for (const [name, key] of [["NTT", "9432:JPX"], ["KDDI", "9433:JPX"]] as const) {
+    const listing = await resolveCliListing(name, null, deps, { companyWord: false, listingAbroad: false });
+    expect(listing.key).toBe(key);
+    expect(listing.readAs).toContain(key);
+  }
+  expect((await resolveCliListing("NTT:WSE", null, deps)).key).toBe("NTT:WSE");
 });
 
 test("a futures board code no security uses is its future; one a security keeps, or one with a venue, stays as typed", () => {
@@ -77,6 +126,81 @@ test("a futures board code no security uses is its future; one a security keeps,
   expect(parseListingArg("clz26").key).toBe("CLZ26.NYM");
   expect(parseListingArg("ZNH27").key).toBe("ZNH27.CBT");
   expect(parseListingArg("ABCX26").key).toBe("ABCX26");
+});
+
+test("a bare code whose own line stopped is read on the line that still trades, and every note names that line", async () => {
+  // /market/search?q=SOL and the bare quote on 2026-11-21: `fn DES SOL` drew Soul Pattinson's ASX row while its
+  // warnings named Emeren Group's NYSE receipt, which last traded on 12 Dec 2025.
+  const persistence = new AppPersistence(":memory:");
+  persistences.push(persistence);
+  const store = new TickerRepository(persistence.tickers);
+  const delisting = { status: "inactive" as const, lastTradeDate: "2025-12-12", historyStart: "2016-01-04" };
+  const emeren = "Emeren Group Ltd American Depositary Shares, each representing 10 shares";
+  const soul = "Washington H. Soul Pattinson and Company Limited";
+  const row = { providerId: "test", symbol: "SOL", type: "Common Stock" };
+  const quotes: Record<string, Quote> = {
+    "SOL": createTestQuote({ symbol: "SOL", name: emeren, listingExchangeName: "NYSE", currency: "USD", instrumentType: "EQUITY", delisting }),
+    "SOL:ASX": createTestQuote({ symbol: "SOL.AX", name: soul, listingExchangeName: "ASX", currency: "AUD", instrumentType: "EQUITY" }),
+  };
+  const dataProvider = createTestDataProvider({
+    search: async () => [
+      { ...row, name: emeren, exchange: "NYSE", currency: "USD", delisting },
+      { ...row, name: soul, exchange: "ASX", currency: "AUD", homeListing: true },
+      { ...row, name: "Solvay SA", exchange: "XETRA", currency: "EUR" },
+    ],
+    // The bare code's own quote is Emeren's; one asked on ASX, by key or by venue, is Soul Pattinson's.
+    getQuote: async (symbol, exchange) => {
+      const quote = quotes[exchange && !symbol.includes(":") ? `${symbol}:${exchange}` : symbol];
+      if (!quote) throw new Error(`No quote for ${symbol}`);
+      return quote;
+    },
+  });
+  const deps = { store, dataProvider };
+
+  // Read by its venue, so a report that loads the store by key draws Soul Pattinson, the listing its notes name.
+  const sol = await resolveCliListing("SOL", undefined, deps);
+  expect(sol).toMatchObject({ key: "SOL:ASX", request: { symbol: "SOL:ASX", exchange: "ASX" }, bareRead: true });
+  expect(await quotedListingChoiceNotes(sol, deps)).toEqual([
+    "SOL:NYSE (Emeren Group): Last traded 12 Dec 2025, so SOL is read as SOL:ASX.",
+    "SOL -> ASX (Washington H. Soul Pattinson); also SOL:XETRA, Solvay",
+    `SOL is ${soul}. Also a coin: SOL-USD.`,
+  ]);
+  // Soul Pattinson saved under the bare key from the command bar stands for it as it is: the stopped US line never
+  // takes the symbol from it, and the notes still name the row drawn.
+  await store.createTicker({ ticker: "SOL", exchange: "ASX", currency: "AUD", name: soul, portfolios: [], watchlists: [], positions: [], custom: {}, tags: [] });
+  const saved = await resolveCliListing("SOL", undefined, deps);
+  expect(saved).toMatchObject({ key: "SOL", request: { symbol: "SOL", exchange: "ASX" }, saved: { metadata: { name: soul } } });
+  expect(await quotedListingChoiceNotes(saved, deps)).toEqual([
+    "SOL -> ASX (Washington H. Soul Pattinson); also SOL:XETRA, Solvay",
+    `SOL is ${soul}. Also a coin: SOL-USD.`,
+  ]);
+});
+
+test("a bare US code names the listing the service marks by the word under another code", async () => {
+  // /market/search?q=LINK on 2026-11-21: the command bar on a Hong Kong desk leads with Link REIT's 0823, `fn DES LINK`
+  // reads Interlink on NASDAQ, and says where the other is.
+  const persistence = new AppPersistence(":memory:");
+  persistences.push(persistence);
+  const store = new TickerRepository(persistence.tickers);
+  const dataProvider = createTestDataProvider({
+    search: async () => [
+      { providerId: "test", symbol: "0823", name: "Link Real Estate Investment Trust", exchange: "HKEX", currency: "HKD", type: "Common Stock",
+        homeListing: true, searchAliases: ["LINK"] },
+      { providerId: "test", symbol: "LINK", name: "Interlink Electronics, Inc.", exchange: "NASDAQ", currency: "USD", type: "Common Stock" },
+      { providerId: "test", symbol: "LINK", name: "Link Net Tbk.", exchange: "JAKARTA", currency: "IDR", type: "Common Stock" },
+    ],
+    getQuote: async (symbol) => {
+      if (symbol !== "LINK") throw new Error(`No quote for ${symbol}`);
+      return createTestQuote({ symbol: "LINK", name: "Interlink Electronics, Inc.", listingExchangeName: "NASDAQ", currency: "USD", instrumentType: "EQUITY" });
+    },
+  });
+  const deps = { store, dataProvider };
+  const link = await resolveCliListing("LINK", undefined, deps);
+  expect(link).toMatchObject({ key: "LINK", request: { symbol: "LINK", exchange: "" } });
+  expect(await quotedListingChoiceNotes(link, deps)).toEqual([
+    "LINK = Interlink Electronics (NASDAQ); Link Real Estate Investment Trust is 0823:HKEX",
+    "LINK is Interlink Electronics, Inc. Also a coin: LINK-USD.",
+  ]);
 });
 
 test("an exchange code the app does not know is refused unless the symbol trades there", async () => {
@@ -101,15 +225,59 @@ test("an exchange code the app does not know is refused unless the symbol trades
   // A venue only search knows is still the symbol's own listing; data requests go by its key.
   expect((await resolveCliListing("SAN", "BVL", deps)).request).toEqual({ symbol: "SAN:BVL", exchange: "BVL" });
 
-  // Sanofi in Paris saved under the bare key: the bare symbol is still its US listing, read as with nothing saved.
+  // Sanofi in Paris saved under the bare key: the bare symbol is still its US listing, read by its venue so a report
+  // that loads the store by key draws Banco Santander, the listing its warnings name, never the Sanofi row.
   await store.createTicker({
     ticker: "SAN", exchange: "EPA", currency: "EUR", name: "Sanofi", portfolios: [], watchlists: [], positions: [], custom: {}, tags: [],
   });
   const bare = await resolveCliListing("SAN", undefined, deps);
   expect(bare.saved).toBeNull();
-  expect(bare.request).toEqual({ symbol: "SAN", exchange: "" });
+  expect(bare).toMatchObject({ key: "SAN:NYSE", request: { symbol: "SAN:NYSE", exchange: "NYSE" }, bareRead: true });
   expect((await resolveCliListing("SAN:XPAR", undefined, deps)).saved?.metadata.name).toBe("Sanofi");
   expect((await resolveCliListing("SAN:NYSE", undefined, deps)).saved).toBeNull();
+});
+
+test("IDX, KLSE, BKK and IST are the venues they name, typed either way, unless a row is saved on the code itself", async () => {
+  const persistence = new AppPersistence(":memory:");
+  persistences.push(persistence);
+  const store = new TickerRepository(persistence.tickers);
+  // Search lists Indocement on the code the app keys Jakarta's listings by.
+  const dataProvider = createTestDataProvider({
+    search: async () => [{ providerId: "test", symbol: "INTP", name: "PT Indocement Tunggal Prakarsa Tbk", exchange: "JAKARTA", currency: "IDR", type: "Common Stock" }],
+  });
+  const deps = { store, dataProvider };
+  expect(await resolveCliListing("INTP:IDX", undefined, deps)).toMatchObject({
+    key: "INTP:JAKARTA", readAs: "Read INTP:IDX as INTP:JAKARTA.", request: { symbol: "INTP:JAKARTA", exchange: "JAKARTA" },
+  });
+  // As spreadsheets write it, venue first, and by its MIC.
+  expect(await resolveCliListing("IDX:INTP", undefined, deps)).toMatchObject({ key: "INTP:JAKARTA", readAs: "Read IDX:INTP as INTP:JAKARTA." });
+  expect((await resolveCliListing("INTP", "XIDX", deps)).key).toBe("INTP:JAKARTA");
+  for (const [typed, key] of [["1155:KLSE", "1155:BURSAMY"], ["PTT:BKK", "PTT:SET"], ["THYAO:IST", "THYAO:BIST"], ["VNM:HSX", "VNM:HOSE"]]) {
+    expect((await resolveCliListing(typed, undefined, deps)).key, typed).toBe(key);
+  }
+  // A row saved on the code as it was typed stays that row; IDX before a venue the app knows is the US fund's symbol.
+  await store.createTicker({
+    ticker: "BBCA", exchange: "IDX", currency: "IDR", name: "Bank Central Asia", portfolios: [], watchlists: [], positions: [], custom: {}, tags: [],
+  });
+  expect(await resolveCliListing("BBCA:IDX", undefined, deps)).toMatchObject({ key: "BBCA:IDX", saved: { metadata: { name: "Bank Central Asia" } } });
+  expect(parseListingArg("IDX:ARCA").key).toBe("IDX:ARCA");
+});
+
+test("XPHS names the Philippine listing when a US stock shares its ticker", async () => {
+  const persistence = new AppPersistence(":memory:");
+  persistences.push(persistence);
+  const store = new TickerRepository(persistence.tickers);
+  const dataProvider = createTestDataProvider({
+    search: async () => [
+      { providerId: "test", symbol: "SM", name: "SM Energy", exchange: "NYSE", currency: "USD", type: "Common Stock" },
+      { providerId: "test", symbol: "SM", name: "SM Investments", exchange: "XPHS", currency: "PHP", type: "Common Stock" },
+    ],
+  });
+  const deps = { store, dataProvider };
+  expect(await resolveCliListing("SM:XPHS", undefined, deps)).toMatchObject({
+    key: "SM:XPHS", request: { symbol: "SM:XPHS", exchange: "XPHS" },
+  });
+  expect((await resolveCliListing("SM:NYSE", undefined, deps)).key).toBe("SM:NYSE");
 });
 
 test("BRK B and BRKB are Berkshire's class B, the saved row first, never the ETN named for it, naming the code's lines abroad", async () => {
@@ -663,6 +831,28 @@ test("a code its exchange withdrew is that company, gone on its day for its reas
   expect(await notTradedMessage(await resolveCliListing("0011", "BURSAMY", deps), deps)).toBeNull();
 });
 
+test("name search starts before the bare quote answers, but a real ticker still wins", async () => {
+  const persistence = new AppPersistence(":memory:");
+  persistences.push(persistence);
+  const quote = Promise.withResolvers<ReturnType<typeof createTestQuote>>();
+  const searches: string[] = [];
+  const dataProvider = createTestDataProvider({
+    search: async (query) => {
+      searches.push(query);
+      return [{ providerId: "test", symbol: "AVGO", name: "Broadcom Inc.", exchange: "NASDAQ", type: "Common Stock", currency: "USD", homeListing: true }];
+    },
+    getQuote: async () => quote.promise,
+  });
+  const listing = resolveCliListing("Broadcom", undefined, { dataProvider, store: new TickerRepository(persistence.tickers) });
+  try {
+    await Bun.sleep(0);
+    expect(searches).toContain("Broadcom");
+  } finally {
+    quote.resolve(createTestQuote({ symbol: "BROADCOM", currency: "USD" }));
+    expect((await listing).key).toBe("BROADCOM");
+  }
+});
+
 test("a company's name typed where any command takes a symbol is read as quote reads it, and words typed apart as one name first", async () => {
   const persistence = new AppPersistence(":memory:");
   persistences.push(persistence);
@@ -678,7 +868,9 @@ test("a company's name typed where any command takes a symbol is read as quote r
     "elbit systems": [line("ESLT", "Elbit Systems Ltd.", "NASDAQ", true), line("ESLT", "Elbit Systems Ltd.", "TASE")],
   };
   answers.elbit = answers["elbit systems"]!;
-  const quoted = new Set(["MTN", "AAPL", "MSFT", "NPN:JSE", "UNH:NYSE", "MTN:JSE", "ESLT:NASDAQ"]);
+  // As on 28 Nov 2026: "yen" and "yen sun" find Yen Sun Technology in Taipei; REAL is The RealReal.
+  answers.yen = answers["yen sun"] = [line("6275", "Yen Sun Technology Corp.", "TWSE", true)];
+  const quoted = new Set(["MTN", "AAPL", "MSFT", "NPN:JSE", "UNH:NYSE", "MTN:JSE", "ESLT:NASDAQ", "REAL", "6275:TWSE"]);
   const searched: string[] = [];
   const dataProvider = createTestDataProvider({
     search: async (query) => {
@@ -699,6 +891,15 @@ test("a company's name typed where any command takes a symbol is read as quote r
   // A real ticker wins over a name; `quote`, which reads names after its own request, can leave words to it.
   expect((await resolveCliListing("MTN", undefined, deps)).key).toBe("MTN");
   expect((await resolveCliListing("Naspers", undefined, deps, { companyWord: false })).key).toBe("NASPERS");
+  // A word nothing trades as that names a currency is that currency, never a company named after it; a ticker still wins,
+  // and a company named in its words is still read.
+  for (const word of ["yen", "Yen"]) {
+    await expect(resolveCliListing(word, undefined, deps, { command: "history" })).rejects.toMatchObject({
+      message: `${word} is a currency (JPY), not a ticker.`, details: "Its rate: gloom fx JPY\nIts pair: gloom history USDJPY=X" });
+  }
+  await expect(resolveCliListing("yen", undefined, deps)).rejects.toMatchObject({ details: "Its rate: gloom fx JPY\nIts pair: gloom quote USDJPY=X" });
+  expect((await resolveCliListing("real", undefined, deps)).key).toBe("REAL");
+  expect((await resolveCliListing("Yen Sun", undefined, deps)).key).toBe("6275:TWSE");
 
   // "MTN Group": Group alone is read as UnitedHealth, so the words are tried together first, and are MTN Group.
   const read = async (words: string[]) => Promise.all(words.map(async (typed) => ({ typed, listing: await resolveCliListing(typed, undefined, deps) })));

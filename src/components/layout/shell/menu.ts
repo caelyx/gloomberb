@@ -39,7 +39,7 @@ export interface PaneMenuEntry {
   action: () => void;
 }
 
-/** A pane's header toggle (the zap), repeated in its menu so the keyboard reaches it. */
+/** A pane's header toggle (a quick setting), repeated in its menu so the keyboard reaches it. */
 export interface PaneMenuQuickSetting {
   key: string;
   label: string;
@@ -56,10 +56,8 @@ export interface PaneMenuLayoutMove {
 }
 
 /**
- * The pane's own actions at the top of its menu: every footer hint with its
- * key, a footer shortcut such as `!`, then what the pane's kit controls add
- * (sort, filters, tabs). So the menu is the full list of what the keyboard can
- * do in this pane, even when a narrow footer cuts hints off.
+ * The pane's own actions at the top of its menu: every footer hint with its key, a footer shortcut
+ * such as `!`, then what the pane's kit controls add (sort, filters, tabs).
  */
 export function paneFooterMenuItems(footer: CombinedPaneFooter | undefined): ContextMenuItem[] {
   if (!footer) return [];

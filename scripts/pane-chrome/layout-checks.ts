@@ -1,5 +1,7 @@
 import { click, evaluate, frames, sleep, waitFor, type Cdp } from "./browser";
 import { LAYOUT_MEASURE, layoutFailures, type LayoutMeasure } from "./layout-measure";
+import { REACH_MEASURE, describeReach, type ReachMeasure } from "./reach-measure";
+import { key } from "./web-app";
 
 /**
  * Where content stops on the desktop and the web (layout-fixture.tsx): at
@@ -7,8 +9,8 @@ import { LAYOUT_MEASURE, layoutFailures, type LayoutMeasure } from "./layout-mea
  * and every wrapped text uses the width it sits in. A box sized in cells, or
  * text wrapped at a count of columns, leaves a band above the footer or a gap
  * at the right edge that grows and shrinks with the pane. The open
- * Trials study, and the Changelog version and the release in it, are opened
- * as a person does, by double clicking a row, and each level is measured.
+ * Changelog version and the release in it are opened as a person does, by
+ * double clicking a row, and each level is measured.
  *
  * The full registry, on the real web build: `bun run check:pane-layout`
  * (layout-sweep.ts).
@@ -21,7 +23,7 @@ interface LayoutStep {
 }
 
 /** Window sizes: a laptop, a desktop, and a narrow window taller than it is wide. */
-export const LAYOUT_SIZES = [
+const LAYOUT_SIZES = [
   { width: 1280, height: 720 },
   { width: 1440, height: 900 },
   { width: 720, height: 900 },
@@ -32,8 +34,10 @@ const RESTORE = { width: 1400, height: 900 };
 
 /** `opens`: what a double click on a row opens, then on a row in that, and so on. */
 const PANES: Array<{ id: string; label: string; opens?: string[] }> = [
-  { id: "trials", label: "Trials study", opens: ["a study"] },
   { id: "changelog", label: "Changelog version and release", opens: ["a version", "a release"] },
+  { id: "askg", label: "Ask Gloom answer" },
+  { id: "risk", label: "10-K risk factors" },
+  { id: "ek", label: "8-K events feed" },
   { id: "reader", label: "article reader" },
   { id: "markdown", label: "markdown in a detail body" },
   { id: "prose", label: "prose paragraphs in a detail body" },
@@ -152,3 +156,203 @@ export const layoutSteps: LayoutStep[] = PANES.flatMap(({ id, label, opens }) =>
     if (problems.length > 0) fail(problems.join("\n     "));
   },
 })));
+
+/**
+ * Prose a pane sets in the app's own type reads in the reading column
+ * (`ReaderMeasure`, reader-text.tsx): a call's transcript and summary, an Ask
+ * Gloom answer with its tables and citations, and a 10-K's risk factors. In
+ * a wide window the column is the measure of its type, centred, and no line
+ * holds more characters than that; in a narrow one it takes the pane's width.
+ * Nothing in it runs past its edge.
+ */
+const MEASURED: Array<{ query: string; pane: string; label: string; shows: string }> = [
+  { query: "pane=calls&reader=transcript", pane: "calls", label: "a call's transcript", shows: "Mara Ellison" },
+  { query: "pane=calls&reader=summary", pane: "calls", label: "a call's summary", shows: "Analysts Pressed On" },
+  { query: "pane=askg", pane: "askg", label: "an Ask Gloom answer", shows: "Change over" },
+  { query: "pane=risk", pane: "risk", label: "a 10-K's risk factors", shows: "All Risk Factors" },
+];
+
+const READING_COLUMN = (paneId: string) => `(() => {
+  const pane = document.querySelector('[data-gloom-pane-id="${paneId}"]');
+  const column = pane?.querySelector("[data-gloom-ui=reader-measure]");
+  if (!column) return null;
+  const C = column.getBoundingClientRect();
+  const P = column.parentElement.getBoundingClientRect();
+  const parent = getComputedStyle(column.parentElement);
+  const inner = { left: P.left + parseFloat(parent.paddingLeft), right: P.right - parseFloat(parent.paddingRight) };
+  // The measure in the column's own type.
+  const probe = document.createElement("span");
+  probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre";
+  probe.textContent = "0".repeat(66);
+  column.appendChild(probe);
+  const measure = probe.getBoundingClientRect().width;
+  probe.remove();
+  // Characters on each rendered line of text in the column.
+  let most = 0, sample = "";
+  const one = document.createRange();
+  const walker = document.createTreeWalker(column, NodeFilter.SHOW_TEXT);
+  const rows = new Map();
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = node.textContent;
+    for (let i = 0; i < text.length && i < 4000; i++) {
+      one.setStart(node, i); one.setEnd(node, i + 1);
+      const q = [...one.getClientRects()].find((r) => r.width > 0);
+      if (!q) continue;
+      const key = Math.round(q.top / 2);
+      const row = rows.get(key) ?? { left: q.left, right: q.left, text: "" };
+      // A space where a line wraps hangs past the edge in CSS; only ink counts.
+      if (/\\S/.test(text[i])) { row.left = Math.min(row.left, q.left); row.right = Math.max(row.right, q.right); }
+      row.text += text[i];
+      rows.set(key, row);
+    }
+  }
+  const past = [];
+  for (const row of rows.values()) {
+    const chars = row.text.replace(/\\s+$/, "").length;
+    if (chars > most) { most = chars; sample = row.text.slice(0, 40); }
+    if (row.right > C.right + 1) past.push(row.text.slice(0, 40) + " (" + Math.round(row.right - C.right) + "px)");
+  }
+  return { width: C.width, measure, left: C.left - inner.left, right: inner.right - C.right, available: inner.right - inner.left, most, sample, past };
+})()`;
+
+const READING_SIZES = [
+  { name: "wide", width: 1440, height: 900 },
+  { name: "narrow", width: 400, height: 900 },
+] as const;
+
+layoutSteps.push({
+  name: "layout: a call's transcript and summary, an Ask Gloom answer and RISK read in the reading column, centred wide and the pane's width narrow",
+  scenario: "layout&pane=calls&mode=dock",
+  async run(cdp) {
+    const problems: string[] = [];
+    try {
+      for (const { query, pane, label, shows } of MEASURED) {
+        for (const size of READING_SIZES) {
+          await cdp.send("Emulation.setDeviceMetricsOverride", { ...size, deviceScaleFactor: 1, mobile: false });
+          const url = await evaluate<string>(cdp, `(() => { const url = new URL(location.href); url.search = "?scenario=layout&${query}&mode=dock"; return url.href; })()`);
+          const loaded = cdp.once("Page.loadEventFired");
+          await cdp.send("Page.navigate", { url });
+          await loaded;
+          if (!await waitFor(cdp, "window.__paneChrome?.ready === true", 15_000)) fail(`the ${pane} fixture did not render`);
+          const paneId = `${pane}:layout`;
+          if (!await waitFor(cdp, `(document.querySelector('[data-gloom-pane-id="${paneId}"]')?.innerText ?? "").includes(${JSON.stringify(shows)})`, 10_000)) {
+            fail(`${label} did not open`, await evaluate(cdp, `document.querySelector('[data-gloom-pane-id="${paneId}"]')?.innerText?.slice(0, 200)`));
+          }
+          await frames(cdp, 3);
+          const column = await evaluate<{ width: number; measure: number; left: number; right: number; available: number; most: number; sample: string; past: string[] } | null>(cdp, READING_COLUMN(paneId));
+          const at = `${label} at ${size.width}px`;
+          if (!column) { problems.push(`${at}: no reading column`); continue; }
+          if (column.most > 66) problems.push(`${at}: a line holds ${column.most} characters ("${column.sample}")`);
+          if (column.past.length > 0) problems.push(`${at}: lines run past the column's edge: ${column.past.join(" | ")}`);
+          if (size.name === "wide") {
+            if (Math.abs(column.width - column.measure) > 1) problems.push(`${at}: the column is ${Math.round(column.width)}px, the measure ${Math.round(column.measure)}px`);
+            if (Math.abs(column.left - column.right) > 1) problems.push(`${at}: the column is not centred (${Math.round(column.left)}px left, ${Math.round(column.right)}px right)`);
+          } else if (Math.abs(column.width - column.available) > 1) {
+            problems.push(`${at}: the column is ${Math.round(column.width)}px of the ${Math.round(column.available)}px the pane gives it`);
+          }
+        }
+      }
+    } finally {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { ...RESTORE, deviceScaleFactor: 1, mobile: false });
+    }
+    if (problems.length > 0) fail(problems.join("\n     "));
+  },
+});
+
+/** Short windows: a laptop's browser with its toolbars, and a narrow one, about 400px of pane. */
+const SHORT_SIZES = [
+  { width: 1280, height: 480 },
+  { width: 720, height: 480 },
+] as const;
+
+const HIRING_SECTIONS = ["Roles", "Locations", "Seniority", "Pay"] as const;
+
+/** The open section's scroll body: how far it runs past its box, where it is, and whether its last line shows. */
+const SECTION_SCROLL = (paneId: string) => `(() => {
+  const body = document.querySelector('[data-gloom-pane-id="${paneId}"] [data-gloom-role=detail-scroll-body]');
+  if (!body) return null;
+  const box = body.getBoundingClientRect();
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  let last = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.textContent.trim()) last = node;
+  const range = document.createRange();
+  if (last) range.selectNodeContents(last);
+  const end = last ? range.getBoundingClientRect() : null;
+  return {
+    overflow: body.scrollHeight - body.clientHeight,
+    top: body.scrollTop,
+    last: last ? last.textContent.trim() : "",
+    lastShows: !!end && end.bottom <= box.bottom + 1 && end.top >= box.top - 1,
+    x: box.x + box.width / 2,
+    y: box.y + box.height / 2,
+  };
+})()`;
+
+/**
+ * Hiring's company view in a short window, opened from the coverage table as
+ * a person does: no section draws past the pane where nothing scrolls to it
+ * (reach-measure.ts), and each section the roles table does not hold scrolls
+ * to its last line with the pane keys (End, then Home) and with the wheel.
+ */
+layoutSteps.push({
+  name: "layout: each Hiring section of a company reads to its end in a short window, docked and floating, by the wheel and the pane keys",
+  scenario: "layout&pane=jobs&mode=dock",
+  async run(cdp) {
+    const problems: string[] = [];
+    const paneId = "jobs:layout";
+    const pane = `document.querySelector('[data-gloom-pane-id="${paneId}"]')`;
+    const scrolled = new Set<string>();
+    try {
+      for (const size of SHORT_SIZES) {
+        for (const mode of ["dock", "float"] as const) {
+          const at = `${mode} ${size.width}x${size.height}`;
+          await openLayout(cdp, "jobs", mode, size);
+          const row = await waitFor<{ x: number; y: number } | null>(cdp, `(() => {
+            const row = ${pane}?.querySelector("[data-gloom-role=data-table-row]");
+            if (!row) return null;
+            const r = row.getBoundingClientRect();
+            return { x: r.x + r.width / 3, y: r.y + r.height / 2 };
+          })()`, 10_000) ?? fail(`${at}: the coverage table drew no company`, await evaluate(cdp, `${pane}?.innerText?.slice(0, 200)`));
+          await doubleClick(cdp, row.x, row.y);
+          if (!await waitFor(cdp, `(${pane}?.querySelector("[data-gloom-role=page-stack-detail]")?.innerText ?? "").includes("Seniority")`, 8_000)) {
+            fail(`${at}: double clicking the company did not open it`, await evaluate(cdp, `${pane}?.innerText?.slice(0, 200)`));
+          }
+          for (const [index, section] of HIRING_SECTIONS.entries()) {
+            const digit = String(index + 1);
+            await key(cdp, digit, `Digit${digit}`, 48 + index + 1, 0, digit);
+            await frames(cdp, 3);
+            await sleep(50);
+            const reach = await evaluate<ReachMeasure>(cdp, REACH_MEASURE(paneId));
+            if (reach.missing) fail(`${at}: no Hiring pane`);
+            for (const entry of reach.unreachable) problems.push(`${at}, ${section}: ${describeReach(entry)}`);
+            if (section === "Roles") continue;
+            type Scroll = { overflow: number; top: number; last: string; lastShows: boolean; x: number; y: number };
+            const read = () => evaluate<Scroll | null>(cdp, SECTION_SCROLL(paneId));
+            const start = await read();
+            if (!start) { problems.push(`${at}, ${section}: no scroll body`); continue; }
+            // A section that fits shows its last line already; the others are scrolled to it.
+            if (start.lastShows) continue;
+            scrolled.add(section);
+            await key(cdp, "End", "End", 35);
+            await frames(cdp, 3);
+            const end = await read();
+            if (!end?.lastShows) problems.push(`${at}, ${section}: End did not bring "${start.last}" into view (${JSON.stringify(end)})`);
+            await key(cdp, "Home", "Home", 36);
+            await frames(cdp, 3);
+            if ((await read())?.top !== 0) problems.push(`${at}, ${section}: Home did not go back to the top`);
+            await cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: start.x, y: start.y, deltaX: 0, deltaY: start.overflow + 200 });
+            await frames(cdp, 3);
+            await sleep(100);
+            const wheeled = await read();
+            if (!wheeled?.lastShows) problems.push(`${at}, ${section}: the wheel did not bring "${start.last}" into view (${JSON.stringify(wheeled)})`);
+          }
+        }
+      }
+    } finally {
+      await cdp.send("Emulation.setDeviceMetricsOverride", { ...RESTORE, deviceScaleFactor: 1, mobile: false });
+    }
+    // The windows are short enough that every section runs past one of them.
+    for (const section of HIRING_SECTIONS.slice(1)) if (!scrolled.has(section)) problems.push(`${section} fit every window, so its scrolling went unchecked`);
+    if (problems.length > 0) fail(problems.join("\n     "));
+  },
+});

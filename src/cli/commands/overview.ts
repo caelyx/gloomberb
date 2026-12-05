@@ -13,8 +13,9 @@ import {
   fetchTrending,
   MARKET_SUMMARY_SYMBOLS,
   type ScreenerCategory,
-} from "../../plugins/builtin/market-movers/screener";
+} from "../../plugins/builtin/markets/market-movers/screener";
 import {
+  flattenMoverQuote,
   formatMoverPrice,
   MOVER_RANK_BASES,
   MOVER_RANKING_LABELS,
@@ -22,12 +23,12 @@ import {
   moverRegularSession,
   rankMoverQuotes,
   type MoverRankBasis,
-} from "../../plugins/builtin/market-movers/model";
-import { MOVER_CANDIDATES } from "../../plugins/builtin/market-movers/client";
+} from "../../plugins/builtin/markets/market-movers/model";
+import { MOVER_CANDIDATES } from "../../plugins/builtin/markets/market-movers/client";
 import { HONG_KONG_MOVERS_MARKET, hongKongMoverUniverse, hongKongUniverseNote, inHongKongUniverse, rankHongKongMovers, type HongKongMoversList } from "./hong-kong-movers";
 import { isQuoteStaleForCurrentSession } from "../../market-data/quotes/freshness";
-import { hasPartialFloat, meetsMinFloat, minFloatShares, normalizeMinFloat, PARTIAL_FLOAT_NOTE } from "../../plugins/builtin/market-movers/min-float";
-import { fetchEconCalendarFrom } from "../../plugins/builtin/econ/calendar-source";
+import { hasPartialFloat, meetsMinFloat, minFloatShares, normalizeMinFloat, PARTIAL_FLOAT_NOTE } from "../../plugins/builtin/markets/market-movers/min-float";
+import { fetchEconCalendarFrom } from "../../plugins/builtin/macro/econ/calendar-source";
 import {
   attachFredSeriesPersistence, computedFredSeriesNote, loadCachedFredSeries, resetFredSeriesPersistence, seriesNotOnFred,
 } from "../../sources/gloomberb-cloud/fred-series";
@@ -35,11 +36,12 @@ import type { CloudFredSeriesPayload } from "../../api-client";
 import { savedCopyMark } from "../../data/saved-copies";
 import { ratesMacroPluginMeta } from "../../plugins/builtin/builtin-plugin-meta";
 import { createCommandPluginPersistence } from "../saved-copy-persistence";
-import { EXTENDED_SESSION_LABELS, getQuoteSessionFields, type ExtendedSession } from "../../market-data/market/status";
+import { EXTENDED_SESSION_LABELS, extendedPrintTime, getQuoteSessionFields, type ExtendedSession } from "../../market-data/market/status";
+import { CLOUD_QUOTE_DELAY_MINUTES } from "../../api-client/plan-rules";
+import { withExtendedPrintTime } from "../../plugins/builtin/shared/extended-print";
 import {
   COUNTRY_CYCLE,
   COUNTRY_FILTER_HINT,
-  awaitsConsensus,
   figureGap,
   figureGapText,
   countriesWithoutEvents,
@@ -51,34 +53,37 @@ import {
   matchesEventSearch,
   policyDecisionsNamed,
   matchesImpact,
-  NO_CONSENSUS_NOTE,
   countriesNotInCalendar,
   noScheduledReleasesMessage,
   notInCalendarMessage,
   parseCountryFilter,
   listingEnd,
+  lowerImpactHidden,
   pastListingRows,
+  releaseClock,
   shortCalendarEnd,
   type CountryFilter,
   type ImpactFilter,
-} from "../../plugins/builtin/econ/calendar-model";
-import { hasNoReleaseTime, hasNoStatedTime, type EconEvent } from "../../plugins/builtin/econ/types";
-import { econRowFigures, figureWithCurrency } from "../../plugins/builtin/econ/figures";
+} from "../../plugins/builtin/macro/econ/calendar-model";
+import { hasNoReleaseTime, hasNoStatedTime, type EconEvent } from "../../plugins/builtin/macro/econ/types";
+import { econRowFigures, figureWithCurrency } from "../../plugins/builtin/macro/econ/figures";
 import { cpiCalendarYearGapReason } from "../../plugins/builtin/shared/cpi-year-gap";
-import { fredSeriesIdForName } from "../../plugins/builtin/econ/fred-catalog";
-import { isoDate, rejectExtraArgs, requireArg, requireOneArg, takeFlag, takeOption } from "./command-utils";
-import { buildCorrelationSeries } from "../../plugins/builtin/correlation/matrix/model";
-import { alignDailyCloses, correlateDailyCloses } from "../../plugins/builtin/correlation/compute";
+import { fredSeriesIdForName } from "../../plugins/builtin/macro/econ/fred-catalog";
+import { isoDate, rejectExtraArgs, requireArg, requireOneArg, takeFlag, takeFlagOption, takeOption } from "./command-utils";
+import { buildCorrelationSeries } from "../../plugins/builtin/quant/correlation/matrix/model";
+import { correlateDailyCloses } from "../../plugins/builtin/quant/correlation/compute";
 import { mixedSessionCloseNote } from "../../market-data/market/session-close-note";
-import { contradictoryBarsNote, CORRELATION_RETURN_BASIS, loadCorrelationHistory, thinCorrelationNote } from "../../plugins/builtin/correlation/history";
-import { coinListingNotes, EXCHANGE_OPTION, listingIdentity, listingReadNotes, loadForListing, loadListingQuote, requireCliListing, type CliListing } from "../listing-arg";
+import { contradictoryBarsNote, correlationBarFreshness, CORRELATION_RETURN_BASIS, loadCorrelationHistory, thinCorrelationNote } from "../../plugins/builtin/quant/correlation/history";
+import { EXCHANGE_OPTION, failUnchosenListing, listingChoiceNotes, listingIdentity, loadBareVenues, loadForListing, loadListingQuoteAnswer, requireCliListing, type CliListing } from "../listing-arg";
 import { CLI_COMMAND_GROUPS } from "../help";
-import { formatChangePercentCell, formatCompactCell } from "../helpers";
-import { WORLD_INDICES } from "../../plugins/builtin/world-indices/indices";
-import { getSectorCollection, SECTOR_COLLECTIONS } from "../../plugins/builtin/sectors/sector-data";
+import { formatChangePercentCell, formatCompactCell, roundedPercent } from "../helpers";
+import { WORLD_INDICES } from "../../plugins/builtin/markets/world-indices/indices";
+import { getSectorCollection, SECTOR_COLLECTIONS } from "../../plugins/builtin/markets/sectors/sector-data";
 import { DAILY_CLOSES } from "../../plugins/builtin/shared/report-freshness";
-import { canonicalTimeZone, localTimeSuffix, newestReportTime, oldestReportTime, timeZoneCity, zonedClock } from "../../utils/utc-time";
+import { canonicalTimeZone, localTimeSuffix, timeZoneCity, zonedClock } from "../../utils/utc-time";
+import { zonedDayStart } from "../../utils/zoned-date-time";
 import { quotesFreshness, rowsFreshness } from "../freshness";
+import type { Quote } from "../../types/financials";
 import { periodicityOf } from "../pane-functions/freshness";
 import { formatBasisPoints, toBasisPoints } from "../../utils/basis-points";
 import {
@@ -106,9 +111,10 @@ import {
   FRED_VINTAGE_NOTE,
   parseFredChange,
 } from "./fred-series";
-import { fredProvenance, fredPublicationTime, notOnFredSource } from "../../sources/gloomberb-cloud/fred-attribution";
+import { fredProvenance, fredUpdateTime, notOnFredSource } from "../../sources/gloomberb-cloud/fred-attribution";
 import { followsUsBondMarket, usBondMarketClosedNote } from "../../market-data/us-bond-market";
 import { commandWord } from "../../utils/shell-word";
+import { errorMessage } from "../../utils/errors";
 
 /** The Actual of a release its publisher could not compute; the notes say why. */
 const NOT_PUBLISHED_TEXT = "not published";
@@ -140,8 +146,9 @@ function extendedColumn(session: ExtendedSession) {
     header: EXTENDED_SESSION_LABELS[session],
     align: "right" as const,
     value: (row: Record<string, unknown>) => row.extendedSession === session ? row.extendedPrice : null,
+    // The print says when it was observed (`$2.14 +1.42% 13:05 UTC`), as `quote` dates it beside a close.
     format: (value: unknown, row: Record<string, unknown>) => typeof value === "number"
-      ? [formatRowPrice(value, row), formatChangePercentCell(row.extendedChangePercent)].join(" ").trim()
+      ? withExtendedPrintTime([formatRowPrice(value, row), formatChangePercentCell(row.extendedChangePercent)].join(" ").trim(), row)
       : "",
   };
 }
@@ -189,7 +196,7 @@ function moverMinFloat(value: string | undefined, ctx: Parameters<CliCommandDef[
   try {
     return minFloatShares(normalizeMinFloat(value));
   } catch (error) {
-    ctx.fail(error instanceof Error ? error.message : String(error));
+    ctx.fail(errorMessage(error));
   }
 }
 
@@ -206,9 +213,12 @@ function rejectArgs(args: readonly string[], usage: string, ctx: Parameters<CliC
   rejectExtraArgs(args, 0, { usage, takes: "no arguments", advice }, ctx);
 }
 
-/** A percent to two decimals, as the table prints it. */
-function roundedPercent(value: number | null): number | null {
-  return value == null ? null : Number(value.toFixed(2));
+/** How current the quotes a batch read gave are, their source named as the router names the providers behind them. */
+function resultsFreshness(
+  results: ReadonlyArray<{ quote: Quote | null | undefined }>,
+  provider: Pick<import("../../sources/provider-router").AssetDataRouter, "sourceNameOf">,
+) {
+  return quotesFreshness(results.map((result) => result.quote), undefined, undefined, provider.sourceNameOf);
 }
 
 function quoteRows(results: Awaited<ReturnType<NonNullable<import("../../types/data-provider").AssetDataProvider["getQuotesBatch"]>>>) {
@@ -227,6 +237,7 @@ function quoteRows(results: Awaited<ReturnType<NonNullable<import("../../types/d
       extendedPrice: session.extendedPrice,
       extendedChange: session.extendedChange,
       extendedChangePercent: roundedPercent(session.extendedChangePercent),
+      extendedUpdatedAt: extendedPrintTime(quote),
       currency: quote?.currency ?? "",
       providerId: quote?.providerId ?? "",
       marketCap: quote?.marketCap ?? null,
@@ -259,7 +270,7 @@ async function runHongKongMovers(args: string[], ctx: Parameters<CliCommandDef["
       metadata: { market: HONG_KONG_MOVERS_MARKET, category: list === "gainers" ? "day_gainers" : "day_losers", rankedBy: "regular",
         universe: { description: "HKEX common stocks in the app's built-in list of large listings, worth HK$10B or more, quoted in the current or last session",
           count: results.length, listed: universe.length } },
-      freshness: quotesFreshness(results.map((result) => result.quote)),
+      freshness: resultsFreshness(results, services.dataProvider),
     }, {
       heading: `Hong Kong ${list}\n${hongKongUniverseNote(results.length, universe.length)}`,
       columns: [
@@ -293,7 +304,7 @@ async function runMoverCommand(rawArgs: string[], ctx: Parameters<CliCommandDef[
         trending.map(({ symbol }) => ({ symbol, exchange: "" })),
         { forceRefresh: ctx.cliOptions.refresh },
       );
-      ctx.printResult({ data: quoteRows(results), metadata: { category }, freshness: quotesFreshness(results.map((result) => result.quote)) }, {
+      ctx.printResult({ data: quoteRows(results), metadata: { category }, freshness: resultsFreshness(results, services.dataProvider) }, {
         textColumns: MOVER_COLUMNS.filter((column) => column.key !== "volume"),
       });
     });
@@ -311,17 +322,7 @@ async function runMoverCommand(rawArgs: string[], ctx: Parameters<CliCommandDef[
   // the regular session's move (its close's after the close), or with
   // --session extended by the extended print's move from that close.
   const { quotes, rankedBy } = rankMoverQuotes(category, movers.quotes.map(moverRegularSession), basis);
-  const rows = quotes.filter((quote) => meetsMinFloat(quote.floatShares, minFloat)).slice(0, limit).map((quote) => {
-    // closedSession only tells the live overlay which session the row's volume is.
-    const { extended, closedSession: _closedSession, ...row } = quote;
-    return {
-      ...row,
-      extendedSession: extended?.session ?? null,
-      extendedPrice: extended?.price ?? null,
-      extendedChange: extended?.change ?? null,
-      extendedChangePercent: extended?.changePercent ?? null,
-    };
-  });
+  const rows = quotes.filter((quote) => meetsMinFloat(quote.floatShares, minFloat)).slice(0, limit).map(flattenMoverQuote);
   const fellBack = basis === "extended" && rankedBy === "regular";
   // As the MOST report reads it: real-time for a Pro account, delayed otherwise, dated by the list's own time.
   ctx.printResult({
@@ -329,7 +330,8 @@ async function runMoverCommand(rawArgs: string[], ctx: Parameters<CliCommandDef[
     metadata: { category, rankedBy, ...(minFloat != null ? { minFloat } : {}) },
     ...(fellBack ? { warnings: ["No pre-market or after-hours prints now, so the list is ranked by the regular-session move."] } : {}),
     // Dated by the list's own time, not a row's (a Most Active row can be dated midnight).
-    freshness: rowsFreshness(rows, { status: movers.source === "cloud" ? "live" : "delayed", ...(movers.asOf != null ? { asOf: movers.asOf } : {}) },
+    freshness: rowsFreshness(rows, { ...(movers.source === "cloud" ? { status: "live" as const } : { status: "delayed" as const, delayMinutes: CLOUD_QUOTE_DELAY_MINUTES }),
+      ...(movers.asOf != null ? { asOf: movers.asOf } : {}) },
       { stale: movers.stale }),
   }, {
     heading: `Ranked by ${MOVER_RANKING_LABELS[rankedBy]}`,
@@ -350,7 +352,7 @@ async function runQuoteBasket(symbols: string[], ctx: Parameters<CliCommandDef["
       symbols.map((symbol) => ({ symbol, exchange: "" })),
       { forceRefresh: ctx.cliOptions.refresh },
     );
-    ctx.printResult({ data: quoteRows(results), metadata, freshness: quotesFreshness(results.map((result) => result.quote)) }, {
+    ctx.printResult({ data: quoteRows(results), metadata, freshness: resultsFreshness(results, services.dataProvider) }, {
       columns: [
         { key: "symbol", header: "Symbol" },
         { key: "name", header: "Name" },
@@ -389,27 +391,50 @@ function publisherClock(localTime: unknown, timeZone: unknown): string {
 }
 const DAY_MS = 86_400_000;
 
-/** The calendar's columns up to the event: shared by the text table and the exports, which keep the raw values under them. */
+/** The release's UTC day, for the Date column: text shows the event timestamp in UTC, never the host's zone. */
+const ECON_UTC_DATE_COLUMN: CliResultColumn = { key: "date", header: "Date", format: (value) => utcDateTimePart(value, "date") };
+/** Every timed release on its publisher's clock (`releaseClock`); a row with no release time leaves it blank. */
+const ECON_LOCAL_COLUMN: CliResultColumn = {
+  key: "localTime", header: "Local", optional: true, dropPriority: 1, format: (value, row) => publisherClock(value, row.timeZone),
+};
+const ECON_EVENT_COLUMNS: CliResultColumn[] = [{ key: "country", header: "Country" }, { key: "impact", header: "Impact" }, { key: "event", header: "Event" }];
+/** `All day`, blank for a bank that states no time, else the release's UTC clock (`12:30 UTC`). */
+const econUtcTime = (value: unknown, row: Record<string, unknown>, readerClock: boolean) => value === "All Day" ? "All day"
+  : value === "" ? "" : utcDateTimePart(row.date, "time", readerClock);
+/** The day a row is listed under with --tz: its date on that clock, or its own day when it has no time to move. */
+const econViewerDay = (row: Record<string, unknown>) => typeof row.viewerDate === "string" ? row.viewerDate : utcDateTimePart(row.date, "date");
+
+/**
+ * The calendar's columns up to the event, as the text table shows them; the
+ * exports keep the raw values under their own (`econExportZoneColumns`).
+ * Without --tz the day, its weekday and the time are UTC's. With --tz they are
+ * the zone's, so --from, Date and Day name one day: Date and Day, the clock
+ * there, then the UTC time, with the UTC date where it is another day (08:50
+ * on 12 Nov in Tokyo is 23:50 UTC on 11 Nov: "11-11 23:50 UTC").
+ */
 function econHeadColumns(viewerZone: string | null): CliResultColumn[] {
+  if (!viewerZone) {
+    return [
+      ECON_UTC_DATE_COLUMN,
+      ECON_DAY_COLUMN,
+      { key: "time", header: "Time", format: (value, row) => econUtcTime(value, row, true) },
+      // Only --tz fills it, so the text leaves it out (`econTextHeadColumns`) and the exports keep it empty.
+      { key: "viewerTime", header: "Viewer", shrink: false, format: () => "" },
+      ECON_LOCAL_COLUMN,
+      ...ECON_EVENT_COLUMNS,
+    ];
+  }
   return [
-    // Text shows both halves of the event timestamp in UTC, never the host's zone; exports keep the source values.
-    { key: "date", header: "Date", format: (value) => utcDateTimePart(value, "date") },
-    // The weekday sits before the clock it is on: the UTC time's, or with --tz the viewer's.
-    ...viewerZone ? [] : [ECON_DAY_COLUMN],
-    // With --tz the viewer's clock has its own column, so the UTC time does not repeat it.
-    { key: "time", header: "Time", format: (value, row) => value === "All Day" ? "All day" : value === ""
-      ? "" : utcDateTimePart(row.date, "time", !viewerZone) },
-    ...viewerZone ? [ECON_DAY_COLUMN] : [],
-    // Only --tz fills it: the viewer's clock, its weekday in Day before it, and its own date where that is not the
-    // Date column's (19:00 UTC on 9 Dec is 03:00 on 10 Dec in Hong Kong: "12-10 03:00").
-    { key: "viewerTime", header: viewerZone ? timeZoneCity(viewerZone) : "Viewer", shrink: false,
-      format: (value, row) => typeof value !== "string" || !viewerZone ? ""
-        : typeof row.viewerDate === "string" && row.viewerDate !== utcDateTimePart(row.date, "date") ? `${row.viewerDate.slice(5)} ${value}` : value },
-    // Only rows a publisher times itself fill it, so the feeds' calendar prints as before.
-    { key: "localTime", header: "Local", optional: true, dropPriority: 1, format: (value, row) => publisherClock(value, row.timeZone) },
-    { key: "country", header: "Country" },
-    { key: "impact", header: "Impact" },
-    { key: "event", header: "Event" },
+    { key: "date", header: "Date", format: (_value, row) => econViewerDay(row) },
+    ECON_DAY_COLUMN,
+    { key: "viewerTime", header: timeZoneCity(viewerZone), shrink: false, format: (value) => typeof value === "string" ? value : "" },
+    { key: "time", header: "Time", format: (value, row) => {
+      const time = econUtcTime(value, row, false);
+      const utcDay = utcDateTimePart(row.date, "date");
+      return time && time !== "All day" && utcDay !== econViewerDay(row) ? `${utcDay.slice(5)} ${time}` : time;
+    } },
+    ECON_LOCAL_COLUMN,
+    ...ECON_EVENT_COLUMNS,
   ];
 }
 
@@ -426,18 +451,17 @@ function econExportHeadColumns(viewerZone: string | null, publisherTimed: boolea
 }
 
 function econExportZoneColumns(viewerZone: string | null): CliResultColumn[] {
-  const [date, , , viewerTime, local, ...rest] = viewerZone ? econHeadColumns(viewerZone) : [];
   if (!viewerZone) return econHeadColumns(null);
   const city = timeZoneCity(viewerZone);
   return [
-    date!,
-    { key: "time", header: "Time", format: (value, row) => value === "All Day" ? "All day" : value === "" ? "" : utcDateTimePart(row.date, "time") },
+    ECON_UTC_DATE_COLUMN,
+    { key: "time", header: "Time", format: (value, row) => econUtcTime(value, row, true) },
     { key: "utcDay", header: "Day" },
     { key: "viewerDate", header: `${city} date` },
     { key: "day", header: `${city} day`, format: (value, row) => typeof row.viewerDate === "string" ? String(value ?? "") : "" },
-    { ...viewerTime!, header: `${city} time`, format: (value) => typeof value === "string" ? value : "" },
-    local!,
-    ...rest,
+    { key: "viewerTime", header: `${city} time`, shrink: false, format: (value) => typeof value === "string" ? value : "" },
+    ECON_LOCAL_COLUMN,
+    ...ECON_EVENT_COLUMNS,
   ];
 }
 
@@ -487,6 +511,7 @@ const econExportColumns: CliResultColumn[] = [
   // Which feed the forecast was read from and when, so a consensus can be told from another read of it.
   { key: "consensusFeed", header: "consensus_feed" },
   { key: "consensusReadAt", header: "consensus_read_at" },
+  { key: "priorAsOf", header: "prior_as_of" },
   // A release past its time whose figure is not in yet, said as the text says it.
   { key: "actualStatus", header: "actual_status" },
 ];
@@ -568,9 +593,9 @@ function blankTimeNotes(rows: ReadonlyArray<{ event: string; country: string; ti
  * or a prior and no actual has not, whatever its time: past it, its
  * `actualStatus` says the figure is awaited.
  */
-function cameOut(event: Pick<EconEvent, "actual" | "forecast" | "prior" | "date">, now: number): boolean {
+function cameOut(event: Pick<EconEvent, "actual" | "forecast" | "prior" | "date" | "kind" | "referencePeriod">, now: number): boolean {
   if (event.actual?.trim()) return true;
-  return !event.forecast?.trim() && !event.prior?.trim() && event.date.getTime() <= now;
+  return !event.kind && !event.referencePeriod?.trim() && !event.forecast?.trim() && !event.prior?.trim() && event.date.getTime() <= now;
 }
 
 /**
@@ -605,20 +630,29 @@ async function runEcon(args: string[], ctx: Parameters<CliCommandDef["execute"]>
   await withCliServices(ctx, async () => {
     const now = Date.now();
     const todayStart = Math.floor(now / DAY_MS) * DAY_MS;
+    // With --tz a day is the zone's: 12 Nov in Tokyo starts at 15:00 UTC on 11 Nov, where the stored calendar is read
+    // from, so the BoJ's 08:50 release on the 12th (23:50 UTC on the 11th) is in it. Without, a day is UTC's.
+    const dayStartUtc = (day: string) => viewerZone ? isoDate(new Date(zonedDayStart(day, viewerZone))).slice(0, 10) : day;
+    const fromUtc = fromOption == null ? null : dayStartUtc(fromOption);
     // An earlier day reads the stored calendar, which keeps past events after the week's listing drops them.
     // A server without it, a server error or no network lists the current calendar (cached when offline) instead.
-    const stored = fromOption != null && fromOption < isoDate(new Date(todayStart))
-      ? await fetchEconCalendarFrom(fromOption).catch((error: unknown) => failBeforeCalendar(error, fromOption, todayStart))
+    const stored = fromOption != null && fromUtc! < isoDate(new Date(todayStart))
+      ? await fetchEconCalendarFrom(fromUtc!).catch((error: unknown) => failBeforeCalendar(error, fromOption, todayStart))
       : null;
     const past = stored?.events ? stored : null;
     const unread = stored && !stored.events && stored.failure ? `The stored calendar could not be read (${stored.failure}); listing the current calendar` : null;
     const { data: events, fetchedAt, stale, source } = past
       ? { data: past.events, fetchedAt: Date.now(), stale: false, source: "network" as const }
       : await loadCalendar(ctx.cliOptions.refresh);
-    // The calendar lists from today (UTC). --from moves the first day; --tail
+    // The calendar lists from today (UTC, or with --tz the zone's). --from moves the first day; --tail
     // alone keeps the newest events of the whole calendar, the past week's too.
-    const from = fromOption ?? (ctx.cliOptions.tail != null ? null : new Date(todayStart).toISOString().slice(0, 10));
-    const fromTime = from == null ? Number.NEGATIVE_INFINITY : Date.parse(`${from}T00:00:00Z`);
+    const from = fromOption ?? (ctx.cliOptions.tail != null ? null
+      : viewerZone ? zonedClock(now, viewerZone).date : new Date(todayStart).toISOString().slice(0, 10));
+    const fromTime = from == null ? Number.NEGATIVE_INFINITY : viewerZone ? zonedDayStart(from, viewerZone) : Date.parse(`${from}T00:00:00Z`);
+    // The day a row is listed under: on the --tz clock where it has a time, else its own UTC day, which a bank that
+    // states no time keeps on any clock.
+    const eventDay = (event: EconEvent) => viewerZone && !hasNoReleaseTime(event)
+      ? zonedClock(event.date.getTime(), viewerZone).date : isoDate(event.date).slice(0, 10);
     // The last day the listing reaches, as Gloom Cloud says it: past it, it lists each central bank's next decision
     // and each country's next CPI release.
     const listedThrough = listingEnd(events, past?.listedThrough);
@@ -629,7 +663,7 @@ async function runEcon(args: string[], ctx: Parameters<CliCommandDef["execute"]>
     const listedFrom = firstEvent ? firstEvent.toISOString().slice(0, 10) : null;
     // The stored calendar's first day, or once the calendar reaches back less far than that, the furthest day it lists.
     const pastFrom = past ? past.listedFrom ?? past.storedFrom : null;
-    const startsLater = fromOption != null && (past ? pastFrom == null || pastFrom > fromOption : listedFrom != null && listedFrom > fromOption);
+    const startsLater = fromUtc != null && (past ? pastFrom == null || pastFrom > fromUtc : listedFrom != null && listedFrom > fromUtc);
     const listedBefore = !startsLater ? null
       : past?.listedFrom && (!past.storedFrom || past.listedFrom > past.storedFrom)
         ? `The calendar lists back ${Math.round((todayStart - Date.parse(`${past.listedFrom}T00:00:00Z`)) / DAY_MS)} days, to ${past.listedFrom}; nothing earlier is listed`
@@ -638,11 +672,12 @@ async function runEcon(args: string[], ctx: Parameters<CliCommandDef["execute"]>
     // Countries asked for that the calendar does not cover (EG, NG): not in it, which a longer window would not change.
     const absent = countriesNotInCalendar(country, events);
     // Countries asked for that nothing in the window is for: a quiet week there, not an unknown country.
-    const inWindow = events.filter((event) => event.date.getTime() >= fromTime);
+    const inWindow = from == null ? events : events.filter((event) => eventDay(event) >= from);
     const unscheduled = countriesWithoutEvents(country, inWindow).filter((code) => !absent.includes(code));
     const listed = inWindow
       .filter((event) => matchesCountry(event, country) && matchesImpact(event, impact) && (search == null || matchesEventSearch(event, search)))
-      .sort((left, right) => left.date.getTime() - right.date.getTime());
+      // Day by day, then in time: a day-long row on another clock's day stays under that day.
+      .sort((left, right) => eventDay(left).localeCompare(eventDay(right)) || left.date.getTime() - right.date.getTime());
     const rows = listed
       .map((event) => {
         // The viewer's clock (--tz) for a row with a time: its date and time there.
@@ -676,9 +711,9 @@ async function runEcon(args: string[], ctx: Parameters<CliCommandDef["execute"]>
           // (no index a year before) says so, and the notes say why.
           actualStatus: cpiCalendarYearGapReason(event) ? NOT_PUBLISHED_TEXT
             : ((gap) => gap ? figureGapText(event, gap) : null)(figureGap(event, now, inWindow)),
-          // The publisher's own clock, for rows Gloom Cloud adds from a bank's or a statistics office's calendar.
-          localTime: event.localTime ?? null,
-          timeZone: event.timeZone ?? null,
+          // The publisher's own clock: the one a bank's or a statistics office's calendar states, else its country's.
+          localTime: releaseClock(event)?.localTime ?? event.localTime ?? null,
+          timeZone: releaseClock(event)?.timeZone ?? event.timeZone ?? null,
           timeNote: event.timeNote ?? null,
           priorAsOf: event.priorAsOf ?? null,
           // Who publishes the figure (Freddie Mac for the 30-year mortgage rate), the period it covers and its page.
@@ -711,31 +746,33 @@ async function runEcon(args: string[], ctx: Parameters<CliCommandDef["execute"]>
       const reason = cpiCalendarYearGapReason(event);
       return reason ? [`${isoDate(event.date).slice(0, 10)} ${econEventName(event)}: ${reason}.`] : [];
     });
+    // The releases High leaves out (most PMIs), counted with how to list them, as the ECO pane's footer counts them.
+    const hiddenLower = lowerImpactHidden(inWindow.filter((event) => search == null || matchesEventSearch(event, search)), impact, country);
+    const impactNote = hiddenLower > 0 ? `${hiddenLower.toLocaleString("en-US")} lower-impact ${hiddenLower === 1 ? "release" : "releases"} not listed; --impact all lists them` : null;
     const notes = [listedBefore, listedPast ?? listedAfter, ...(rows.length > 0 ? blankTimeNotes(rows) : []), ...unpublished,
-      rows.length > 0 && coverage ? coverage : null,
-      // A dash under Forecast on a release still to come is a consensus not in yet, not a missing figure.
-      listed.some(awaitsConsensus) ? NO_CONSENSUS_NOTE : null]
+      rows.length > 0 && coverage ? coverage : null, impactNote]
       .filter((note): note is string => !!note);
     const footnote = notes.join("\n");
     // The calendar as read, not its rows: those are scheduled, mostly ahead. One that could not be
     // refreshed is the copy an earlier read saved, and says when that was.
-    const read = rowsFreshness([], { status: "not-a-feed", basis: "calendar", asOf: fetchedAt }, { stale });
+    const read = rowsFreshness([], { status: "not-a-feed", basis: "calendar" }, { stale });
     const calendarFreshness = read && source === "stale-fallback" ? { ...read, savedAt: new Date(fetchedAt).toISOString() } : read;
     // Only rows a bank or statistics office times itself have its own clock (`Local`).
     const publisherTimed = rows.some((row) => !!publisherClock(row.localTime, row.timeZone));
     ctx.printResult({
       data: rows,
       ...(unread ? { warnings: [unread] } : {}),
-      metadata: { country, impact, ...(search != null ? { search } : {}), from, listedThrough, storedFrom: past?.storedFrom ?? null, ...(past?.listedFrom ? { listedFrom: past.listedFrom } : {}), ...(viewerZone ? { timeZone: viewerZone } : {}) },
+      metadata: { country, impact, ...(search != null ? { search } : {}), from, listedThrough, storedFrom: past?.storedFrom ?? null, ...(past?.listedFrom ? { listedFrom: past.listedFrom } : {}), ...(viewerZone ? { timeZone: viewerZone } : {}),
+        dating: { date: "calendar listing", referencePeriod: "period covered", released: "publication date or time", retrievalTime: "export retrieval" } },
       freshness: calendarFreshness,
     }, {
       dateKey: "date",
-      defaultLimit: 50,
+      ...(ctx.cliOptions.format === "text" ? { defaultLimit: 50 } : {}),
       empty: allUnscheduled ? coverage
         : [econEmptyMessage(from, listedThrough, listedAfter != null), search == null ? null : policyDecisionHint(search, country)].filter(Boolean).join(" "),
       ...(footnote ? { footnote } : {}),
       // What the text says under the table, a script reads in the CSV's closing lines.
-      exportNotes: notes,
+      exportNotes: [...notes, "Date is the calendar listing; period is what the figure covers; released and as_of date the published figure; retrieved dates this export."],
       // `as_of` is the release: when a row's figure came out, blank for one that has none yet.
       exportDated: true,
       exportIdentity: (row) => ({
@@ -831,8 +868,7 @@ async function runFred(rawArgs: string[], ctx: Parameters<CliCommandDef["execute
   const list = takeFlag(args, "--list");
   const start = takeOption(args, "--start");
   const sort = takeOption(args, "--sort");
-  const changeGiven = args.some((arg) => arg === "--change" || arg.startsWith("--change="));
-  const change = changeGiven ? takeOption(args, "--change") : undefined;
+  const { given: changeGiven, value: change } = takeFlagOption(args, "--change");
   // Bare `fred` lists the series it can fetch, grouped by topic, as `fred --list` does.
   if (list || rawArgs.length === 0) {
     if (start != null || sort != null || changeGiven) {
@@ -879,7 +915,7 @@ async function printFredAligned(ctx: Parameters<CliCommandDef["execute"]>[1], se
       row[seriesId] = entry.value;
       row[`${seriesId}_unit`] = identity?.currencyOrUnit;
       row[`${seriesId}_interval`] = identity?.interval;
-      row[`${seriesId}_source`] = result.freshness?.source;
+      row[`${seriesId}_source`] = identity?.source ?? result.freshness?.source;
       for (const suffix of suffixes.slice(3)) row[`${seriesId}_${suffix}`] = entry[suffix];
       row[`${seriesId}_as_of`] = identity?.asOf;
       byDate.set(date, row);
@@ -916,8 +952,9 @@ async function printFredSeries(ctx: Parameters<CliCommandDef["execute"]>[1], { s
   if (mismatch) ctx.fail(mismatch);
   // Each row's change in the unit its value exports in, and the date it is from; a holiday's stays blank.
   const changes = horizon ? fredChanges(seriesId, data.observations, horizon) : null;
+  const elsewhere = notOnFredSource(seriesId);
   const releasedOf = (observation: { publisher?: string; publishedAt?: string; releasedOn?: string; firstReleased?: string }) =>
-    observation.firstReleased ?? observation.releasedOn ?? (observation.publisher?.trim() ? observation.publishedAt : undefined);
+    observation.firstReleased ?? observation.releasedOn ?? (elsewhere && observation.publisher?.trim() ? observation.publishedAt : undefined);
   // A value FRED does not list yet carries its publisher and when it published, in every export.
   // A row from the copy an earlier read saved, the refresh having failed, carries its mark: the source line says so.
   const exportRow = (observation: CloudFredSeriesPayload["observations"][number]) => ({
@@ -959,14 +996,15 @@ async function printFredSeries(ctx: Parameters<CliCommandDef["execute"]>[1], { s
   }
   const periodicity = periodicityOf(data.info?.frequency);
   const observesDays = fredObservesDays(data.info?.frequency);
-  const newestDate = rows.reduce<string | null>((newest, row) => (!newest || row.date > newest ? row.date : newest), null);
+  const newestDate = rows.reduce<string | null>((newest, row) => (row.value != null && (!newest || row.date > newest) ? row.date : newest), null);
   // A newest value FRED does not list yet names its publisher, Treasury for a yield; FRED's own stay "FRED".
-  const ahead = fredProvenance(data.observations.filter((observation) => observation.date === newestDate), seriesId);
+  const ahead = fredProvenance(rows.filter((row) => row.value != null && row.date === newestDate), seriesId);
   // FRED names the series' publisher when Gloom Cloud passes it on, and when it last updated the series.
   const publisher = ahead?.publisher ?? fredPublisher(seriesId, data.info?.source);
-  const publishedAt = ahead ? ahead.publishedAt : fredPublicationTime(data.info, newestDate);
+  const fredUpdatedAt = ahead ? null : fredUpdateTime(data.info, newestDate);
   // When the newest figure was released: the report is as of then, `Sep 2026, released Tue 20 Oct`.
   const releasedOn = ahead ? undefined : data.observations.find((observation) => observation.date === newestDate)?.releasedOn;
+  const seriesSource = elsewhere ?? fredCitation(seriesId, data.info?.source);
   ctx.printResult({
     data: rows,
     metadata: {
@@ -976,12 +1014,14 @@ async function printFredSeries(ctx: Parameters<CliCommandDef["execute"]>[1], { s
       ...(latest && !closedDay ? { latestObservation: exportRow(latest) } : {}),
     },
     freshness: rowsFreshness(rows, {
-      source: ahead?.source ?? notOnFredSource(seriesId) ?? fredCitation(seriesId, data.info?.source), status: "not-a-feed", basis: "published statistics", observedKey: "date", oldest: null,
+      source: ahead?.source ?? seriesSource, status: "not-a-feed", basis: "published statistics", observedKey: "date", oldest: null,
+      ...(ahead && newestDate ? { asOf: newestDate } : {}),
       // A monthly or quarterly observation is dated the first of its period, not a day it was seen.
       ...(periodicity ? { periodicity } : {}),
       ...(releasedOn ? { releasedOn } : {}),
       ...(publisher ? { publisher } : {}),
-      ...(publishedAt ? { publishedAt } : {}),
+      publishedAt: ahead?.publishedAt ?? null,
+      ...(fredUpdatedAt ? { fredUpdatedAt } : {}),
     }),
   }, {
     dateKey: "date",
@@ -995,7 +1035,11 @@ async function printFredSeries(ctx: Parameters<CliCommandDef["execute"]>[1], { s
       const released = typeof row.released === "string" ? row.released : null;
       const revised = typeof row.revised_on === "string" ? row.revised_on : null;
       const date = typeof row.date === "string" ? row.date : null;
-      return { symbolOrSeries: seriesId, currencyOrUnit: unit, interval, asOf: revised ?? released ?? (observesDays ? date : null), period: date, released };
+      const direct = typeof row.publisher === "string" && date ? fredProvenance([{
+        date, publisher: row.publisher, publishedAt: typeof row.publishedAt === "string" ? row.publishedAt : undefined,
+      }], seriesId) : null;
+      return { symbolOrSeries: seriesId, currencyOrUnit: unit, interval, source: direct?.source ?? seriesSource,
+        asOf: revised ?? released ?? (observesDays ? date : null), period: date, released };
     },
     // The release closes the row with the other dating columns, so it is not one of the observation's own.
     columns: [...new Set([...rows.flatMap((row) => Object.keys(row)), "first_released", "revised_on", "first_release_value"])].filter((key) => key !== "released").map((key) => ({ key, header: key })),
@@ -1040,23 +1084,23 @@ async function runYieldCurve(rawArgs: string[], ctx: Parameters<CliCommandDef["e
       previousValue: previous?.value ?? null,
       changeBasisPoints: latest?.value != null && previous?.value != null ? toBasisPoints(latest.value - previous.value, 1) : null,
       latest,
-      publishedAt: latest?.publisher ? null : fredPublicationTime(data.info, latest?.date),
+      fredUpdatedAt: latest?.publisher ? null : fredUpdateTime(data.info, latest?.date),
     };
   })));
   // Tenors whose latest yield FRED does not list yet name the Treasury and when it published them.
   const ahead = fredProvenance(results.flatMap((row) => row.latest ? [row.latest] : []));
   const shown = results.map((row) => row.date).filter(Boolean).sort().at(-1);
   const closedDay = shown ? usBondMarketClosedNote(startDate, shown) : null;
-  // The curve shown was published with its last tenor: the newest of their FRED updates, when each has one.
-  const published = results.map((row) => row.publishedAt);
-  const publishedAt = ahead ? ahead.publishedAt : published.every((time) => time != null) ? published.sort().at(-1) : null;
+  const updates = results.flatMap((row) => row.fredUpdatedAt ? [row.fredUpdatedAt] : []);
+  const fredUpdatedAt = updates.length === results.length ? updates.sort().at(-1) : null;
   ctx.printResult({
-    data: results.map(({ publishedAt: _publishedAt, latest: _latest, ...row }) => row),
+    data: results.map(({ fredUpdatedAt: _fredUpdatedAt, latest: _latest, ...row }) => row),
     metadata: { startDate },
     freshness: rowsFreshness(results, {
       source: ahead?.source ?? "FRED", status: "not-a-feed", basis: "daily Treasury yields", observedKey: "date",
       ...(ahead?.publisher ? { publisher: ahead.publisher } : {}),
-      ...(publishedAt ? { publishedAt } : {}),
+      publishedAt: ahead?.publishedAt ?? null,
+      ...(fredUpdatedAt ? { fredUpdatedAt } : {}),
     }),
   }, {
     exportIdentity: (row) => ({ symbolOrSeries: String(row.seriesId), currencyOrUnit: "pct", interval: "daily" }),
@@ -1092,20 +1136,25 @@ async function runCorrelation(rawArgs: string[], ctx: Parameters<CliCommandDef["
     const right = rightListing!.key;
     // Same daily-return model as the CORR pane: price levels of two trending
     // assets correlate spuriously, often with the opposite sign.
-    // Each symbol's quote, read once: whether its line can have moved, and where its daily close is taken below.
-    const quotes = new Map([leftListing!, rightListing!].map((listing) => [listing, loadListingQuote(services.dataProvider, listing)] as const));
     const loadSeries = async (listing: CliListing) => {
       // A symbol whose company moved is asked again under its new symbol, the other one kept.
       const retry = (key: string) => `gloom correlation ${listing === leftListing ? `${key} ${commandWord(right)}` : `${commandWord(left)} ${key}`}`;
-      const bars = await loadForListing(
-        listing, services, ctx,
-        () => loadCorrelationHistory(services.dataProvider, listing.request.symbol, listing.request.exchange, "1Y"),
-        undefined, { command: "correlation", noun: "history", retry, quote: quotes.get(listing)! },
-      );
-      return { ...buildCorrelationSeries(listing.key, bars), bars: bars.length };
+      const { quote, error } = await loadListingQuoteAnswer(services.dataProvider, listing);
+      const request = { command: "correlation", noun: "history", retry, quote: Promise.resolve(quote) };
+      await failUnchosenListing(listing, services, ctx, request, error);
+      const [bars, notes] = await Promise.all([
+        loadForListing(listing, services, ctx,
+          () => loadCorrelationHistory(services.dataProvider, listing.request.symbol, listing.request.exchange, "1Y"),
+          undefined, request),
+        listingChoiceNotes(listing, services, quote, quote ? loadBareVenues(listing, services) : null),
+      ]);
+      // The bars as fn CORR and fn GR read them, the newest one kept and said for what it is (correlationBarFreshness),
+      // so the three end on the same day with the same number of returns.
+      return { ...buildCorrelationSeries(listing.key, bars), bars: bars.length, notes, quote, points: bars,
+        exchange: listingIdentity(listing, quote).exchange };
     };
     const [leftSeries, rightSeries] = await Promise.all([loadSeries(leftListing!), loadSeries(rightListing!)]);
-    const { correlation, sampleSize } = correlateDailyCloses(leftSeries.prices, rightSeries.prices);
+    const { correlation, sampleSize, lastSharedDate } = correlateDailyCloses(leftSeries.prices, rightSeries.prices);
     // The series history reads: contradictory bars are gaps, and a thin pair says which side is short.
     const seriesNotes = [
       ...[leftSeries, rightSeries].filter((series, index) => index === 0 || left !== right)
@@ -1115,23 +1164,19 @@ async function runCorrelation(rawArgs: string[], ctx: Parameters<CliCommandDef["
         .map((series) => series.rollNote ? `${series.symbol}: ${series.rollNote}` : null),
     ].filter((note) => note != null);
     // A bare symbol names no exchange; its quote says where it lists, which sets when its daily close is taken.
-    const [leftQuote, rightQuote] = await Promise.all([leftListing!, rightListing!].map((listing) => quotes.get(listing)!));
     const sessionNote = mixedSessionCloseNote(
-      { symbol: leftListing!.symbol, exchange: listingIdentity(leftListing!, leftQuote).exchange, label: left },
-      { symbol: rightListing!.symbol, exchange: listingIdentity(rightListing!, rightQuote).exchange, label: right },
-      alignDailyCloses(leftSeries.prices, rightSeries.prices).at(-1)?.dateKey,
+      { symbol: leftListing!.symbol, exchange: listingIdentity(leftListing!, leftSeries.quote).exchange, label: left },
+      { symbol: rightListing!.symbol, exchange: listingIdentity(rightListing!, rightSeries.quote).exchange, label: right },
+      lastSharedDate ?? undefined,
     );
-    // The daily closes used, dated by the newest last bar as the CORR report is.
-    const lastBars = [leftSeries, rightSeries].map((series) => series.prices.at(-1)?.dateKey);
+    const legs = [leftSeries, rightSeries].map(({ symbol, exchange, points, quote }) => ({ symbol, exchange, points, quote }));
     const freshness = rowsFreshness([], {
       ...DAILY_CLOSES,
-      asOf: newestReportTime(lastBars),
-      oldest: oldestReportTime(lastBars),
+      asOf: lastSharedDate,
+      ...correlationBarFreshness(legs, lastSharedDate),
     });
-    // A coin's code read as a listing (BTC, the Grayscale fund) says so, as `quote BTC` does.
     const warnings = [
-      ...listingReadNotes(leftListing!), ...listingReadNotes(rightListing!),
-      ...coinListingNotes(leftListing!, leftQuote), ...coinListingNotes(rightListing!, rightQuote),
+      ...leftSeries.notes, ...rightSeries.notes,
       ...sessionNote ? [sessionNote] : [],
       ...seriesNotes,
     ];
@@ -1197,9 +1242,9 @@ export const overviewCliCommands: CliCommandDef[] = [
       options: [
         { flags: "--country <regions or countries>", description: "US, G7, EU, all (default), or countries by their two-letter codes, comma separated, such as MX or MX,BR,ZA" },
         { flags: "--impact <level>", description: "high, medium, low, or all (default all)" },
-        { flags: "--search <words>", description: "Match all words in an event name or publisher; OR joins alternatives, such as \"housing OR mortgage OR NAHB\". Case, spaces and hyphens are ignored" },
-        { flags: "--from <date>", description: `First day listed, as ${DATE_OPTION_EXAMPLES} (default today, UTC); an earlier day lists past events from the stored calendar and says where it starts` },
-        { flags: "--tz <zone>", description: "Add a column with each release's time on that clock, an IANA zone such as America/New_York; with the weekday when it falls on another day than the UTC date" },
+        { flags: "--search <words>", description: "Match words in an event name or publisher (Caixin also matches RatingDog); OR joins alternatives, such as \"housing OR mortgage OR NAHB\". Case, spaces and hyphens are ignored" },
+        { flags: "--from <date>", description: `First day listed, as ${DATE_OPTION_EXAMPLES} (default today, UTC, or with --tz the zone's); an earlier day lists past events from the stored calendar and says where it starts` },
+        { flags: "--tz <zone>", description: "List the days on that clock, an IANA zone such as Asia/Tokyo: --from, Date and Day are its days, beside each release's time there and in UTC" },
       ],
       examples: ["econ", "econ --country US --impact high", "econ --search nonfarm", "econ --country MX,BR,ZA,IN,KR", "econ --from 2026-10-12 --country US",
         "econ --country BR --tz America/New_York", "econ --tail 20"],

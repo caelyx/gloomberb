@@ -1,10 +1,4 @@
-/**
- * Market-data request shapes and price formatting (`gloomberb/market-data`).
- *
- * A plugin that provides quotes or history has to build the same request
- * objects the host does, and format prices the same way, or its output looks
- * foreign next to first-party panes.
- */
+/** Market-data request shapes and price formatting (`gloomberb/market-data`). */
 // The names are listed rather than re-exported with `*` because this list is
 // the public surface: a new export in these modules stays internal until it is
 // added here.
@@ -38,6 +32,12 @@ export { getSharedMarketDataCoordinator } from "../market-data/coordinator";
 // recompute by hand: whether a quote's timestamp can be trusted, trailing
 // returns, and the market capitalization with its currency and provenance.
 export { hasValidQuoteObservationTime } from "../market-data/quotes/freshness";
+export { quoteFeedDelayMinutes } from "../market-data/market/freshness";
+export { regularSessionValuationPrice } from "../market-data/quotes/regular-session-valuation";
 export { computeTickerPriceReturns } from "../market-data/ticker-price-returns";
 export { selectMarketCapitalization } from "../utils/market-capitalization";
 export type { MarketCapitalization } from "../utils/market-capitalization";
+
+// Published holiday and early-close exchange session calendars.
+export { hasPublishedApacCalendar, isPublishedApacClosure, publishedApacEarlyClose } from "../market-data/published-apac-sessions";
+export { getPublishedUsEquityCalendarYears, getPublishedUsEquitySession } from "../market-data/published-us-sessions";

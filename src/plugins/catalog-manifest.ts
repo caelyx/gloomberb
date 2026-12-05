@@ -1,8 +1,8 @@
 import type { FunctionAccess } from "../cli/pane-functions/function-help";
 import type { GloomPlugin, PluginTarget } from "../types/plugin";
-import { ABSORBED_PLUGINS } from "./absorbed";
 import { highlightedCodes, pluginFunctions } from "./plugin-functions";
 import { BUILTIN_EDITORIAL } from "./builtin-editorial";
+import { EXTRACTED_PLUGINS } from "./extracted-plugins";
 import { getPluginCatalog } from "./catalog";
 import { browserBuiltinPlugins } from "./catalog-browser";
 
@@ -60,6 +60,8 @@ interface BuiltinPluginManifestEntry {
 export interface BuiltinManifest {
   version: 1;
   plugins: BuiltinPluginManifestEntry[];
+  /** Plugins that used to ship inside Gloomberb and now live in their own repositories (extracted-plugins.ts). */
+  extracted: Array<{ id: string; repo: string }>;
   /** Built-in ids with no editorial entry; a non-empty list fails generation. */
   uncategorised: string[];
   /** Editorial highlights or screenshots naming a code the plugin lacks, as `id:CODE`; these fail generation too. */
@@ -68,11 +70,7 @@ export interface BuiltinManifest {
 
 const NATIVE_TARGETS: PluginTarget[] = ["cli", "tui", "desktop"];
 
-/**
- * The codes a plugin's pane templates answer to. Commands a plugin registers
- * while it sets up (ALRT, NOTE) are not known until it runs, so they are not
- * listed; the Plugins pane reads them from the running app.
- */
+/** The codes a plugin's pane templates answer to. */
 function functionsOf(plugin: GloomPlugin) {
   return pluginFunctions({
     // An unlisted function (`listed: false`) is not published.
@@ -90,11 +88,6 @@ export function buildBuiltinManifest(): BuiltinManifest {
   const web = new Map(browserBuiltinPlugins.map((plugin) => [plugin.id, plugin]));
 
   const plugins = getPluginCatalog()
-    // Built in again, but released apps from before that still install these
-    // from their repositories, and the directory drops a repository row whose
-    // id a built-in claims. This build shows that row as its built-in, so they
-    // join the manifest once those releases have updated.
-    .filter(({ plugin }) => !ABSORBED_PLUGINS.some((absorbed) => absorbed.id === plugin.id))
     .map(({ plugin }): BuiltinPluginManifestEntry => {
       const editorial = BUILTIN_EDITORIAL[plugin.id];
       if (!editorial) uncategorised.push(plugin.id);
@@ -140,5 +133,6 @@ export function buildBuiltinManifest(): BuiltinManifest {
     })
     .sort((left, right) => left.id.localeCompare(right.id));
 
-  return { version: 1, plugins, uncategorised: uncategorised.sort(), unknownCodes };
+  const extracted = EXTRACTED_PLUGINS.map(({ id, repo }) => ({ id, repo })).sort((left, right) => left.id.localeCompare(right.id));
+  return { version: 1, plugins, extracted, uncategorised: uncategorised.sort(), unknownCodes };
 }

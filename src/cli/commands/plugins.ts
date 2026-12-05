@@ -1,5 +1,5 @@
-import { basename, join, resolve } from "path";
-import { existsSync, lstatSync, readFileSync } from "fs";
+import { basename, join, resolve, sep } from "path";
+import { existsSync, lstatSync, readFileSync, statSync } from "fs";
 import {
   DEPRECATED_HOST_EXPORTS,
   REMOVED_HOST_EXPORTS,
@@ -21,7 +21,7 @@ import {
 import { linkHostPackages } from "../../plugins/host-link";
 import {
   installedPluginDirectories,
-  installedPluginDirectoriesById,
+  installedPluginDirectoriesNamed,
   installedPluginId,
   loadRegistryListings,
   readPluginRemote,
@@ -30,6 +30,7 @@ import {
   type RegistryListing,
 } from "../../plugins/installer";
 import { isReservedBuiltinPluginId } from "../../plugins/ownership";
+import { isOfficialPluginRepo } from "../../plugins/reviewed-pins";
 import { pluginFromModule, pluginSupportsTarget } from "../../plugins/plugin-export";
 import { removeFolder } from "../../utils/remove-folder";
 import { formatVersion, requiredGloomberb } from "../../utils/semver";
@@ -41,20 +42,15 @@ import {
 } from "../../utils/cli-output";
 import type { CliCommandContext } from "../../types/plugin";
 import { fail } from "../errors";
+import { windowTextRows } from "../row-window";
 import { VERSION } from "../../version";
+import { errorMessage } from "../../utils/errors";
 
-/**
- * The `plugins`, `update` and `plugin doctor` commands. Installing, updating
- * and linking themselves live in plugins/installer.ts, shared with the
- * marketplace and the desktop.
- */
+/** The `plugins`, `update` and `plugin doctor` commands. */
 
 const PLUGINS_DIR = getPluginsDir();
 
-/**
- * For a leftover checkout of a plugin that is built in now. The folder is
- * not removed for the user: an older Gloomberb sharing it may still load it.
- */
+/** For a leftover checkout of a plugin that is built in now. */
 function absorbedNotice(absorbed: AbsorbedPlugin, directory: string | null): string {
   const built = `${absorbed.name} is built into Gloom now`;
   return directory ? `${built}; remove this copy with "gloom remove ${directory}".` : `${built}.`;
@@ -65,15 +61,31 @@ function absorbedNotice(absorbed: AbsorbedPlugin, directory: string | null): str
  * folder, a linked plugin's included; fails when none, or more than one,
  * answers to it.
  */
-export async function installedPluginArg(name: string): Promise<string> {
-  const matches = await installedPluginDirectoriesById(name);
-  if (matches.length > 1) fail(`"${name}" is the id of ${matches.length} installed plugins: ${matches.join(", ")}.`, "Name one by its folder.");
+export function installedPluginArg(name: string): string {
+  const matches = installedPluginDirectoriesNamed(name);
+  if (matches.length > 1) fail(`"${name}" is the id of ${matches.length} installed plugins: ${matches.sort().join(", ")}.`, "Name one by its folder.");
   if (matches.length === 0) fail(`Plugin "${name}" was not found.`, PLUGINS_DIR);
   return matches[0]!;
 }
 
+function resolvePluginCheckout(nameOrPath: string): string {
+  if (!nameOrPath.startsWith(".") && !nameOrPath.includes("/") && !nameOrPath.includes(sep)) {
+    return join(PLUGINS_DIR, installedPluginArg(nameOrPath));
+  }
+  const path = resolve(nameOrPath);
+  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) fail(`No plugin directory at "${path}".`);
+  return path;
+}
+
+export function readPluginInfo(nameOrPath: string) {
+  const path = resolvePluginCheckout(nameOrPath);
+  const directory = basename(path);
+  const { id, name, ...metadata } = readPluginManifest(path);
+  return { id: id ?? directory, name: name ?? directory, ...metadata, directory, path };
+}
+
 export async function updatePlugins(name?: string) {
-  const dirs = name ? [await installedPluginArg(name)] : installedPluginDirectories();
+  const dirs = name ? [installedPluginArg(name)] : installedPluginDirectories();
 
   if (dirs.length === 0) {
     console.log(cliStyles.muted("No plugins installed."));
@@ -97,7 +109,7 @@ export async function updatePlugins(name?: string) {
       continue;
     }
     const remote = readPluginRemote(targetDir);
-    const listing = remote ? listings.get(remote.toLowerCase()) : undefined;
+    const listing = remote && !isOfficialPluginRepo(remote) ? listings.get(remote.toLowerCase()) : undefined;
     const required = requiredGloomberb(listing?.minGloomberb);
     if (required) {
       console.log(cliStyles.warning(`Skipping ${dir} (needs Gloom ${required}, this is ${VERSION})`));
@@ -106,7 +118,7 @@ export async function updatePlugins(name?: string) {
     try {
       await updatePlugin(dir, { pin: listing?.pin ?? undefined });
     } catch (error) {
-      console.error(cliStyles.danger(`Failed to update ${dir}: ${error instanceof Error ? error.message : String(error)}`));
+      console.error(cliStyles.danger(`Failed to update ${dir}: ${errorMessage(error)}`));
     }
   }
 }
@@ -151,7 +163,7 @@ function hostCovered(host: string, declared: readonly string[]): boolean {
  * Hosts are found by a regex over the source, so a page the plugin only opens
  * as a link is found too; gloom.json `linkHosts` names those.
  */
-export function pluginHostChecks(
+function pluginHostChecks(
   sources: readonly string[],
   exported: readonly string[],
   manifest: { hosts: readonly string[] | null; linkHosts: readonly string[] },
@@ -211,8 +223,7 @@ function listedHostImports<T>(
  * build the desktop and web app need actually compiles.
  */
 async function doctorPlugin(nameOrPath: string): Promise<PluginDoctorReport> {
-  const candidate = nameOrPath.includes("/") || nameOrPath.startsWith(".") ? resolve(nameOrPath) : join(PLUGINS_DIR, await installedPluginArg(nameOrPath));
-  if (!existsSync(candidate)) fail(`Plugin "${nameOrPath}" was not found.`, PLUGINS_DIR);
+  const candidate = resolvePluginCheckout(nameOrPath);
   const directory = basename(candidate);
   const linked = lstatSync(candidate).isSymbolicLink();
   const checks: PluginCheck[] = [];
@@ -280,7 +291,7 @@ async function doctorPlugin(nameOrPath: string): Promise<PluginDoctorReport> {
     report.version = plugin.version ?? null;
     add("export", "ok", `${plugin.name} v${plugin.version ?? "0.0.0"}`);
   } catch (error) {
-    add("export", "fail", `Import failed: ${explainPluginLoadError(error instanceof Error ? error.message : String(error))}`);
+    add("export", "fail", `Import failed: ${explainPluginLoadError(errorMessage(error))}`);
     return report;
   }
 
@@ -314,7 +325,7 @@ async function doctorPlugin(nameOrPath: string): Promise<PluginDoctorReport> {
       add("browser-build", "ok", `${basename(browserEntry ?? entryFile)} compiles for the desktop view (${size}KB)`);
       await removeFolder(outDir);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       add("browser-build", "fail", `Desktop build failed: ${message.split("\n")[0]}. Ship an index.browser.ts without node:* imports, or set targets to ["cli", "tui"].`);
     }
   } else {
@@ -358,7 +369,10 @@ async function readInstalledPlugins(options: { check?: boolean }): Promise<Insta
   // Off by default: this is a local listing, and asking every remote turns it
   // into a network call that can hang behind a credential prompt.
   const listings = options.check ? await loadRegistryListings() : new Map<string, RegistryListing>();
-  const heads = options.check && updatable.length > 0 ? await readPluginRemoteHeads(updatable) : {};
+  const reviewedListings = options.check ? await loadRegistryListings({ reviewed: true }) : new Map<string, RegistryListing>();
+  const remotes = new Map(updatable.map((name) => [name, options.check ? readPluginRemote(join(PLUGINS_DIR, name))?.toLowerCase() : undefined]));
+  const unpinned = updatable.filter((name) => !isOfficialPluginRepo(remotes.get(name)));
+  const heads = options.check && unpinned.length > 0 ? await readPluginRemoteHeads(unpinned) : {};
 
   return entries.map((name) => {
     const dir = join(PLUGINS_DIR, name);
@@ -391,12 +405,13 @@ async function readInstalledPlugins(options: { check?: boolean }): Promise<Insta
     if (!options.check) return row;
     // `update` skips it, so nothing is waiting.
     if (builtIn) return { ...row, update: "" };
-    const remote = readPluginRemote(dir);
+    const remote = remotes.get(name);
     // A registry-listed plugin moves between reviewed commits, so what its
     // branch holds today says nothing about whether an update is waiting.
-    const reviewed = remote ? listings.get(remote.toLowerCase())?.pin?.commit : undefined;
-    const target = reviewed ?? heads[name];
-    const behind = !linked && !!target && !!commit && !commit.toLowerCase().startsWith(target.toLowerCase());
+    const official = isOfficialPluginRepo(remote);
+    const reviewed = remote ? (official ? reviewedListings : listings).get(remote)?.pin?.commit : undefined;
+    const target = official ? reviewed : reviewed ?? heads[name];
+    const behind = !linked && !!target && !!commit && commit.toLowerCase() !== target.toLowerCase();
     return { ...row, update: linked ? "" : behind ? target!.slice(0, 7) : "up to date" };
   });
 }
@@ -419,15 +434,17 @@ export async function listPlugins(ctx: CliCommandContext, options: { check?: boo
       if (rows.length === 0) {
         return cliStyles.muted("No plugins installed. Install one with gloom install <user/repo>.");
       }
+      const shown = windowTextRows(rows, ctx.cliOptions);
       return [
         renderTable(
           columns.map(({ header, shrink }) => ({ header, shrink })),
-          rows.map((row) => columns.map(({ key }) => {
+          shown.rows.map((row) => columns.map(({ key }) => {
             if (key === "folder") return row.name === row.id ? "" : cliStyles.muted(row.name);
             const value = String(row[key as keyof InstalledPluginRow] ?? "");
             return key === "update" && value && value !== "up to date" ? cliStyles.warning(value) : value;
           })),
         ),
+        ...shown.note ? [cliStyles.muted(shown.note)] : [],
         ...rows.filter((row) => row.blocked).map((row) => cliStyles.warning(`${row.id} is not loaded: ${row.blocked}`)),
         "",
         renderStats([["Directory", cliStyles.muted(PLUGINS_DIR)]]),

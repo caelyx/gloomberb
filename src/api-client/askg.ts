@@ -12,7 +12,7 @@ import {
   type ASKGTurnRequest,
   type ToolResultPayload,
 } from "../plugins/builtin/cloud/askg/protocol";
-import { ApiRequestError } from "./errors";
+import { ApiRequestError, nullOnNotFound } from "./errors";
 import { STREAMING_UNSUPPORTED_STATUS } from "./request";
 
 /** Client-side failure codes, layered on top of the wire error codes. */
@@ -24,10 +24,7 @@ export type ASKGClientErrorCode =
   | "network"
   | "protocol";
 
-/**
- * What the tool-result route made of a posted result. Only `too-late` changes
- * what the user sees: the turn already continued with a synthetic timeout.
- */
+/** What the tool-result route made of a posted result. */
 export type ASKGToolResultOutcome =
   "accepted" | "unknown-call" | "too-late" | "too-large" | "already-recorded";
 
@@ -73,11 +70,7 @@ export interface ASKGConversationSummary {
   updatedAt: string;
 }
 
-/**
- * One tool a stored answer was built from. The platform keeps the call and its
- * outcome, never its rows, so a reopened conversation names what Gloom ran
- * without pretending the table is still there to open.
- */
+/** One tool a stored answer was built from. */
 export interface ASKGConversationTool {
   toolCallId: string;
   name: string;
@@ -89,6 +82,12 @@ export interface ASKGConversationTool {
   note?: string;
   /** The number the answer cites this read by. */
   ref?: number;
+  /**
+   * What the answer drew from this read: the charts, tables, figures and
+   * quotes its text places, in the shape of an `artifact` frame. Read like
+   * one, so nothing here is trusted as typed.
+   */
+  blocks?: unknown;
 }
 
 interface ASKGConversationMessage {
@@ -135,7 +134,7 @@ export interface ASKGTransport {
   /** Null when the conversation is gone, which a stale sidebar row can be. */
   loadConversation(
     id: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; panes?: boolean },
   ): Promise<ASKGConversationDetail | null>;
   renameConversation(
     id: string,
@@ -146,11 +145,7 @@ export interface ASKGTransport {
     id: string,
     options?: { signal?: AbortSignal },
   ): Promise<boolean>;
-  /**
-   * Rates one answer and returns the rating as stored. Null when the server
-   * has no answer of this person's under that id, which is also what a
-   * server without the route says.
-   */
+  /** Rates one answer and returns the rating as stored. */
   sendFeedback(
     turnId: string,
     request: ASKGFeedbackRequest,
@@ -165,11 +160,7 @@ export interface SseFrame {
   data: string;
 }
 
-/**
- * Incremental server-sent events decoder. Chunk boundaries never line up with
- * frame boundaries, so the trailing partial line is held until more bytes
- * arrive and only a blank line dispatches a frame.
- */
+/** Incremental server-sent events decoder. */
 export function createSseDecoder(): {
   push(chunk: string): SseFrame[];
   flush(): SseFrame[];
@@ -272,10 +263,7 @@ export interface ASKGStreamOutcome {
   done: ASKGDoneReason | null;
 }
 
-/**
- * Drains one SSE body into typed events. Duplicate and replayed events are
- * dropped by `seq` so a resumed stream is idempotent for the caller.
- */
+/** Drains one SSE body into typed events. */
 export async function readASKGEventStream(
   body: ReadableStream<Uint8Array>,
   options: ReadASKGStreamOptions,
@@ -636,56 +624,42 @@ export class CloudASKGApi implements ASKGTransport {
     }
   }
 
-  async loadConversation(
+  loadConversation(
     id: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; panes?: boolean } = {},
   ): Promise<ASKGConversationDetail | null> {
-    try {
-      return await this.options.request<ASKGConversationDetail>(
-        `/askg/conversations/${encodeURIComponent(id)}`,
-        { signal: options.signal },
-      );
-    } catch (error) {
-      // A row the sidebar still shows may already be gone elsewhere.
-      if (error instanceof ApiRequestError && error.status === 404) return null;
-      throw classifyASKGRequestError(error);
-    }
+    return nullOnNotFound(
+      // `placement=1`: this build draws the blocks an answer places, so the
+      // transcript comes with its tags and the blocks they name. `panes=1`:
+      // the client also draws the panes an answer holds, so those tags stay too.
+      this.options.request<ASKGConversationDetail>(`/askg/conversations/${encodeURIComponent(id)}?placement=1${options.panes ? "&panes=1" : ""}`, { signal: options.signal }),
+      classifyASKGRequestError,
+    );
   }
 
-  async renameConversation(
+  renameConversation(
     id: string,
     title: string | null,
     options: { signal?: AbortSignal } = {},
   ): Promise<ASKGConversationSummary | null> {
-    try {
-      return await this.options.request<ASKGConversationSummary>(
-        `/askg/conversations/${encodeURIComponent(id)}`,
-        {
-          method: "PATCH",
-          body: JSON.stringify({ title }),
-          signal: options.signal,
-        },
-      );
-    } catch (error) {
-      if (error instanceof ApiRequestError && error.status === 404) return null;
-      throw classifyASKGRequestError(error);
-    }
+    return nullOnNotFound(
+      this.options.request<ASKGConversationSummary>(`/askg/conversations/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title }),
+        signal: options.signal,
+      }),
+      classifyASKGRequestError,
+    );
   }
 
   async deleteConversation(
     id: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<boolean> {
-    try {
-      await this.options.request<void>(
-        `/askg/conversations/${encodeURIComponent(id)}`,
-        { method: "DELETE", signal: options.signal },
-      );
-      return true;
-    } catch (error) {
-      if (error instanceof ApiRequestError && error.status === 404) return false;
-      throw classifyASKGRequestError(error);
-    }
+    return (await nullOnNotFound(
+      this.options.request<void>(`/askg/conversations/${encodeURIComponent(id)}`, { method: "DELETE", signal: options.signal }).then(() => true),
+      classifyASKGRequestError,
+    )) ?? false;
   }
 
   async sendFeedback(
@@ -693,24 +667,19 @@ export class CloudASKGApi implements ASKGTransport {
     request: ASKGFeedbackRequest,
     options: { signal?: AbortSignal } = {},
   ): Promise<ASKGFeedback | null> {
-    try {
-      const stored = await this.options.request<Partial<ASKGFeedback> | null>(
-        `/askg/turns/${encodeURIComponent(turnId)}/feedback`,
-        {
-          method: "PUT",
-          body: JSON.stringify(request),
-          signal: options.signal,
-        },
-      );
-      // What the server stored, read defensively: the control shows it.
-      return {
-        rating: stored?.rating === "down" ? "down" : stored?.rating === "up" ? "up" : request.rating,
-        reason: stored?.reason ?? null,
-        shared: stored?.shared === true,
-      };
-    } catch (error) {
-      if (error instanceof ApiRequestError && error.status === 404) return null;
-      throw classifyASKGRequestError(error);
-    }
+    const stored = await nullOnNotFound(
+      this.options.request<Partial<ASKGFeedback> | null>(`/askg/turns/${encodeURIComponent(turnId)}/feedback`, {
+        method: "PUT",
+        body: JSON.stringify(request),
+        signal: options.signal,
+      }).then((value) => ({ value })),
+      classifyASKGRequestError,
+    );
+    if (!stored) return null;
+    return {
+      rating: stored.value?.rating === "down" ? "down" : stored.value?.rating === "up" ? "up" : request.rating,
+      reason: stored.value?.reason ?? null,
+      shared: stored.value?.shared === true,
+    };
   }
 }

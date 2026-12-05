@@ -6,7 +6,7 @@ import type { AppTickerRepositoryPort } from "../../core/app-service-ports";
 import type { MarketDataCoordinator } from "../../market-data/coordinator";
 import { instrumentFromTicker, type InstrumentRef } from "../../market-data/request-types";
 import { useSavedLayoutWarmup } from "./layout-warmup";
-import { chatController } from "../../plugins/builtin/chat/controller";
+import { chatController } from "../../plugins/builtin/cloud/chat/controller";
 import { PLUGIN_MARKETPLACE_PANE_ID } from "../../plugins/marketplace/ids";
 import { activateInstall } from "../../plugins/marketplace/activation";
 import { getMarketplaceHost, getPluginManager } from "../../plugins/marketplace/store";
@@ -38,6 +38,7 @@ import {
 import { debugLog } from "../../utils/debug-log";
 import { markStartupComplete, startMainThreadStallMonitor } from "../../utils/main-thread-stall";
 import { measurePerfAsync } from "../../utils/perf-marks";
+import { errorMessage } from "../../utils/errors";
 
 const appLog = debugLog.createLogger("app");
 
@@ -46,10 +47,7 @@ const RESTORED_FUNCTIONS_WAIT_MS = 15_000;
 /** Long enough to read what to install before it goes. */
 const PLUGIN_SEED_NOTICE_MS = 12_000;
 
-/**
- * One function per pane placed in the layout: docked, floating and popped
- * out. Panes of disabled plugins are hidden and left out.
- */
+/** One function per pane placed in the layout: docked, floating and popped out. */
 function restoredUsageFunctions(
   layout: LayoutConfig,
   pluginRegistry: PluginRegistry,
@@ -139,7 +137,7 @@ export function useAppStartupRuntime({
             pluginRegistry.brokers,
           );
         } catch (error) {
-          appLog.error("Failed to load persisted broker accounts", { error: error instanceof Error ? error.message : String(error) });
+          appLog.error("Failed to load persisted broker accounts", { error: errorMessage(error) });
           pluginRegistry.notify({
             body: "Failed to load saved broker account data. Check local storage permissions.",
             type: "error",
@@ -167,6 +165,7 @@ export function useAppStartupRuntime({
         });
       } catch (err) {
         logFailure("app.runtime.startup", "Workspace startup hydration failed")(err);
+        dispatch({ type: "SET_INITIALIZED" });
       }
       // The workspace has its data (or gave up on it): stalls from here on are not startup ones.
       markStartupComplete();
@@ -191,11 +190,12 @@ export function useAppStartupRuntime({
 
   // A plugin that failed to import is otherwise silent: its panes are simply
   // absent, and the reason sits in a pane the user has no cause to open. Say
-  // so once, with a way in. Unsupported-renderer entries are not failures.
+  // so once, with a way in. Unsupported-renderer entries and a second folder of
+  // a plugin that loads from another are not failures; the Plugins pane lists them.
   useEffect(() => {
     // Popped-out desktop panes load the same list; the main window owns the notice.
     if (!state.initialized || isDetachedWindow) return;
-    const failed = externalPlugins.filter((entry) => entry.error && !entry.unsupportedTarget);
+    const failed = externalPlugins.filter((entry) => entry.error && !entry.unsupportedTarget && !entry.duplicateOf);
     if (failed.length === 0) return;
     const names = failed.map((entry) => entry.plugin.name);
     const body = failed.length === 1

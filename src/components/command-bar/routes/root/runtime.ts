@@ -1,23 +1,23 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
-import type { ScrollBoxRenderable } from "../../../../ui";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { AppState } from "../../../../state/app/context";
 import type { DataProvider } from "../../../../types/data-provider";
-import type { CommandDef, PaneTemplateCreateOptions, PaneTemplateDef } from "../../../../types/plugin";
-import type { TickerRecord } from "../../../../types/ticker";
-import { listingChoiceQuery, symbolSearchQuery, type TickerSearchCandidate } from "../../../../tickers/search";
+import type { PaneTemplateDef } from "../../../../types/plugin";
+import { listingChoiceQuery, symbolSearchQuery } from "../../../../tickers/search";
 import { isAssistPlaceholderRow, type AssistRowHandlers } from "../../assist/model";
 import { matchPrefix, type Command } from "../../commands/registry";
 import { isDefaultSelectable, type ResultItem } from "../../list/model";
 import type { CommandBarCategoryPriorities } from "../../view-model";
-import type { CommandBarRoute } from "../../workflow/types";
-import { normalizeCommandTickerSearchText, readRootTickerQuery } from "../ticker-search/results";
+import type { CommandBarActionRuntime } from "../../action-runtime";
+import type { CommandBarNavigationState } from "../../routing/navigation-state";
+import type { CommandBarEnvironment } from "../../surface/environment";
+import { exactFunctionShortcut, isLiteralTickerResult, isThreeLetterTickerQuery, normalizeCommandTickerSearchText, readRootTickerQuery } from "../ticker-search/results";
 import { endsInLegalForm, readNearMissListing, readTerminalListingCode } from "../../../../tickers/terminal-codes";
 import { useTickerSearchRouteResults } from "../ticker-search/route";
 import { buildRootResultModel, type RootResultModel } from "./results";
 import { useRootProviderSearch } from "./provider-search";
 import { isProviderResultItem } from "./search-providers";
 import { buildRootShortcutFeedback } from "./shortcut-feedback";
-import { commandShortcutQuery, type ShortcutIntent } from "./shortcuts";
+import { commandShortcutQuery, isBareCapitalCode, type ShortcutIntent } from "./shortcuts";
 import { clampIndex } from "../../../../utils/math";
 import { homeMarketVenue, systemTimeZone } from "../../../../market-data/market/header-market";
 
@@ -28,16 +28,9 @@ const LISTING_NUMBER_QUERY = /^\d{3,6}$/;
 /** Written the way Singapore codes them, letters and digits in capitals: D05, C6L, A17U. */
 const LISTING_CODE_QUERY = /^(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{3,4}$/;
 
-/** A ticker written as one, in capitals (BA, BRK.B, 0700, D05, GC=F, ^GSPC): what the resolver reads as typed. */
-export function writtenAsSymbol(text: string): boolean {
-  const trimmed = text.trim();
-  return trimmed === trimmed.toUpperCase() && /^\^?[A-Z0-9][A-Z0-9=.\-/]*$/.test(trimmed);
-}
-
 /**
- * Text that asks for a symbol rather than a local row: symbol-shaped, and in
- * capitals or in no row's name, or a listing's number or code. `nvda` matches
- * Exposure only through its example input; `upd` is in Check for Updates.
+ * Text that asks for a symbol rather than a local row: symbol-shaped, and in capitals or in no row's
+ * name, or a listing's number or code.
  */
 function readsAsSymbol(text: string, rows: readonly ResultItem[]): boolean {
   if (LISTING_NUMBER_QUERY.test(text) || LISTING_CODE_QUERY.test(text)) return true;
@@ -48,125 +41,45 @@ function readsAsSymbol(text: string, rows: readonly ResultItem[]): boolean {
 }
 
 interface UseCommandBarRootRuntimeOptions {
-  activeCollectionId: string | null;
-  activePortfolio?: AppState["config"]["portfolios"][number];
-  activeTickerData: TickerRecord | null | undefined;
-  activeTickerSymbol: string | null;
+  env: CommandBarEnvironment;
+  nav: CommandBarNavigationState;
+  actions: CommandBarActionRuntime;
   assist: AssistRowHandlers;
   availableCommands: Command[];
   bindKey?: (query: string) => void;
-  buildLayoutItems(query: string, options?: { confirmDangerousActions?: boolean }): ResultItem[];
-  buildPaneSettingItems(paneId: string | null, query: string): ResultItem[];
   buildRecentTickerItem?: (symbol: string) => ResultItem | null;
-  buildTickerSearchResultItems(candidates: TickerSearchCandidate[], query: string): ResultItem[];
-  buildWindowModeItems(arg: string): ResultItem[];
-  createPaneTemplateItem(template: PaneTemplateDef, options?: {
-    category?: string;
-    createOptions?: PaneTemplateCreateOptions;
-    showShortcut?: boolean;
-    shortcutExecution?: boolean;
-  }): ResultItem;
-  createPluginCommandItem(command: CommandDef, options?: { shortcutArg?: string }): ResultItem;
-  currentRoute: CommandBarRoute | null;
   dataProvider: DataProvider;
-  executeCollectionCommand(
-    commandId: "add-watchlist" | "add-portfolio" | "remove-watchlist" | "remove-portfolio",
-    rawInput?: string,
-  ): void | Promise<void>;
-  getAvailablePaneShortcutTemplates(query: string): PaneTemplateDef[];
   getRecentPaneTemplate?: (id: string, arg?: string) => PaneTemplateDef | undefined;
-  leadingShortcutCode?: string | null;
   getTickers(): AppState["tickers"];
   hasPaneSettings(paneId: string): boolean;
-  localTickerSearchResultItems(query?: string, options?: { category?: string; limit?: number }): ResultItem[];
-  nativeListScrollRef: RefObject<ScrollBoxRenderable | null>;
-  nonShortcutPaneTemplateItems(filterQuery?: string): ResultItem[];
-  openModeRoute(screen: "ticker-search" | "layout", initialQuery?: string): void;
-  paneShortcutItems(options?: {
-    filterQuery?: string;
-    searchedQuery?: string;
-    createOptions?: PaneTemplateCreateOptions;
-    includePromptableTickerTemplates?: boolean;
-  }): ResultItem[];
-  pluginCommandItems(): ResultItem[];
-  pluginCommandResultItems(command: CommandDef, shortcutArg: string): ResultItem[];
+  leadingShortcutCode?: string | null;
   pluginInstallItem?: ResultItem | null;
   providerResultItems?: ResultItem[];
   providerMatchItems?: ResultItem[];
   providerCategoryPriorities?: CommandBarCategoryPriorities;
   providerSearching?: boolean;
-  readTickerSearchCache(
-    query: string,
-    brokerId?: string | null,
-    brokerInstanceId?: string | null,
-  ): TickerSearchCandidate[] | null;
-  rootModeKind: string;
-  rootQuery: string;
-  rootSelectionNavigatedRef: RefObject<boolean>;
   rootShortcutIntent: ShortcutIntent;
-  runDirectCommand(command: Command, arg: string): void;
-  runSecurityDescriptionShortcut(query?: string): void | Promise<void>;
-  setRootHoveredIdx: Dispatch<SetStateAction<number | null>>;
-  setRootSelectedIdx: Dispatch<SetStateAction<number>>;
-  skipTickerSearchDebounceRef: RefObject<boolean>;
-  state: AppState;
-  tickerActionItems(): ResultItem[];
-  writeTickerSearchCache(
-    query: string,
-    candidates: TickerSearchCandidate[],
-    brokerId?: string | null,
-    brokerInstanceId?: string | null,
-  ): void;
 }
 
 export function useCommandBarRootRuntime({
-  activeCollectionId,
-  activePortfolio,
-  activeTickerData,
-  activeTickerSymbol,
+  env,
+  nav,
+  actions,
   assist,
   availableCommands,
   bindKey,
-  buildLayoutItems,
-  buildPaneSettingItems,
   buildRecentTickerItem,
-  buildTickerSearchResultItems,
-  buildWindowModeItems,
-  createPaneTemplateItem,
-  createPluginCommandItem,
-  currentRoute,
   dataProvider,
-  executeCollectionCommand,
-  getAvailablePaneShortcutTemplates,
   getRecentPaneTemplate,
-  leadingShortcutCode,
   getTickers,
   hasPaneSettings,
-  localTickerSearchResultItems,
-  nativeListScrollRef,
-  nonShortcutPaneTemplateItems,
-  openModeRoute,
-  paneShortcutItems,
-  pluginCommandItems,
-  pluginCommandResultItems,
+  leadingShortcutCode,
   pluginInstallItem = null,
   providerResultItems = [],
   providerMatchItems = [],
   providerCategoryPriorities,
   providerSearching = false,
-  readTickerSearchCache,
-  rootModeKind,
-  rootQuery,
-  rootSelectionNavigatedRef,
   rootShortcutIntent,
-  runDirectCommand,
-  runSecurityDescriptionShortcut,
-  setRootHoveredIdx,
-  setRootSelectedIdx,
-  skipTickerSearchDebounceRef,
-  state,
-  tickerActionItems,
-  writeTickerSearchCache,
 }: UseCommandBarRootRuntimeOptions): {
   activeMatch: ReturnType<typeof matchPrefix>;
   orderedRootResults: ResultItem[];
@@ -181,14 +94,47 @@ export function useCommandBarRootRuntime({
   tickerSearchPending: boolean;
   tickerSearchResults: ResultItem[];
 } {
+  const {
+    activeCollectionId,
+    activePortfolio,
+    activeTickerData,
+    activeTickerSymbol,
+    nativeListScrollRef,
+    skipTickerSearchDebounceRef,
+    state,
+  } = env;
+  const {
+    currentRoute,
+    rootModeInfo: { kind: rootModeKind },
+    rootQuery,
+    rootSelectionNavigatedRef,
+    setRootHoveredIdx,
+    setRootSelectedIdx,
+  } = nav;
+  const {
+    buildLayoutItems,
+    buildPaneSettingItems,
+    buildTickerSearchResultItems,
+    buildWindowModeItems,
+    createPaneTemplateItem,
+    createPluginCommandItem,
+    executeCollectionCommand,
+    getAvailablePaneShortcutTemplates,
+    localTickerSearchResultItems,
+    nonShortcutPaneTemplateItems,
+    openModeRoute,
+    paneShortcutItems,
+    pluginCommandItems,
+    pluginCommandResultItems,
+    readTickerSearchCache,
+    runDirectCommand,
+    runSecurityDescriptionShortcut,
+    tickerActionItems,
+    writeTickerSearchCache,
+  } = actions;
   const previousRootSelectionContextRef = useRef<{ query: string; mode: string } | null>(null);
   const previousRootResultIdsRef = useRef<string[]>([]);
-  /**
-   * The row the untouched highlight rests on once the query's answer is in,
-   * and the answer it was on. A later answer that reorders the rows (a
-   * fresher search over a cached one, a broker's) moves the highlight with
-   * its row, so Enter opens the row that was highlighted.
-   */
+  /** The row the untouched highlight rests on once the query's answer is in, and the answer it was on. */
   const pinnedRootRowRef = useRef<{ id: string; answer: string | null } | null>(null);
   const previousAnswerTookTopRef = useRef(0);
   // `MC FP Equity DES` is `DES MC:EPA`, as `MC FP Equity GP` is `GP MC:EPA`.
@@ -292,10 +238,10 @@ export function useCommandBarRootRuntime({
   const rootSecurityDescriptionArg = activeMatch?.command.id === "security-description" && activeMatch.arg.length >= 1
     ? (endsInLegalForm(activeMatch.arg) ? null : readTerminalListingCode(activeMatch.arg)?.key) ?? readNearMissListing(activeMatch.arg)?.symbol ?? activeMatch.arg
     : null;
-  // Free text that no prefix claims also goes to symbol search, so "nvidia"
-  // finds NVDA without the backtick. Skipped when a local row already carries
-  // that exact name, since an "Exact Match" symbol would otherwise outrank it.
-  // `NET:` is that symbol's venue dropdown. The search itself is the bare symbol.
+  const shortcutTickerQuery = !currentRoute && isBareCapitalCode(rootQuery)
+    && ((rootShortcutIntent.kind !== "none" && rootQuery.trim() === rootShortcutIntent.prefix)
+      || (isThreeLetterTickerQuery(rootQuery) && (activeMatch || rootShortcutIntent.kind !== "none"))) ? rootQuery.trim() : null;
+  // Free text that no prefix claims also goes to symbol search, so "nvidia" finds NVDA without the backtick.
   const rootListingChoice = useMemo(() => {
     if (currentRoute || activeMatch || rootShortcutIntent.kind !== "none") return null;
     return listingChoiceQuery(rootQuery);
@@ -314,10 +260,7 @@ export function useCommandBarRootRuntime({
     // One letter is too little to be worth a search; one digit is a Hong Kong code as people type it (5 is HSBC's 0005).
     if (symbolQuery.length < 2 && !/^\d$/.test(symbolQuery)) return null;
     const normalizedQuery = normalizeCommandTickerSearchText(symbolQuery);
-    // The install row for "TV" is labelled TV, but it leads on purpose and
-    // must not keep Grupo Televisa out of the list.
-    // A plugin's row never stands in for the symbol: a DM with @spy must not
-    // keep SPY out of the list.
+    // The install row for "TV" is labelled TV, but it leads on purpose and must not keep Grupo Televisa out of the list.
     const hasExactLocalRow = rootResultModel.items.some((item) => (
       item !== pluginInstallItem
       && item.kind !== "ticker"
@@ -325,9 +268,9 @@ export function useCommandBarRootRuntime({
       && !isProviderResultItem(item)
       && normalizeCommandTickerSearchText(item.label) === normalizedQuery
     ));
-    return hasExactLocalRow ? null : symbolQuery;
+    return hasExactLocalRow && !isThreeLetterTickerQuery(trimmed) ? null : symbolQuery;
   }, [activeMatch, currentRoute, pluginInstallItem, rootListingChoice, rootQuery, rootResultModel.items, rootShortcutIntent.kind, rootTickerReading]);
-  const rootTickerSearchArg = rootSecurityDescriptionArg ?? rootPlainTickerSearchArg;
+  const rootTickerSearchArg = rootSecurityDescriptionArg ?? shortcutTickerQuery ?? rootPlainTickerSearchArg;
 
   const {
     activeRootProviderResultsKey,
@@ -348,6 +291,7 @@ export function useCommandBarRootRuntime({
     portfolios: state.config.portfolios,
     readTickerSearchCache,
     rootPlainTickerSearchArg,
+    shortcutTickerQuery,
     listingSuffix: rootPlainTickerSearchArg && rootListingChoice ? rootListingChoice.suffix : null,
     reading: rootPlainTickerSearchArg ? rootTickerReading : null,
     rootResultItems: rootResultModel.items,
@@ -364,7 +308,9 @@ export function useCommandBarRootRuntime({
   // (`upd`, `list`) is that row and runs at once. DES's rows before its answer
   // are saved tickers the letters match (`DES BA:LSE` finds Berkshire's BRK.B),
   // never the listing typed: none is highlighted, and Enter runs the text.
-  const rootSymbolAnswerPending = !rootResultsCurrent && (rootSecurityDescriptionArg !== null || (rootPlainTickerSearchArg !== null
+  const shortcutNeedsListing = shortcutTickerQuery !== null
+    && !rootResultModel.items.some((item) => exactFunctionShortcut(shortcutTickerQuery, item));
+  const rootSymbolAnswerPending = !rootResultsCurrent && (shortcutNeedsListing || rootSecurityDescriptionArg !== null || (rootPlainTickerSearchArg !== null
     && (rootTickerReading !== null || rootListingChoice !== null || readsAsSymbol(rootPlainTickerSearchArg, answeredRootResults))));
   // Nor does the AI hold a place for itself meanwhile: its Thinking row would
   // lead the list until the symbol's rows came in above it.
@@ -398,9 +344,7 @@ export function useCommandBarRootRuntime({
 
     setRootSelectedIdx((current) => {
       if (rootSelectionNavigatedRef.current) {
-        // The user picked this row. Async sections append below it, but an
-        // exact symbol match still lands above, so the row is tracked by id
-        // rather than by index.
+        // The user picked this row.
         const selectedId = previousResultIds[current];
         const shiftedIdx = selectedId ? resultIds.indexOf(selectedId) : -1;
         if (shiftedIdx >= 0) return shiftedIdx;
@@ -408,10 +352,7 @@ export function useCommandBarRootRuntime({
       }
       const pinnedIdx = pinnedRootRowRef.current ? resultIds.indexOf(pinnedRootRowRef.current.id) : -1;
       if (pinnedIdx >= 0) return pinnedIdx;
-      // Untouched, the selection follows the best row on offer until the
-      // answer is in. When every row is an offer or a placeholder, none of
-      // them is the answer and none is selected: Enter must not take one of
-      // them for the ticker still being searched.
+      // Untouched, the selection follows the best row on offer until the answer is in.
       const defaultIdx = orderedRootResults.findIndex(isDefaultSelectable);
       if (defaultIdx < 0 || rootSymbolAnswerPending) return -1;
       const selected = clampIndex(Math.max(rootResultModel.initialIdx, defaultIdx), resultIds.length);
@@ -455,13 +396,15 @@ export function useCommandBarRootRuntime({
   const rootGhostSuffix = rootGhostCompletion && rootGhostCompletion.startsWith(rootQuery)
     ? rootGhostCompletion.slice(rootQuery.length)
     : null;
-  const rootShortcutFeedback = useMemo(() => buildRootShortcutFeedback({
+  const listingLeadsShortcut = shortcutTickerQuery !== null && (rootSymbolAnswerPending ||
+    (orderedRootResults[0] != null && isLiteralTickerResult(orderedRootResults[0], shortcutTickerQuery)));
+  const rootShortcutFeedback = useMemo(() => listingLeadsShortcut ? null : buildRootShortcutFeedback({
     activeCollectionId,
     activeTickerSymbol,
     currentRoute,
     rootShortcutIntent,
     state,
-  }), [activeCollectionId, activeTickerSymbol, currentRoute, rootShortcutIntent, state]);
+  }), [activeCollectionId, activeTickerSymbol, currentRoute, listingLeadsShortcut, rootShortcutIntent, state]);
 
   return {
     activeMatch,

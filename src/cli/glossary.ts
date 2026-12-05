@@ -1,12 +1,9 @@
 import { cliStyles, cliTerminalWidth, renderDefinitions, renderSection, wrapText } from "../utils/cli-output";
+import { escapeRegExp } from "../utils/format";
 
 /**
- * Plain-words meanings of the rates, auction, credit and bond yield, energy, perpetual-futures, portfolio, portfolio risk (beta, R², VaR, HHI),
- * fund, bond fund (SEC yield, tax-equivalent yield, muni/Treasury ratio), short interest, quote-board, futures (basis, contango, roll yield), VIX curve (term structure, 3M/30D, VVIX), CFTC positioning (COT trader classes, net % of open interest), depositary receipt (ADR ratio, premium, implied FX, the peso's CCL and MEP rates) and economic-calendar terms the functions
- * show in their rows, headers and footers.
- * `catalog glossary` lists them, `catalog explain <term>` prints one, and
- * `fn <function> --explain` and `portfolio show --explain` follow a report with
- * the ones it shows. Only terms a pane or report actually prints belong here.
+ * Plain-words meanings of the rates, auction, credit and bond yield, energy, perpetual-futures,
+ * portfolio, portfolio risk (beta, R², VaR, HHI), fund, bond fund (SEC yield, tax-equivalent yield, muni/Treasury ratio), short interest, quote-board, futures (basis, contango, roll yield), VIX curve (term structure, 3M/30D, VVIX), CFTC positioning (COT trader classes, net % of open interest), depositary receipt (ADR ratio, premium, implied FX, the peso's CCL and MEP rates) and economic-calendar terms the functions show in their rows, headers and footers.
  */
 export interface GlossaryEntry {
   term: string;
@@ -15,23 +12,17 @@ export interface GlossaryEntry {
   /** Other names a reader may look it up by: `stop-out` for the high yield. */
   aliases: readonly string[];
   /**
-   * Other names for what the functions that show it cover, which find those
-   * functions as the term and its abbreviation do (`expected shortfall` for
-   * MARS and PORT); the aliases only look the term up. Looked up as aliases are.
+   * Other names for what the functions that show it cover, which find those functions as the term and
+   * its abbreviation do (`expected shortfall` for MARS and PORT); the aliases only look the term up.
    */
   finds?: readonly string[];
   /** The functions that show it, by the token `fn` takes. */
   functions: readonly string[];
-  /**
-   * The labels a report prints when it shows the term, matched whole and
-   * case-sensitively by `--explain`; the term and its abbreviation by default.
-   * A row type can stand for it: an AUCT Note row's rate is a high yield.
-   */
+  /** The labels a report prints when it shows the term, matched whole and case-sensitively by `--explain`. */
   shown?: readonly string[];
   /**
-   * The labels one function prints it under, in place of `shown` for that
-   * function: TRACE heads its yield to worst column `Yield`, a word DVD and ETF
-   * print in other yields.
+   * The labels one function prints it under, in place of `shown` for that function: TRACE heads its
+   * yield to worst column `Yield`, a word DVD and ETF print in other yields.
    */
   shownBy?: Readonly<Record<string, readonly string[]>>;
   /**
@@ -46,10 +37,9 @@ export interface GlossaryEntry {
 export const GLOSSARY: readonly GlossaryEntry[] = [
   // Treasury auctions (AUCT).
   {
-    term: "Bid-to-cover", short: "B/C", aliases: ["btc", "cover ratio", "auction cover"], functions: ["AUCT", "EPWR"],
+    term: "Bid-to-cover", short: "B/C", aliases: ["btc", "cover ratio", "auction cover"], functions: ["AUCT"],
     shown: ["Bid-to-cover", "B/C", "Cover"],
-    definition: "What bidders asked for over what was sold: dollars bid for every dollar of securities the Treasury sold, or, as an EUA auction's Cover, "
-      + "allowances bid for over allowances on offer (2.09x is bids for about twice the volume). A higher ratio means more demand.",
+    definition: "What bidders asked for over what was sold: dollars bid for every dollar of securities the Treasury sold. A higher ratio means more demand.",
   },
   {
     term: "Indirect", aliases: ["indirect bidders", "indirect bid", "indirect share"], functions: ["AUCT"],
@@ -336,32 +326,6 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
     definition: "Million British thermal units, the unit US gas is priced in. A TTF price in EUR/MWh divided by 3.412 is EUR/MMBtu, comparable to NG once in dollars.",
   },
   {
-    term: "EUA", aliases: ["eu allowance", "eu allowances", "eu ets", "carbon allowance", "carbon allowances", "eu carbon"], functions: ["EPWR"],
-    definition: "EU Allowance: the right to emit one tonne of CO2 under the EU Emissions Trading System, priced in euros per tonne.",
-  },
-  {
-    term: "1Y range", aliases: ["52-week range", "52w range", "52w low", "52w high", "in 1y range"], functions: ["EPWR"],
-    shown: ["In 1Y range", "52W low", "52W high"],
-    definition: "The lowest and highest daily price of the past 52 weeks. In 1Y range places the latest price between them: 0% at the low, 100% at the high.",
-  },
-  // European gas storage (EPWR GAS).
-  {
-    term: "Gas day", aliases: ["gas days", "eu gas day"], functions: ["EPWR"], shown: ["Gas day", "gas day"],
-    definition: "The day gas storage is counted by, 06:00 to 06:00 Central European time, named by the date it starts; a row's level is the gas in storage at its end. "
-      + "Each area is dated by its own latest gas day, so an area whose operators report early can be a day ahead of the EU total.",
-  },
-  {
-    term: "Estimated", short: "est", aliases: ["estimate", "confirmed", "gas storage status"], functions: ["EPWR"], shown: ["estimated", "est"],
-    definition: "A gas day the storage operators have not confirmed yet, so its figures may change. The current gas day is always an estimate, "
-      + "and the EU total stays estimated while any operator's day is. Confirmed days can still be revised later.",
-  },
-  {
-    term: "5Y range", aliases: ["five-year range", "5-year range", "5y low", "5y avg", "5y high", "5y years", "in 5y range"], functions: ["EPWR"],
-    shown: ["5Y low", "5Y avg", "5Y high", "5Y years", "In 5Y range"],
-    definition: "The lowest, average and highest % full on the same calendar day in the five years before the gas day's own; 5Y years counts those with a reading, "
-      + "fewer where history is short. In 5Y range places the day between that low (0%) and high (100%), and says below or above outside it.",
-  },
-  {
     term: "Front month", aliases: ["front-month", "front contract", "continuous contract", "front-month contract", "most active", "most active contract"],
     functions: ["FUT", "CTM"], shown: ["most active"],
     definition: "The nearest contract still trading, which is the one about to expire. A continuous symbol (CL=F) and the first generic (CL1), "
@@ -454,19 +418,18 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
   },
   {
     // Drift prints it after each figure (+2.3pp), never as a word of its own.
-    term: "Percentage point", short: "pp", aliases: ["percentage points", "percent points", "ppt"], functions: ["PF", "EPWR"],
-    // EPWR heads its columns with it (1D pp, Vs 1Y pp).
+    term: "Percentage point", short: "pp", aliases: ["percentage points", "percent points", "ppt"], functions: ["PF"],
     shown: ["Drift", "pp"],
-    definition: "The plain difference between two percentages. A 22% weight against a 20% target is 2pp over it, not 10%, "
-      + "and gas storage going from 74.31% to 74.46% full is up 0.15pp.",
+    definition: "The plain difference between two percentages. A 22% weight against a 20% target is 2pp over it, not 10%.",
   },
   // Portfolio risk (PORT, and MARS, which opens it on its risk view): the factor table's betas and fits, the tail loss,
   // the drawdown, the stress scenarios, concentration.
   {
-    term: "Beta", aliases: ["betas", "factor beta", "market beta", "beta to spy", "exposure", "factor exposure"], functions: ["PORT", "MARS"],
+    term: "Beta", aliases: ["betas", "factor beta", "market beta", "beta to spy", "exposure", "factor exposure"], functions: ["GR", "PORT", "MARS"],
     shown: ["beta", "Beta"],
     definition: "How far a basket moves with a factor: a beta of 0.54 to SPY means it rose 0.54% on average for each 1% SPY rose. "
-      + "PORT estimates it from the last 60 daily returns; read it with its R², since a beta from a weak fit says little about an exposure.",
+      + "DES uses 1 year of daily price returns vs SPY, the default in GR. GR uses the selected window and second ticker. "
+      + "PORT uses 60 daily returns for portfolio factor beta. Read it with R²: a beta from a weak fit says little about an exposure.",
   },
   {
     term: "R²", aliases: ["r-squared", "r squared", "r2", "coefficient of determination", "goodness of fit", "weak fit"], functions: ["PORT", "MARS"],
@@ -507,15 +470,65 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
   },
   {
     term: "Net debt", aliases: ["net debt/ebitda", "net debt to ebitda", "net leverage"], functions: ["FA"], shown: ["Net Debt"],
-    definition: "Total debt less cash and short-term investments, with the balance sheet's lease liabilities under IFRS (\"incl. leases\"); "
-      + "a company reporting under US GAAP (a 10-K, or a 20-F such as Alibaba's) keeps its operating leases out (\"excl. op. leases\"). Negative means more cash than debt. "
+    definition: "Total debt less cash and short-term investments, with the balance sheet's lease liabilities under IFRS (\"of which leases\"); "
+      + "a company reporting under US GAAP (a 10-K, or a 20-F such as Alibaba's) keeps its operating leases out (\"leases not in debt\": its finance leases are in total debt already). Negative means more cash than debt. "
       + "Net debt / EBITDA is how many years of EBITDA would repay it; FA divides by a year of EBITDA, the trailing four quarters in a quarterly column.",
   },
   {
     term: "TTM", aliases: ["trailing twelve months", "trailing 12 months", "trailing four quarters", "ltm", "last twelve months"],
-    functions: ["FA"],
+    functions: ["FA", "RDCF"],
     definition: "Trailing twelve months: the four latest quarters added up, a year that ends with the latest quarter rather than the fiscal year. "
-      + "FA's quarterly leverage and valuation ratios (P/E, EV / EBITDA, P/S, FCF yield) read their flows over it, and show < 4 quarters when fewer are on file.",
+      + "FA's quarterly leverage and valuation ratios (P/E, EV / EBITDA, P/S, FCF yield) read their flows over it, and show < 4 quarters when fewer are on file. "
+      + "RDCF grows the free cash flow of the trailing twelve months, named by the quarter they run to (TTM Q2 FY27) where it sums the filed quarters itself.",
+  },
+  {
+    term: "Enterprise value", short: "EV", aliases: ["ev", "firm value"],
+    functions: ["RDCF", "DES"], shown: ["Enterprise value", "EV"],
+    definition: "What the whole business is priced at: the market cap plus total debt and minority interest, less cash and short-term investments. "
+      + "It is what an owner of every share and every debt claim would pay, so it is set against cash flows that belong to both, such as free cash flow. "
+      + "A bank's or insurer's reads n/m, as its deposits and float are funding, not debt.",
+  },
+  {
+    term: "Reverse DCF", aliases: ["reverse discounted cash flow", "rdcf", "implied fcf growth", "implied growth", "market-implied growth", "priced-in growth"],
+    functions: ["RDCF"], shown: ["Reverse DCF", "Implied FCF growth", "Priced-in growth"], related: ["Free cash flow", "Enterprise value"],
+    definition: "A discounted cash flow run backwards: rather than value a forecast, it finds the growth the price already assumes. "
+      + "RDCF solves for the yearly growth at which ten years of free cash flow from the trailing twelve months, then a terminal value growing 2.5% a year, "
+      + "discounted at the chosen rate (7% to 12%), add up to today's enterprise value. Growth above the company's past free cash flow growth means the price asks for more than it has delivered.",
+  },
+  // Software company measures: the screener's and KPIS' retention, FA's stock-based pay, free cash flow and its yield.
+  {
+    term: "Net revenue retention", short: "NRR",
+    aliases: ["nrr", "dollar-based net retention", "dbnrr", "net retention rate", "net retention"],
+    finds: ["ndr", "net dollar retention", "retention", "saas"],
+    functions: ["KPIS", "EQS"], shown: ["Net revenue retention", "Net revenue retention %", "NRR%"],
+    definition: "What a group of customers pays now as a share of what the same customers paid a year before, with their upgrades and price rises in "
+      + "and the customers who left out, under the company's own definition. Above 100% means existing customers alone grow revenue; "
+      + "software companies state it each quarter, often over the trailing twelve months.",
+  },
+  {
+    term: "Stock-based compensation", short: "SBC",
+    aliases: ["sbc", "share based compensation", "equity compensation", "stock-based comp"],
+    finds: ["stock-based", "stock based compensation", "share-based compensation"],
+    functions: ["FA"], shown: ["Stock-Based Comp"],
+    definition: "Pay in shares and options: an expense in operating income that uses no cash, so the cash flow statement adds it back. "
+      + "Free cash flow is counted before it, so a company that pays heavily in stock shows more free cash flow than it would paying the same staff in cash.",
+  },
+  {
+    term: "Free cash flow", short: "FCF",
+    aliases: ["fcf", "fcf yield", "free cash flow yield", "fcf margin"],
+    functions: ["FA", "RV", "EQS", "RDCF", "DES"], shown: ["Free Cash Flow", "FCF Yield", "FCF yield"],
+    shownBy: { RDCF: ["Free cash flow", "FCF yield", "FCF"], DES: ["FCF"] },
+    definition: "Operating cash flow less capital expenditure: the cash a business makes after keeping up its assets. "
+      + "FCF yield is it over the market cap; RV, the screener and FA's newest valuation column divide by today's cap, FA's older columns by the cap at their period end. "
+      + "RDCF's FCF yield is over the enterprise value instead, the value it solves its growth against, so it reads lower than RV's for a company with net debt and higher for one with net cash.",
+  },
+  {
+    term: "Rule of 40",
+    aliases: ["rule of forty", "r40", "growth plus margin"],
+    finds: ["saas"],
+    functions: ["EQS", "RV"],
+    definition: "A software rule of thumb: revenue growth plus a profit margin (free cash flow or operating margin), both in percent, at 40 or more. "
+      + "EQS and RV show the operating-margin form's two halves, revenue growth and operating margin, and neither adds them; FCF yield is over the market cap, not revenue.",
   },
   // Funds (ETF). Named in what ETF says it cannot show yet.
   {
@@ -1091,12 +1104,8 @@ function findingNames(entry: GlossaryEntry): string[] {
 let keysByFunction: ReadonlyMap<string, ReadonlySet<string>> | null = null;
 
 /**
- * Whether a query is, whole, the name of a term a function shows (its term,
- * abbreviation or `finds`, in any case and punctuation), by the function's
- * code: `VaR`, `value at risk` and `expected shortfall` name MARS and PORT
- * in `catalog`, `fn`'s hint and the command bar. A word of a longer query, or
- * a loose alias (`close`, `exposure`), names nothing, so common searches list
- * what they did.
+ * Whether a query is, whole, the name of a term a function shows (its term, abbreviation or `finds`,
+ * in any case and punctuation), by the function's code: `VaR`, `value at risk` and `expected shortfall` name MARS and PORT in `catalog`, `fn`'s hint and the command bar.
  */
 export function glossaryNamesFunction(code: string, query: string): boolean {
   keysByFunction ??= GLOSSARY.reduce((map, entry) => {
@@ -1117,10 +1126,7 @@ export function glossaryFunctionsNamed(query: string): string[] {
 export interface GlossaryLookup {
   /** The entries the query names: by the term, its abbreviation or an alias. */
   exact: GlossaryEntry[];
-  /**
-   * The others whose names hold each word of the query: `stop-out` finds stop-out vs median. Beside a term the
-   * query names they hold the words whole; otherwise a word start is enough, and the whole ones come first.
-   */
+  /** The others whose names hold each word of the query: `stop-out` finds stop-out vs median. */
   partial: GlossaryEntry[];
 }
 
@@ -1150,10 +1156,6 @@ export function lookupGlossary(query: string): GlossaryLookup {
   const whole = holding(wholeWord);
   if (exact.length > 0) return { exact, partial: whole };
   return { exact, partial: [...whole, ...holding((name, word) => name.startsWith(word)).filter((entry) => !whole.includes(entry))] };
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** The label as a whole token of the text: `bp` in `Chg bp` but not in `+9bp` or `bps`. */

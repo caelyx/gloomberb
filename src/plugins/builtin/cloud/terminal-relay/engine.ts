@@ -1,3 +1,4 @@
+import { isRecord } from "../../../../utils/guards";
 import type {
   RemoteCallContext,
   RemoteControlRequest,
@@ -15,6 +16,7 @@ import {
 } from "./manifest";
 import {
   describeConfirmedOperation,
+  FieldEdits,
   operationPolicy,
   patchPolicy,
   planUiCall,
@@ -23,21 +25,11 @@ import {
 } from "./policy";
 import { REDACTED, redactConfig, redactRelayResult, redactResource } from "./redact";
 import { keyArgumentLines, shortValue, type CallSummary } from "./summary";
+import { errorMessage } from "../../../../utils/errors";
 
 /**
- * Runs the tool calls Gloom Cloud relays from a remote assistant, in this
- * app, and decides on its own whether each may run: the server's word is
- * never enough.
- *
- * 1. The tool must be one this app generated (manifest.ts).
- * 2. The assistant must be approved for this terminal (one prompt each).
- * 3. A call under the `confirm` policy needs the person's Allow for that
- *    call, given in this app within 60 s. Nothing the server sends counts.
- * 4. Right before running, the call must still be live: not cancelled by the
- *    server, not revoked, not from a closed connection, not answered.
- *
- * Waiting for the person and running the call are separate budgets: up to
- * 60 s for an answer, then up to 15 s for the operation.
+ * Runs the tool calls Gloom Cloud relays from a remote assistant, in this app, and decides on its own
+ * whether each may run: the server's word is never enough.
  */
 
 export const CONFIRM_WINDOW_MS = 60_000;
@@ -105,17 +97,10 @@ interface PlannedCall {
   request: RemoteControlRequest | null;
   binding: TerminalRelayToolKind;
   confirm: CallSummary | null;
-  /**
-   * The operation's own key for the change `confirm` describes, from its dry
-   * run. Passed back once the person allows it, so the app does not ask twice.
-   */
+  /** The operation's own key for the change `confirm` describes, from its dry run. */
   confirmKey?: string;
   /** A call that acts on what is on screen, checked again right before it runs (policy.ts). */
   recheck?: UiCallPlan["recheck"];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function asItems(value: unknown): unknown[] {
@@ -136,11 +121,7 @@ const DATA_FIELDS = new Set(["operation", "query", "symbol", "exchange", "count"
 /** Operations whose dry run says what they would change, and that take a confirmed key. */
 const PLANNED_OPERATIONS = new Set(["watchlist.add", "watchlist.remove"]);
 
-/**
- * A market data read built field by field from what the tool allows. Relay
- * input is never spread into a request: a `type` or `requests` key in it must
- * not turn a read into a call or a batch.
- */
+/** A market data read built field by field from what the tool allows. */
 function dataRequest(input: Record<string, unknown>): RemoteMarketDataRequest {
   const unknown = Object.keys(input).filter((key) => !DATA_FIELDS.has(key));
   if (unknown.length > 0) {
@@ -212,6 +193,8 @@ export class TerminalRelayEngine {
   private readonly seen = new Map<string, number>();
   private promptChain: Promise<unknown> = Promise.resolve();
   private openPrompts = 0;
+  /** The fields each assistant set, by its id, for the confirmation of a press that sends them. */
+  private readonly edits = new Map<string, FieldEdits>();
   private readonly now: () => number;
   private readonly confirmWindowMs: number;
   private readonly executionBudgetMs: number;
@@ -231,6 +214,15 @@ export class TerminalRelayEngine {
   disconnected(): void {
     this.abortAll();
     this.generation += 1;
+  }
+
+  private editsOf(callerId: string): FieldEdits {
+    let edits = this.edits.get(callerId);
+    if (!edits) {
+      edits = new FieldEdits();
+      this.edits.set(callerId, edits);
+    }
+    return edits;
   }
 
   dispose(): void {
@@ -256,6 +248,7 @@ export class TerminalRelayEngine {
   /** The person or Gloom Cloud revoked an assistant: its decision is forgotten and its calls end. */
   revoke(clientId: string): void {
     this.options.grants.forget(clientId);
+    this.edits.delete(clientId);
     for (const call of [...this.live.values()]) {
       if (call.caller.id !== clientId) continue;
       call.controller.abort();
@@ -268,6 +261,7 @@ export class TerminalRelayEngine {
   private abortAll(): void {
     for (const call of this.live.values()) call.controller.abort();
     this.live.clear();
+    this.edits.clear();
   }
 
   private rememberCall(id: string): boolean {
@@ -321,7 +315,7 @@ export class TerminalRelayEngine {
       const input = isRecord(data.input) ? data.input : {};
 
       await this.ensureApproved(call);
-      const plan = await this.plan(binding, input);
+      const plan = await this.plan(binding, input, caller.id);
       if (plan.confirm) await this.confirm(call, plan.confirm, finished);
 
       // Last check before anything runs.
@@ -342,7 +336,7 @@ export class TerminalRelayEngine {
       if (!this.isLive(call)) return;
       const refusal = error instanceof RelayRefusal
         ? error
-        : new RelayRefusal("app_error", error instanceof Error ? error.message : String(error));
+        : new RelayRefusal("app_error", errorMessage(error));
       this.reply(call, { ok: false, error: { code: refusal.code, message: refusal.message } });
     } finally {
       finish();
@@ -435,7 +429,7 @@ export class TerminalRelayEngine {
   }
 
   /** The request to run and, for the `confirm` cases, what the person is asked. */
-  private async plan(binding: TerminalRelayToolKind, input: Record<string, unknown>): Promise<PlannedCall> {
+  private async plan(binding: TerminalRelayToolKind, input: Record<string, unknown>, callerId: string): Promise<PlannedCall> {
     switch (binding.kind) {
       case "snapshot":
       case "pane-content":
@@ -474,13 +468,14 @@ export class TerminalRelayEngine {
         };
       }
       case "operation":
-        return this.planOperation(binding, input);
+        return this.planOperation(binding, input, callerId);
     }
   }
 
   private async planOperation(
     binding: Extract<TerminalRelayToolKind, { kind: "operation" }>,
     input: Record<string, unknown>,
+    callerId: string,
   ): Promise<PlannedCall> {
     const { operation } = binding;
     const request: RemoteControlRequest = { type: "call", operation, input, include: [] };
@@ -489,7 +484,11 @@ export class TerminalRelayEngine {
 
     let ui: UiCallPlan | null;
     try {
-      ui = await planUiCall(operation, input, { read: (resource) => this.read(resource), promptOpen: this.promptOpen });
+      ui = await planUiCall(operation, input, {
+        read: (resource) => this.read(resource),
+        promptOpen: this.promptOpen,
+        edits: this.editsOf(callerId),
+      });
     } catch (error) {
       if (error instanceof UiCallRefusal) throw new RelayRefusal(error.code, error.message);
       throw error;
@@ -514,10 +513,8 @@ export class TerminalRelayEngine {
   }
 
   /**
-   * An operation whose dry run resolves what it would change (watchlist.add
-   * names the list and the listing it found) is described by that, not by
-   * its arguments. A dry run the app refuses is the call's answer: nothing
-   * is asked and nothing runs.
+   * An operation whose dry run resolves what it would change (watchlist.add names the list and the
+   * listing it found) is described by that, not by its arguments.
    */
   private async plannedChange(
     operation: string,

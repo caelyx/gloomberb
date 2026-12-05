@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -10,11 +11,12 @@ import {
   type ReactNode,
 } from "react";
 import { useCompositeChartKeyboard } from "./use-composite-chart-keyboard";
+import { CaptureChartRowsContext } from "../../layout/pane/capture-status";
 import { useCompositeViewport } from "./use-composite-viewport";
 import { CompositePanelSurface } from "./panel-surface";
 import { MINIMUM_AXIS_LABEL_WIDTH, compositeAxisLabelWidth } from "./panel-labels";
 import { AXIS_DOUBLE_PRESS_MS, isVerticalWheelDirection } from "./panel-gestures";
-import { type ChartToolSpan, CHART_DRAWING_COLORS, isDrawingTool, type ChartDrawing } from "./tools";
+import { type ChartToolSpan, isDrawingTool, type ChartDrawing } from "./tools";
 import { ChartDrawingStore, NO_DRAWINGS } from "./drawing-store";
 import { CompositeLegend } from "./legend";
 import { compositeRangeStatisticsLevels } from "./range-statistics";
@@ -36,7 +38,8 @@ import {
 import { usePaneFocused } from "../../../state/app/activity";
 import { useTabCursorLink } from "../../../state/app/tab-cursor";
 import { useThemeColors, useThemeId } from "../../../theme/theme-context";
-import { themedSeriesColor, themeSeriesColors } from "../../../theme/series-colors";
+import { themedSeriesColor } from "../../../theme/series-colors";
+import { CHART_PALETTE, chartPaletteColor } from "../../../theme/chart-palette";
 import { themeKeysDirection } from "../../../theme/themes";
 import { assignSeriesLineCues, type SeriesLineCue } from "./series-cues";
 import { chartSurfaceBackground, usePaneSurface } from "../../layout/pane/surface";
@@ -92,11 +95,7 @@ const WATERMARK_BASE_HEIGHT_PX = 48;
 const MAX_LEGEND_ROWS = 3;
 const MIN_PANEL_ROWS_BESIDE_WRAPPED_LEGEND = 4;
 
-/**
- * Size the screenshot wordmark to roughly half the plot width, capped so it
- * stays a mark rather than a poster. Plots too small for a legible mark get
- * none: a clipped wordmark reads as a glitch.
- */
+/** Size the screenshot wordmark to roughly half the plot width, capped so it stays a mark rather than a poster. */
 function chartWatermarkScale(plotWidthPx: number, plotHeightPx: number): number | null {
   const scale = Math.min(
     (plotWidthPx * 0.5) / WATERMARK_BASE_WIDTH_PX,
@@ -112,6 +111,7 @@ const NO_EVENTS: readonly CompositeChartEvent[] = [];
 const NO_PROJECTED_EVENTS: readonly { event: CompositeChartEvent; guide: CompositeEventGuide }[] = [];
 const subscribeToNothing = () => () => {};
 const holdsNothing = () => false;
+const pinsNothing = () => null;
 
 function finiteTimestampOrNull(date: Date | null | undefined): number | null {
   const timestamp = date?.getTime() ?? null;
@@ -119,10 +119,8 @@ function finiteTimestampOrNull(date: Date | null | undefined): number | null {
 }
 
 /**
- * Desktop: the rows below the plot span the chart's box and their labels the
- * width the gutters leave, so when a resize draws the box at a new size
- * between renders, or CSS sizes it to the box it sits in (`useLiveStretch`),
- * they follow it by CSS. Otherwise they are the size the cells give them.
+ * Desktop: the rows below the plot span the chart's box and their labels the width the gutters leave,
+ * so when a resize draws the box at a new size between renders, or CSS sizes it to the box it sits in (`useLiveStretch`), they follow it by CSS.
  */
 const DESKTOP_FULL_ROW = { width: "100%" } as const;
 const DESKTOP_PLOT_COLUMN = { flex: "1 1 0px", width: "auto", minWidth: 0 } as const;
@@ -131,16 +129,23 @@ const RESTORE_PANELS_LABEL = "All panels";
 /** The time axis row where a drag on it zooms time. */
 const TIME_AXIS_ROW = { ...DESKTOP_FULL_ROW, cursor: "ew-resize" } as const;
 
-/** Default-palette series in the theme's own palette, where it has one; the same list otherwise. */
+/**
+ * Each series in the colour the theme draws it: a default-palette slot in the theme's own palette
+ * where it has one, a colour picked from the chart's palette lifted to read on its page.
+ */
 function useThemedSeriesList(list: ResolvedSeries[], themeId: string): ResolvedSeries[];
 function useThemedSeriesList(list: ResolvedSeries[] | undefined, themeId: string): ResolvedSeries[] | undefined;
 function useThemedSeriesList(list: ResolvedSeries[] | undefined, themeId: string): ResolvedSeries[] | undefined {
   return useMemo(() => {
-    if (!list || !themeSeriesColors(themeId)) return list;
-    return list.map((entry) => {
-      const color = themedSeriesColor(entry.color, themeId);
-      return color === entry.color ? entry : { ...entry, color };
+    if (!list) return list;
+    let moved = false;
+    const themed = list.map((entry) => {
+      const color = chartPaletteColor(themedSeriesColor(entry.color, themeId), themeId);
+      if (color === entry.color) return entry;
+      moved = true;
+      return { ...entry, color };
     });
+    return moved ? themed : list;
   }, [list, themeId]);
 }
 
@@ -228,6 +233,8 @@ function ThemedCompositeChart({
   emptyDetail,
   formatValue,
   onCursorDateChange,
+  pinKeys = false,
+  onPinnedMomentChange,
   onViewportChange,
   onActivate,
   onPress,
@@ -254,7 +261,7 @@ function ThemedCompositeChart({
   const paneInstanceId = useOptionalPaneInstanceId();
   const [drawings, setDrawings] = useState<readonly ChartDrawing[]>(NO_DRAWINGS);
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
-  const [drawColor, setDrawColor] = useState<string>(CHART_DRAWING_COLORS[0]);
+  const [drawColor, setDrawColor] = useState<string>(CHART_PALETTE[0]);
   const addDrawing = useCallback((drawing: ChartDrawing) => {
     setDrawings((current) => [...current, drawing]);
     setSelectedDrawingId(drawing.id);
@@ -289,7 +296,11 @@ function ThemedCompositeChart({
   const ownsCursor = cursorDate === undefined || restingCursor;
   const ownerCursorTimestamp = finiteTimestampOrNull(cursorDate);
   const totalWidth = Math.max(1, Math.floor(width));
-  const totalHeight = Math.max(1, Math.floor(height));
+  // A capture that cannot grow draws a chart its body's bottom edge cuts in the rows above the edge.
+  const captureChartRows = useContext(CaptureChartRowsContext);
+  const captureChartId = useId();
+  const captureRows = captureChartRows?.get(captureChartId);
+  const totalHeight = Math.max(1, Math.floor(captureRows === undefined ? height : Math.min(height, captureRows)));
   const seriesIdentityRef = useRef<ResolvedSeries[]>([]);
   const stableSeries = reuseResolvedSeriesList(seriesIdentityRef.current, series);
   seriesIdentityRef.current = stableSeries;
@@ -368,7 +379,7 @@ function ThemedCompositeChart({
   const lastTickKey = visibleSeries.map((entry) => {
     const last = entry.points.at(-1);
     if (!last) return entry.id;
-    return `${entry.id}:${last.date.getTime()}:${last.close ?? ""}:${last.value ?? ""}:${last.high ?? ""}:${last.low ?? ""}:${last.volume ?? ""}:${entry.latestChangePercent ?? ""}`;
+    return `${entry.id}:${last.date.getTime()}:${last.close ?? ""}:${last.value ?? ""}:${last.high ?? ""}:${last.low ?? ""}:${last.volume ?? ""}:${entry.latestChangeBasisPoints ?? entry.latestChangePercent ?? ""}`;
   }).join("|");
   const plotHeight = Math.max(panelCount, totalHeight - legendRows - timeAxisRows - xMarkerRows);
   const paneSurface = usePaneSurface();
@@ -574,6 +585,14 @@ function ThemedCompositeChart({
   const showsSharedCursor = useSyncExternalStore(subscribeToLink, useCallback(() => sharedTime?.() != null, [sharedTime]));
   const holdsSharedCursor = useSyncExternalStore(subscribeToLink, link?.held ?? holdsNothing);
   const pinnedCursor = useSyncExternalStore(subscribeToLink, link?.pinned ?? holdsNothing);
+  // An owner that follows the pin (a table under the chart) is told where it
+  // moves, so only a chart that shares the tab's crosshair moves the owner.
+  // A chart that goes (the band folding to a strip) leaves it nothing to follow.
+  const pinnedMoment = useSyncExternalStore(subscribeToLink, link?.pinnedMoment ?? pinsNothing);
+  useEffect(() => {
+    onPinnedMomentChange?.(pinnedMoment);
+    return () => onPinnedMomentChange?.(null);
+  }, [onPinnedMomentChange, pinnedMoment]);
   const publishCursor = link?.publish;
   const cursorSource = useMemo<CompositeCursorSource | null>(() => baseScene ? createCompositeCursorSource({
     baseScene,
@@ -766,6 +785,7 @@ function ThemedCompositeChart({
     restingCursor,
     updateCursor: updateKeyboardCursor,
     pin: pinnable ? { pinned: pinnedCursor, toggle: togglePin } : null,
+    pinKeys,
     onActivate,
     timePick,
     pricePick,
@@ -957,6 +977,31 @@ function ThemedCompositeChart({
     ? { width: "auto", height: "auto", right: `calc(${rightPadding} * var(--cell-w))`, bottom: `calc(${timeAxisRows + xMarkerRows} * var(--cell-h))` }
     : undefined;
 
+  const renderGutteredRow = (
+    content: ReactNode,
+    extra: {
+      height?: number;
+      style?: Record<string, unknown>;
+      gestures?: Record<string, unknown>;
+      interactive?: boolean;
+      role?: string;
+    } = {},
+  ) => (
+    <Box
+      flexDirection="row"
+      width={totalWidth}
+      height={extra.height ?? 1}
+      style={extra.style ?? (isDesktopWeb ? DESKTOP_FULL_ROW : undefined)}
+      {...extra.gestures}
+      data-gloom-interactive={extra.interactive ? "true" : undefined}
+      data-gloom-role={extra.role}
+    >
+      {leftPadding > 0 ? <Box width={leftPadding} /> : null}
+      {content}
+      {rightPadding > 0 ? <Box width={rightPadding} /> : null}
+    </Box>
+  );
+
   if (!baseScene || !cursorSource) {
     const emptyPlotHeight = Math.max(0, totalHeight - legendRows - timeAxisRows - xMarkerRows);
     return (
@@ -967,6 +1012,7 @@ function ThemedCompositeChart({
         height={totalHeight}
         overflow="hidden"
         data-gloom-role="composite-chart"
+        data-gloom-capture-chart={captureChartRows ? captureChartId : undefined}
       >
         {legendRows > 0 && legendAccessory ? (
           <CompositeLegend
@@ -984,56 +1030,70 @@ function ThemedCompositeChart({
             keyboardIndex={legendKeyboardIndex}
           />
         ) : null}
-        {emptyPlotHeight > 0 ? (
-          <Box
-            flexDirection="row"
-            width={totalWidth}
+        {emptyPlotHeight > 0 ? renderGutteredRow(
+          <ChartSurface
+            width={plotWidth}
             height={emptyPlotHeight}
-            style={isDesktopWeb ? { width: "100%", flex: "1 1 0px", height: "auto", minHeight: 0 } : undefined}
+            style={isDesktopWeb ? { ...DESKTOP_PLOT_COLUMN, height: "auto", alignSelf: "stretch" } : undefined}
+            alignItems="center"
+            justifyContent="center"
+            onMouseScroll={interactive && navigable && navigationFrame ? handleEmptyMouseScroll : undefined}
+            cursor={interactive && navigable && navigationFrame ? "grab" : undefined}
+            data-gloom-interactive={interactive && navigable && navigationFrame ? "true" : undefined}
+            data-gloom-role="composite-chart-empty"
+            data-gloom-label={emptyMessage}
           >
-            {leftPadding > 0 ? <Box width={leftPadding} /> : null}
-            <ChartSurface
-              width={plotWidth}
-              height={emptyPlotHeight}
-              style={isDesktopWeb ? { ...DESKTOP_PLOT_COLUMN, height: "auto", alignSelf: "stretch" } : undefined}
-              alignItems="center"
-              justifyContent="center"
-              onMouseScroll={interactive && navigable && navigationFrame ? handleEmptyMouseScroll : undefined}
-              cursor={interactive && navigable && navigationFrame ? "grab" : undefined}
-              data-gloom-interactive={interactive && navigable && navigationFrame ? "true" : undefined}
-              data-gloom-role="composite-chart-empty"
-              data-gloom-label={emptyMessage}
-            >
-              {emptyDetail ? (
-                // The kit's empty state: the message dim, what to do about it muted under it.
-                <Box flexDirection="column" alignItems="center">
-                  <Text fg={resolvedColors.textDim}>{emptyMessage}</Text>
-                  {centeredLines(emptyDetail, plotWidth - 2).map((line, index) => (
-                    <Text key={index} fg={activeThemeColors.textMuted}>{line}</Text>
-                  ))}
-                </Box>
-              ) : (
+            {emptyDetail ? (
+              // The kit's empty state: the message dim, what to do about it muted under it.
+              <Box flexDirection="column" alignItems="center">
                 <Text fg={resolvedColors.textDim}>{emptyMessage}</Text>
-              )}
-            </ChartSurface>
-            {rightPadding > 0 ? <Box width={rightPadding} /> : null}
-          </Box>
+                {centeredLines(emptyDetail, plotWidth - 2).map((line, index) => (
+                  <Text key={index} fg={activeThemeColors.textMuted}>{line}</Text>
+                ))}
+              </Box>
+            ) : (
+              <Text fg={resolvedColors.textDim}>{emptyMessage}</Text>
+            )}
+          </ChartSurface>,
+          { height: emptyPlotHeight, style: isDesktopWeb ? { width: "100%", flex: "1 1 0px", height: "auto", minHeight: 0 } : undefined },
         ) : null}
-        {emptyTimeAxisLayout ? (
-          <Box flexDirection="row" width={totalWidth} height={1} style={isDesktopWeb ? DESKTOP_FULL_ROW : undefined}>
-            {leftPadding > 0 ? <Box width={leftPadding} /> : null}
-            <StaticXAxisLabels
-              labels={[emptyTimeAxisLayout.text]}
-              positionedLabels={emptyTimeAxisLayout.ticks}
-              width={plotWidth}
-              color={resolvedColors.textDim}
-            />
-            {rightPadding > 0 ? <Box width={rightPadding} /> : null}
-          </Box>
+        {emptyTimeAxisLayout ? renderGutteredRow(
+          <StaticXAxisLabels
+            labels={[emptyTimeAxisLayout.text]}
+            positionedLabels={emptyTimeAxisLayout.ticks}
+            width={plotWidth}
+            color={resolvedColors.textDim}
+          />,
         ) : null}
       </Box>
     );
   }
+
+  const withPointerPress = <A extends unknown[]>(fn: (...args: A) => void) => (...args: A) => {
+    pressFromPointer();
+    fn(...args);
+  };
+
+  const renderPlotOverlay = (
+    zIndex: number,
+    content: ReactNode,
+    extra: { centered?: boolean; pointerNone?: boolean; role?: string } = {},
+  ) => (
+    <Box
+      position="absolute"
+      left={leftPadding}
+      top={legendRows}
+      width={plotWidth}
+      height={plotHeight}
+      zIndex={zIndex}
+      alignItems={extra.centered ? "center" : undefined}
+      justifyContent={extra.centered ? "center" : undefined}
+      style={extra.pointerNone ? (isDesktopWeb ? { ...plotInsetStyle, pointerEvents: "none" } : undefined) : plotInsetStyle}
+      data-gloom-role={extra.role}
+    >
+      {content}
+    </Box>
+  );
 
   // The tools belong to the focused pane, and stay while one is in hand or a
   // press drags the plot, so focus moving elsewhere never hides what is
@@ -1069,6 +1129,7 @@ function ThemedCompositeChart({
       // The tool overlay anchors here; without it the desktop pins it to the page.
       position="relative"
       data-gloom-role="composite-chart"
+      data-gloom-capture-chart={captureChartRows ? captureChartId : undefined}
       // Where the view and the loaded bars start and end, in epoch ms, for checks that move it.
       data-gloom-view={effectiveViewport ? `${effectiveViewport.start.getTime()}:${effectiveViewport.end.getTime()}` : undefined}
       data-gloom-data={navigationFrame ? `${navigationFrame.dataStart}:${navigationFrame.dataEnd}` : undefined}
@@ -1096,10 +1157,9 @@ function ThemedCompositeChart({
           rows={legendRows}
           onWantedRowsChange={setLegendWantedRows}
           collapsed={legendCollapsed}
-          onToggleCollapsed={legendCollapsible && interactive ? () => {
-            pressFromPointer();
-            toggleLegendCollapsed();
-          } : undefined}
+          onToggleCollapsed={legendCollapsible && interactive ? withPointerPress(toggleLegendCollapsed) : undefined}
+          pinnedCursor={pinnedCursor}
+          intradayBars={intradayBars}
         />
       ) : null}
       {showToolbar ? (
@@ -1113,18 +1173,9 @@ function ThemedCompositeChart({
           levelTool={levelsEditable}
           maxWidth={plotWidth}
           pinned={chartLayout.toolbarPinned === true}
-          onTogglePinned={() => {
-            pressFromPointer();
-            toggleToolbar();
-          }}
-          onArmTool={(tool) => {
-            pressFromPointer();
-            armTool(tool);
-          }}
-          onPickColor={(color) => {
-            pressFromPointer();
-            pickDrawColor(color);
-          }}
+          onTogglePinned={withPointerPress(toggleToolbar)}
+          onArmTool={withPointerPress(armTool)}
+          onPickColor={withPointerPress(pickDrawColor)}
         />
       ) : null}
       {maximizedPanelId && interactive ? (
@@ -1155,10 +1206,7 @@ function ThemedCompositeChart({
             variant="secondary"
             compact
             stopPropagation
-            onPress={() => {
-              pressFromPointer();
-              resetPanelMaximized();
-            }}
+            onPress={withPointerPress(resetPanelMaximized)}
           />
         </Box>
       ) : null}
@@ -1219,83 +1267,45 @@ function ThemedCompositeChart({
           onToggleMaximized={interactive && navigable && projectedPanelCount > 1 ? () => togglePanelMaximized(panel.id) : undefined}
         />
       ))}
-      {watermarkScale ? (
+      {watermarkScale ? renderPlotOverlay(
         // Hidden until a screenshot reveals it (see utils/screenshot-watermark).
         // Above the opaque bitmaps, below drawings and the crosshair.
-        <Box
-          position="absolute"
-          left={leftPadding}
-          top={legendRows}
+        5,
+        <AsciiText text="Gloom" font="wordmark" scale={watermarkScale} color={resolvedColors.textDim} />,
+        { centered: true, role: CHART_WATERMARK_ROLE },
+      ) : null}
+      {axisMarkers.length > 0 ? renderPlotOverlay(
+        12,
+        <StaticXMarkerOverlay markers={axisMarkers} width={plotWidth} height={plotHeight} fallbackColor={resolvedColors.textDim} />,
+        { pointerNone: true },
+      ) : null}
+      {timeAxisLayout ? renderGutteredRow(
+        <CursorTimeAxis
+          cursor={cursorSource}
+          formatCursor={xAxis?.formatCursor}
+          intradayBars={intradayBars}
+          cellWidthPx={cellWidthPx}
+          labels={xAxis?.ticks ? [] : xAxis?.labels ? [...xAxis.labels] : [timeAxisLayout.text]}
+          positionedLabels={xAxis?.ticks ?? (xAxis?.labels ? undefined : timeAxisLayout.ticks)}
           width={plotWidth}
-          height={plotHeight}
-          zIndex={5}
-          alignItems="center"
-          justifyContent="center"
-          style={plotInsetStyle}
-          data-gloom-role={CHART_WATERMARK_ROLE}
-        >
-          <AsciiText text="Gloom" font="wordmark" scale={watermarkScale} color={resolvedColors.textDim} />
-        </Box>
+          color={resolvedColors.textDim}
+          cursorColor={resolvedColors.crosshair}
+          cursorBackgroundColor={resolvedColors.background}
+          extraMarkers={timeAxisMarkers}
+        />,
+        {
+          style: isDesktopWeb ? timeAxisGestures ? TIME_AXIS_ROW : DESKTOP_FULL_ROW : undefined,
+          gestures: timeAxisGestures,
+          interactive: !!timeAxisGestures,
+          role: "composite-chart-time-scale",
+        },
       ) : null}
-      {axisMarkers.length > 0 ? (
-        <Box
-          position="absolute"
-          left={leftPadding}
-          top={legendRows}
-          width={plotWidth}
-          height={plotHeight}
-          zIndex={12}
-          style={isDesktopWeb ? { ...plotInsetStyle, pointerEvents: "none" } : undefined}
-        >
-          <StaticXMarkerOverlay
-            markers={axisMarkers}
-            width={plotWidth}
-            height={plotHeight}
-            fallbackColor={resolvedColors.textDim}
-          />
-        </Box>
-      ) : null}
-      {timeAxisLayout ? (
-        <Box
-          flexDirection="row"
-          width={totalWidth}
-          height={1}
-          style={isDesktopWeb ? timeAxisGestures ? TIME_AXIS_ROW : DESKTOP_FULL_ROW : undefined}
-          {...timeAxisGestures}
-          data-gloom-interactive={timeAxisGestures ? "true" : undefined}
-          data-gloom-role="composite-chart-time-scale"
-        >
-          {leftPadding > 0 ? <Box width={leftPadding} /> : null}
-          <CursorTimeAxis
-            cursor={cursorSource}
-            formatCursor={xAxis?.formatCursor}
-            intradayBars={intradayBars}
-            cellWidthPx={cellWidthPx}
-            labels={xAxis?.ticks ? [] : xAxis?.labels ? [...xAxis.labels] : [timeAxisLayout.text]}
-            positionedLabels={xAxis?.ticks ?? (xAxis?.labels ? undefined : timeAxisLayout.ticks)}
-            width={plotWidth}
-            color={resolvedColors.textDim}
-            cursorColor={resolvedColors.crosshair}
-            cursorBackgroundColor={resolvedColors.background}
-            extraMarkers={timeAxisMarkers}
-          />
-          {rightPadding > 0 ? <Box width={rightPadding} /> : null}
-        </Box>
-      ) : null}
-      {xMarkerRows > 0 ? (
-        <Box flexDirection="row" width={totalWidth} height={1} style={isDesktopWeb ? DESKTOP_FULL_ROW : undefined}>
-          {leftPadding > 0 ? <Box width={leftPadding} /> : null}
-          {axisMarkers.length > 0 ? (
-            <StaticXMarkerLabels
-              markers={axisMarkers}
-              width={plotWidth}
-              fallbackColor={resolvedColors.textDim}
-            />
-          ) : (
-            <EventCaptions captions={eventCaptions} width={plotWidth} color={resolvedColors.textDim} />
-          )}
-          {rightPadding > 0 ? <Box width={rightPadding} /> : null}
-        </Box>
+      {xMarkerRows > 0 ? renderGutteredRow(
+        axisMarkers.length > 0 ? (
+          <StaticXMarkerLabels markers={axisMarkers} width={plotWidth} fallbackColor={resolvedColors.textDim} />
+        ) : (
+          <EventCaptions captions={eventCaptions} width={plotWidth} color={resolvedColors.textDim} />
+        ),
       ) : null}
     </Box>
   );

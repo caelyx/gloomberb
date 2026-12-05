@@ -66,34 +66,7 @@ export function collectCoreConfigPayload(config: AppConfig) {
     // Completion is monotonic in synced state. A device only advertises the
     // completed state, while resumable progress and incomplete state stay local.
     onboardingComplete: config.onboardingComplete === true ? true : undefined,
-    // Only whether Attention Counts is off: see mergedAttentionTelemetry.
-    attentionOff: config.telemetry?.attention === false,
   });
-}
-
-/**
- * Attention Counts off belongs to the signed-in account, not to one device:
- * an off made on another device turns it off here, and an explicit on made
- * there afterwards turns it back on. The default never overrides either. An
- * edit made here since the last sync wins, like any setting. No synced copy,
- * or one from before `attentionOff` existed, reads as not off: a device's
- * first sync takes an off already on the account, and keeps its own off
- * instead of taking an on.
- */
-function mergedAttentionTelemetry(
-  config: AppConfig,
-  baselineConfig: AppConfig,
-  payload: Record<string, unknown>,
-  lastSynced: Record<string, unknown> | null,
-): AppConfig["telemetry"] {
-  // A copy pushed by an older build says nothing either way.
-  if (typeof payload.attentionOff !== "boolean") return config.telemetry;
-  const localOff = config.telemetry?.attention === false;
-  if (payload.attentionOff === localOff) return config.telemetry;
-  const editedHere = localOff !== (baselineConfig.telemetry?.attention === false)
-    || localOff !== (lastSynced?.attentionOff === true);
-  if (editedHere) return config.telemetry;
-  return { ...config.telemetry, attention: !payload.attentionOff };
 }
 
 export function valuesEqual(left: unknown, right: unknown): boolean {
@@ -137,9 +110,7 @@ export function mergeConfigPayload(
     };
   }
   const next: AppConfig = { ...config };
-  // Two guards, both needed. baselineConfig catches edits made while this pull
-  // was in flight; lastSyncedPayload catches edits made while the app was not
-  // running at all (CLI writes, offline edits), which otherwise look pristine.
+  // Two guards, both needed. baselineConfig catches edits made while this pull was in flight.
   const lastSynced = isRecord(lastSyncedPayload) ? lastSyncedPayload : null;
   const localPayload = collectCoreConfigPayload(config) as Record<string, unknown>;
   const matchesLastSynced = (key: string) => (
@@ -166,7 +137,7 @@ export function mergeConfigPayload(
       config.brokerInstances,
       payload.brokerInstances as Array<Partial<BrokerInstanceConfig>>,
       canApply("brokerInstances"),
-      syncedIds,
+      Array.isArray(lastSynced?.brokerInstances) ? lastSynced.brokerInstances : null,
       payload.brokerInstancesMergedById === true,
     );
   }
@@ -193,8 +164,6 @@ export function mergeConfigPayload(
   assign("valueFlashingEnabled");
   assign("recentTickers");
   assign("recentCommands");
-  const telemetry = mergedAttentionTelemetry(config, baselineConfig, payload, lastSynced);
-  if (telemetry !== config.telemetry) next.telemetry = telemetry;
   // Sync can complete onboarding on another device, but never reopen it.
   // Resumable progress remains local until this installation completes it.
   if (

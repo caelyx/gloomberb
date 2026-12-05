@@ -8,6 +8,7 @@ import { ChartResolveCache } from "./resolve-context";
 import { seedChartResolutionResult } from "./chart-seed";
 import { summarizeResolvedSeries } from "./reporting";
 import { CHART_SPEC_VERSION, type ChartSpec } from "./types";
+import { buildCompositeChartScene } from "../components/chart/composite/scene";
 
 const date = (day: string) => new Date(day);
 const rows = (values: [string, number][]): PricePoint[] => values.map(([day, close]) => ({ date: date(day), close }));
@@ -39,7 +40,61 @@ function sources(history: Record<string, PricePoint[]> = histories) {
   };
 }
 
+test("weekend 1D comparison fits only the plotted span in seed, resolution, and projection", async () => {
+  const now = date("2026-11-28T11:00:00Z");
+  for (const [symbol, exchange, start, end] of [
+    ["AAPL", "NASDAQ", "2026-11-27T14:30:00Z", "2026-11-27T17:59:00Z"],
+    ["0700", "HKEX", "2026-11-27T01:30:00Z", "2026-11-27T07:59:00Z"],
+  ] as const) {
+    const coinTail = "2026-11-28T10:59:00Z";
+    const history = { [symbol]: rows([[start, 100], [end, 101]]), "BTC-USD": rows([[start, 200], [end, 190], [coinTail, 220]]) };
+    const input: ChartSpec = { ...spec(), viewport: { range: "1D", resolution: "1m" },
+      series: [[symbol, exchange], ["BTC-USD", "CCC"]].map(([symbol, exchange], index) => ({ ...spec().series[index]!,
+        id: symbol!, source: { kind: "security", instrument: { symbol: symbol!, exchange }, fieldId: "market.close" } })) };
+    const market = { ...sources(history), now };
+    market.dataProvider.getQuote = async (symbol) => ({ symbol, currency: "USD", instrumentType: symbol === "BTC-USD" ? "Cryptocurrency" : "Common Stock",
+      price: 999, change: 0, changePercent: 0, lastUpdated: +now });
+    const cache = new Map(input.series.map((entry) => [chartQuoteOverrideKeyForSource(entry.source), history[entry.id]!]));
+    const viewport = { start: date(start), end: date(end) };
+    const loaded = await resolveChartSpecData(input, market);
+    const seed = seedChartResolutionResult(input, cache, now)!;
+    for (const result of [loaded, seed]) {
+      expect(result.viewport).toEqual(viewport);
+      const scene = buildCompositeChartScene(result.series, input.panels, { width: 100, height: 20, viewport: result.viewport })!;
+      expect(scene.startTime).toBe(+viewport.start);
+      expect(scene.panels[0]?.series.map((leg) => leg.points.at(-1)?.timestamp)).toEqual([+viewport.end, +viewport.end]);
+      expect(scene.panels[0]?.series[0]?.points.at(-1)?.xRatio).toBeGreaterThan(0.85);
+    }
+    const panned = { start: date(start), end: date(coinTail) };
+    expect((await resolveChartSpecData(input, market, new ChartResolveCache(), { requestViewport: panned })).viewport).toEqual(panned);
+    expect(seedChartResolutionResult(input, cache, now, { requestViewport: panned })?.viewport).toEqual(panned);
+    const raw = { ...input, series: input.series.map((entry) => ({ ...entry, transform: "raw" as const })) };
+    expect((await resolveChartSpecData(raw, market)).viewport?.end).toEqual(date(coinTail));
+  }
+});
+
 describe("normalized market price comparison", () => {
+  test("generated YTD includes December 31's close, while an authored start measures from the prior close", async () => {
+    const raw = spec();
+    const generated: ChartSpec = { ...raw, viewport: { ...raw.viewport, range: "1Y",
+      dateWindow: { start: "2025-12-31", end: "2026-11-26", endAtLatestObservation: true, returnPeriod: "YTD" } } };
+    const history = {
+      OLDER: rows([["2025-12-30", 265.91], ["2025-12-31", 264.91], ["2026-11-25", 197.21]]),
+      NEWER: rows([["2025-12-30", 154.24], ["2025-12-31", 153.19], ["2026-11-25", 92.16]]),
+    };
+    const market = { ...sources(history), now: date("2026-11-26T00:22:00Z") };
+    const result = await resolveChartSpecData(generated, market);
+    expect(Object.values(result.priceComparison?.legs ?? {}).map((leg) => [leg.baseDay, leg.endDay]))
+      .toEqual([["2025-12-31", "2026-11-25"], ["2025-12-31", "2026-11-25"]]);
+    expect(result.series.map((series) => series.points.at(-1)?.value?.toFixed(2))).toEqual(["-25.56", "-39.84"]);
+    const authored = await resolveChartSpecData({ ...generated, viewport: { ...generated.viewport,
+      dateWindow: { start: "2025-12-31", end: "2026-11-26" } } }, market);
+    expect(Object.values(authored.priceComparison?.legs ?? {}).map((leg) => leg.baseDay)).toEqual(["2025-12-30", "2025-12-30"]);
+    const seeded = seedChartResolutionResult(generated, new Map(generated.series.map((series) =>
+      [chartQuoteOverrideKeyForSource(series.source), history[series.id as keyof typeof history]])), market.now);
+    expect(seeded?.priceComparison?.legs).toEqual(result.priceComparison?.legs);
+  });
+
   for (const resolution of ["1d", "1wk"] as const) {
     test(`${resolution} uses shared inception and endpoint in chart, buffered rendering and raw report`, async () => {
       const result = await resolveChartSpecData(spec(resolution), sources());
@@ -95,15 +150,103 @@ describe("normalized market price comparison", () => {
     const resolve = async (history: Record<string, PricePoint[]>) => {
       const base = sources(history);
       const getCorporateActions = async (symbol: string): Promise<CorporateActionsData> => ({ symbol, dividends: [], splits: splits[symbol] ?? [], earnings: [] });
-      return (await resolveChartSpecData(spec("1d"), { ...base, dataProvider: new Proxy(base.dataProvider, { get: (target, property, receiver) => (
+      return resolveChartSpecData(spec("1d"), { ...base, dataProvider: new Proxy(base.dataProvider, { get: (target, property, receiver) => (
         property === "getCorporateActions" ? getCorporateActions : Reflect.get(target, property, receiver)
-      ) }) })).splitNotice;
+      ) }) });
     };
-    expect(await resolve(jumped)).toBe("Splits in range: NEWER 1-for-20 reverse on Fri 2 Jun 2023. OLDER falls 18.5× on Mon 9 May 2022 with no split "
-      + "recorded that day; NEWER rises 20× on Fri 2 Jun 2023, the day of its 1-for-20 reverse split, unadjusted, so the returns across them are unreliable.");
-    // NEWER's closes adjusted for its split: OLDER's jump alone is named, though OLDER has no split at all.
-    expect(await resolve({ ...jumped, NEWER: histories.NEWER })).toBe("Splits in range: NEWER 1-for-20 reverse on Fri 2 Jun 2023. "
-      + "OLDER falls 18.5× on Mon 9 May 2022 with no split recorded that day, so the returns across it are unreliable.");
+    const both = await resolve(jumped);
+    expect(both.series.map((entry) => entry.points.length)).toEqual([0, 0]);
+    expect(both.splitNotice).toContain("NEWER: close rises 20× on Fri 2 Jun 2023 near the Fri 2 Jun 2023 split.");
+    const one = await resolve({ ...jumped, NEWER: histories.NEWER });
+    expect(one.series[0]?.points).toEqual([]);
+    expect(one.bufferedSeries?.[0]?.points).toEqual([]);
+    expect(one.series[1]?.points.length).toBeGreaterThan(0);
+    expect(one.splitNotice).toContain("OLDER: close falls 18.5× on Mon 9 May 2022 with no split recorded nearby. A consistent price basis cannot be verified; returns withheld.");
+  });
+
+  test("a monthly split-basis break is not a daily move; later windows still show returns", async () => {
+    const data = {
+      OLDER: rows([["2023-07-01", 10], ["2023-08-01", 10], ["2023-09-01", 11], ["2023-10-01", 11], ["2023-11-01", 12]]),
+      NEWER: rows([["2023-07-01", 1.55], ["2023-08-01", 1.417], ["2023-09-01", 11.898], ["2023-10-01", 11.77], ["2023-11-01", 12.38]]),
+    };
+    const chart = (start: string): ChartSpec => ({ ...spec(), viewport: { range: "ALL", resolution: "1mo",
+      dateWindow: { start, end: "2023-11-30" }, totalReturn: true } });
+    const base = sources(data);
+    const actions = async (symbol: string): Promise<CorporateActionsData> => ({ symbol, currency: "USD", coverage: { dividends: "available" },
+      dividends: [], earnings: [], splits: symbol === "NEWER" ? [{ date: "2023-08-31", fromFactor: 10, toFactor: 1, ratio: 0.1 }] : [] });
+    const dataProvider = new Proxy(base.dataProvider, { get: (target, property, receiver) =>
+      property === "getCorporateActions" ? actions : Reflect.get(target, property, receiver) });
+    const mixed = await resolveChartSpecData(chart("2023-07-01"), { ...base, dataProvider });
+    expect(mixed.splitNotice).toContain("close rises 8.4× in the monthly bar dated Fri 1 Sep 2023 near the Thu 31 Aug 2023 split");
+    expect(mixed.series.map((entry) => entry.points.length)).toEqual([5, 0]);
+    const history = new Map(chart("2023-07-01").series.map((entry) => [chartQuoteOverrideKeyForSource(entry.source), data[entry.id as keyof typeof data]]));
+    expect(seedChartResolutionResult(chart("2023-07-01"), history, base.now)).toBeNull();
+    const later = await resolveChartSpecData(chart("2023-10-01"), { ...base, dataProvider });
+    expect(later.splitNotice).toBeUndefined();
+    expect(later.series.map((entry) => entry.points.length)).toEqual([2, 2]);
+  });
+
+  test("a mixed monthly base bar is checked even when the next close is on the same basis", async () => {
+    const data = {
+      OLDER: rows([["2023-08-01", 100], ["2023-09-01", 105], ["2023-10-01", 110]]),
+      NEWER: [{ date: date("2023-08-01"), open: 1.4, low: 1.4, high: 14, close: 12 },
+        ...rows([["2023-09-01", 13], ["2023-10-01", 14]])],
+    };
+    const chart = (start: string): ChartSpec => ({ ...spec(), viewport: { range: "ALL", resolution: "1mo",
+      dateWindow: { start, end: "2023-10-31" } } });
+    const inputs = sources(data);
+    inputs.dataProvider.getCorporateActions = async (symbol) => ({ symbol, dividends: [], earnings: [],
+      splits: symbol === "NEWER" ? [{ date: "2023-08-31", fromFactor: 10, toFactor: 1, ratio: 0.1 }] : [] });
+    const result = await resolveChartSpecData(chart("2023-08-01"), inputs);
+    expect(result.priceComparison?.legs?.NEWER?.baseDay).toBe("2023-08-31");
+    expect(result.splitNotice).toContain("NEWER: high/low range is 10× in the monthly bar dated Tue 1 Aug 2023 near the Thu 31 Aug 2023 split");
+    expect(result.series.map((entry) => entry.points.length)).toEqual([3, 0]);
+    const history = new Map(chart("2023-08-01").series.map((entry) => [chartQuoteOverrideKeyForSource(entry.source), data[entry.id as keyof typeof data]]));
+    expect(seedChartResolutionResult(chart("2023-08-01"), history, inputs.now)).toBeNull();
+    const later = await resolveChartSpecData(chart("2023-09-01"), inputs);
+    expect(later.splitNotice).toBeUndefined();
+    expect(later.series.map((entry) => entry.points.at(-1)?.rawValue)).toEqual([110, 14]);
+    expect(seedChartResolutionResult(chart("2023-09-01"), history, inputs.now)?.series[1]?.points).toHaveLength(2);
+
+    inputs.dataProvider.getCorporateActions = async (symbol) => ({ symbol, dividends: [], earnings: [], splits: [],
+      coverage: { splits: "unavailable" } });
+    const unavailable = await resolveChartSpecData(chart("2023-08-01"), inputs);
+    expect(unavailable.series.map((entry) => entry.points.length)).toEqual([3, 0]);
+    expect(unavailable.splitNotice).toContain("with split history unavailable");
+  });
+
+  test("intraday integrity includes the selected endpoint but neither neighbor outside the window", async () => {
+    const hours = ["13:30", "14:30", "15:30", "16:30", "17:30"].map((hour) => `2025-07-01T${hour}:00Z`);
+    const data = {
+      OLDER: rows(hours.map((hour, index) => [hour, 100 + index])),
+      NEWER: rows(hours.map((hour, index) => [hour, [1, 10, 11, 110, 1100][index]!])),
+    };
+    const chart = (end: string): ChartSpec => ({ ...spec(), viewport: { range: "1D", resolution: "1h",
+      dateWindow: { start: hours[1]!, end } } });
+    const clean = await resolveChartSpecData(chart(hours[2]!), sources(data));
+    expect(clean.splitNotice).toBeUndefined();
+    expect(clean.series.map((entry) => entry.points.map((point) => point.rawValue))).toEqual([[101, 102], [10, 11]]);
+    const broken = await resolveChartSpecData(chart(hours[3]!), sources(data));
+    expect(broken.splitNotice?.match(/close rises/g)).toHaveLength(1);
+    expect(broken.splitNotice).toContain("NEWER: close rises 10×");
+    expect(broken.series.map((entry) => entry.points.length)).toEqual([3, 0]);
+  });
+
+  test("cash reinvestment cannot mask a break in the selected native bars", async () => {
+    const chart = { ...spec(), viewport: { ...spec().viewport, totalReturn: true } };
+    const inputs = sources({
+      OLDER: rows([["2023-08-30", 100], ["2023-08-31", 10]]),
+      NEWER: rows([["2023-08-30", 50], ["2023-08-31", 55]]),
+    });
+    inputs.dataProvider.getCorporateActions = async (symbol) => ({ symbol, currency: "USD", coverage: { dividends: "available" },
+      splits: [], earnings: [], dividends: symbol === "OLDER" ? [{ exDate: "2023-08-31", amount: 15 }] : [] });
+    inputs.dataProvider.getQuoteMetadata = async (symbol) => ({ symbol, currency: "USD", instrumentType: "EQUITY", listingExchangeName: "NASDAQ", source: {} });
+    const rawAxis = { ...chart, series: chart.series.map((entry) => ({ ...entry, transform: "raw" as const })) };
+    const reinvested = await resolveChartSpecData(rawAxis, inputs);
+    expect(reinvested.series[0]?.points.map((point) => point.value)).toEqual([100, 25]);
+    const compared = await resolveChartSpecData(chart, inputs);
+    expect(compared.splitNotice).toContain("OLDER: close falls 10×");
+    expect(compared.series.map((entry) => entry.points.at(-1)?.value)).toEqual([undefined, 10]);
   });
 
   test("total return reinvests each leg's cash at its ex-date close, names its basis, and leaves a leg without a history on price", async () => {
@@ -327,12 +470,23 @@ describe("normalized market price comparison", () => {
       const endDay = intraday ? "2026-10-20" : "2026-10-19";
       const older = rows(data.OLDER);
       if (state === "mixed") older.at(-1)!.partial = true;
-      const result = await resolveChartSpecData(chart, {
-        ...sources({ OLDER: older, NEWER: rows(state === "missing" ? data.NEWER : data.OLDER) }),
-        now: date(state === "mixed" ? "2026-10-20T21:00:00Z" : "2026-10-20T18:00:00Z"),
-      });
+      const legs = { OLDER: older, NEWER: rows(state === "missing" ? data.NEWER : data.OLDER) };
+      const now = date(state === "mixed" ? "2026-10-20T21:00:00Z" : "2026-10-20T18:00:00Z");
+      const result = await resolveChartSpecData(chart, { ...sources(legs), now });
       const expected = { baseDay: "2026-09-18", endDay, intraday };
       expect(result.priceComparison?.legs).toEqual({ OLDER: expected, NEWER: expected });
+      // The window ends where the lines do, in a preset and in dates left open, never on the day one leg alone has,
+      // and from the bars kept from the last load as from a fresh one; a set end date keeps the day asked for.
+      const windowEnd = async (dateWindow: NonNullable<ChartSpec["viewport"]["dateWindow"]>) => (await resolveChartSpecData(
+        { ...chart, viewport: { ...chart.viewport, range: "1Y", dateWindow } }, { ...sources(legs), now },
+      )).viewport?.end.toISOString().slice(0, 10);
+      expect(result.viewport?.end.toISOString()).toBe(`${endDay}T00:00:00.000Z`);
+      expect(seedChartResolutionResult(chart, new Map(chart.series.map((entry) =>
+        [chartQuoteOverrideKeyForSource(entry.source), legs[entry.id as keyof typeof legs]])), now)?.viewport).toEqual(result.viewport);
+      if (state === "missing") {
+        expect(await windowEnd({ start: "2026-07-01", end: "2026-10-20", endAtLatestObservation: true })).toBe("2026-10-19");
+        expect(await windowEnd({ start: "2026-07-01", end: "2026-10-20" })).toBe("2026-10-20");
+      }
       expect(result.priceComparison?.notice).toContain(intraday
         ? "From Fri 18 Sep close to Tue 20 Oct, latest, intraday;"
         : "From Fri 18 Sep close to Mon 19 Oct close;");
@@ -487,6 +641,206 @@ describe("a fund compared with a coin", () => {
   }
   const coinCloses = (result: Awaited<ReturnType<typeof resolveChartSpecData>>) => result.series[1]!.points.map((point) => point.rawValue);
   const span = (from: string, to: string) => days.filter((day) => day >= from && day <= to);
+
+  async function earlyCashCoinComparison({ missingHour, forming = false, currency, loadFxCloses }: {
+    missingHour?: "friday" | "historical";
+    forming?: boolean;
+    currency?: string;
+    loadFxCloses?: Parameters<typeof resolveChartSpecData>[1]["loadFxCloses"];
+  } = {}) {
+    const earlyChart = chart({ start: "2026-11-25", end: "2026-11-27" });
+    earlyChart.viewport.currency = currency;
+    earlyChart.series[0] = { ...earlyChart.series[0]!, id: "AAPL", source: { kind: "security",
+      instrument: { symbol: "AAPL", exchange: "NASDAQ" }, fieldId: "market.close" } };
+    const equity = rows([["2026-11-24", 351.44], ["2026-11-25", 355.58], ["2026-11-27", 359.25]]);
+    const coin = rows([["2026-11-24", 59_510], ["2026-11-25", 60_010], ["2026-11-26", 60_020], ["2026-11-27", 60_030]]);
+    coin.at(-1)!.partial = true;
+    if (forming) equity.at(-1)!.partial = true;
+    const hourly = rows([["2026-11-24T20:00:00Z", 59_500], ["2026-11-25T20:00:00Z", 60_000],
+      ["2026-11-26T20:00:00Z", 60_100], ["2026-11-27T17:00:00Z", 59_800]]);
+    const now = date(forming ? "2026-11-27T17:50:00Z" : "2026-11-27T22:05:00Z");
+    const inputs = coinSources(() => [], { AAPL: equity, "BTC-USD": coin });
+    inputs.dataProvider.getQuote = async (symbol) => ({ symbol, currency: "USD", price: symbol === "AAPL" ? 359.25 : 60_030,
+      change: 0, changePercent: 0, lastUpdated: Date.parse(forming ? "2026-11-27T17:49:00Z" : "2026-11-27T21:59:00Z"),
+      ...(symbol === "AAPL" ? { marketState: forming ? "REGULAR" as const : "CLOSED" as const, instrumentType: "Common Stock",
+        ...(forming ? {} : { regularClose: 358.54, regularCloseSessionDate: "2026-11-27" }) } : { instrumentType: "Cryptocurrency" }) });
+    inputs.dataProvider.getDetailedPriceHistoryWithMetadata = async (symbol, _exchange, start, end, interval) => ({
+      points: interval === "1d" ? symbol === "AAPL" ? equity : coin
+        : hourly.filter((point, index) => point.date >= start && point.date <= end
+          && !(missingHour === "friday" && index === 3) && !(missingHour === "historical" && index === 1)),
+      resolution: interval === "1d" ? "1d" : "1h",
+    });
+    const quoteOverrides = new Map(await Promise.all(earlyChart.series.map(async (entry) => [
+      chartQuoteOverrideKeyForSource(entry.source), await inputs.dataProvider.getQuote(entry.id, entry.id === "AAPL" ? "NASDAQ" : "CCC"),
+    ] as const)));
+    return resolveChartSpecData(earlyChart, { ...inputs, now, quoteOverrides, loadFxCloses });
+  }
+
+  test("a forming coin day requires its own hourly close even when the earlier comparison is fully sampled", async () => {
+    for (const hasHour of [true, false]) {
+      const result = await earlyCashCoinComparison({ missingHour: hasHour ? undefined : "friday" });
+      const endDay = hasHour ? "2026-11-27" : "2026-11-25";
+      expect(result.priceComparison?.legs).toEqual({
+        AAPL: { baseDay: "2026-11-24", endDay, intraday: false },
+        "BTC-USD": { baseDay: "2026-11-24", endDay, intraday: false },
+      });
+      expect(result.priceComparison?.notice).toContain(`to ${hasHour ? "Fri 27" : "Wed 25"} Nov close; BTC-USD at the US close.`);
+      if (hasHour) {
+        expect(result.series.map((entry) => entry.points.at(-1)?.rawValue)).toEqual([358.54, 59_800]);
+        expect(coinCloses(result)).toEqual([59_500, 60_000, 60_100, 59_800]);
+        expect(result.priceComparison?.incompleteSessions).toBeUndefined();
+      } else {
+        expect(coinCloses(result)).toEqual([59_500, 60_000]);
+        expect(result.priceComparison?.incompleteSessions).toContain("AAPL 2026-11-27 18:00 UTC: daily comparison unavailable");
+      }
+    }
+  });
+
+  test.each([true, false])("both forming legs keep their intraday marks (historical hourly coverage: %s)", async (hasHours) => {
+    const result = await earlyCashCoinComparison({ forming: true, missingHour: hasHours ? undefined : "historical" });
+    expect(result.priceComparison?.legs).toEqual({
+      AAPL: { baseDay: "2026-11-24", endDay: "2026-11-27", intraday: true },
+      "BTC-USD": { baseDay: "2026-11-24", endDay: "2026-11-27", intraday: true },
+    });
+    expect(result.series.map((entry) => entry.points.at(-1)?.rawValue)).toEqual([359.25, 60_030]);
+    expect(coinCloses(result)).toEqual(hasHours ? [59_500, 60_000, 60_100, 60_030] : [59_510, 60_010, 60_020, 60_030]);
+    expect(result.priceComparison?.notice).toContain(`to Fri 27 Nov, latest, intraday; BTC-USD historical marks at ${hasHours ? "the US close" : "00:00 UTC"}.`);
+  });
+
+  test("hourly coin marks use each day's FX rate at the base, on the line and at the early close", async () => {
+    const result = await earlyCashCoinComparison({ currency: "EUR", loadFxCloses: async (currency) => ({
+      currency, first: "2026-11-24", asOf: "2026-11-27",
+      closes: new Map([["2026-11-24", 1.25], ["2026-11-25", 1], ["2026-11-27", 1.20]]),
+    }) });
+    const coin = result.series[1]!;
+    const expected = [59_500 / 1.25, 60_000, 60_100, 59_800 / 1.20];
+    coin.points.forEach((point, index) => {
+      expect(point.rawValue).toBeCloseTo(expected[index]!, 8);
+      const change = (expected[index]! / expected[0]! - 1) * 100;
+      expect(point.value).toBeCloseTo(change, 8);
+      expect(point.close).toBeCloseTo(change, 8);
+    });
+    expect(coin.points).toHaveLength(expected.length);
+    const summary = summarizeResolvedSeries(coin);
+    expect(summary).toMatchObject({ startValue: expected[0], unit: "EUR/unit" });
+    expect(summary.endValue).toBeCloseTo(expected[3]!, 8);
+    expect(summary.return).toBeCloseTo(expected[3]! / expected[0]! - 1, 8);
+    expect(result.priceComparison?.notice).toContain("Price returns in EUR, AAPL and BTC-USD from USD at each day's FX close");
+    expect(result.priceComparison?.notice).toContain("to Fri 27 Nov close; BTC-USD at the US close.");
+  });
+
+  test("missing FX history leaves sampled prices in their actual currency", async () => {
+    const result = await earlyCashCoinComparison({ currency: "EUR" });
+    expect(coinCloses(result)).toEqual([59_500, 60_000, 60_100, 59_800]);
+    expect(summarizeResolvedSeries(result.series[1]!).unit).toBe("USD/unit");
+    expect(result.priceComparison?.notice).toContain("Price returns in each listing's currency;");
+    expect(result.priceComparison?.notice).toContain("AAPL and BTC-USD not converted to EUR.");
+  });
+
+  test("an authored early-close comparison distinguishes missing, closed incomplete, forming and final daily marks", async () => {
+    const window = { start: "2026-11-23", end: "2026-11-27" };
+    const equity = rows([["2026-11-20", 33.02], ["2026-11-23", 34.62], ["2026-11-24", 33.76], ["2026-11-25", 34.07], ["2026-11-27", 33.86]]);
+    const coin = rows([["2026-11-20", 58_345], ["2026-11-23", 61_210.98], ["2026-11-24", 59_747.77], ["2026-11-25", 60_378.2], ["2026-11-27", 59_858.49]]);
+    for (const state of ["missing", "incomplete", "forming", "final"] as const) {
+      const history = (symbol: string) => {
+        const points = (symbol === "IBIT" ? equity : coin).map((point) => ({ ...point }));
+        if (symbol === "IBIT" && state === "missing") points.pop();
+        if (state === "forming" || (state === "incomplete" && symbol === "IBIT")) Object.assign(points.at(-1)!, { partial: true });
+        return points;
+      };
+      const inputs = coinSources(() => []);
+      inputs.dataProvider.getPriceHistoryForResolution = async (symbol) => history(symbol);
+      inputs.dataProvider.getDetailedPriceHistoryWithMetadata = async (symbol, _exchange, _start, _end, interval) => ({
+        points: interval === "1d" ? history(symbol) : [], resolution: interval === "1d" ? "1d" : "1h",
+      });
+      const now = date(state === "forming" ? "2026-11-27T17:50:00Z" : "2026-11-28T06:05:00Z");
+      const result = await resolveChartSpecData(chart(window), { ...inputs, now });
+      const useFriday = state === "forming" || state === "final";
+      expect(result.priceComparison?.legs?.IBIT).toEqual({ baseDay: "2026-11-20", endDay: useFriday ? "2026-11-27" : "2026-11-25", intraday: state === "forming" });
+      if (useFriday) expect(result.priceComparison?.incompleteSessions).toBeUndefined();
+      else expect(result.priceComparison?.incompleteSessions).toContain(`IBIT 2026-11-27 18:00 UTC: daily close ${state === "missing" ? "unavailable" : "incomplete"}. Try 1h bars`);
+      expect(result.priceComparison?.notice).toContain(state === "forming" ? "BTC-USD historical marks at 00:00 UTC" : "BTC-USD to 00:00 UTC");
+    }
+  });
+
+  test("closed partial cash rows cannot set a baseline, enter the plotted line, or hide an empty requested leg", async () => {
+    const labels = ["2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24", "2026-11-25", "2026-11-27"];
+    const coin = labels.map((day, index) => ({ date: date(day), close: 100 + index }));
+    const equity = labels.map((day, index) => ({ date: date(day), close: 33 + index / 10,
+      partial: [1, 2, 4].includes(index) }));
+    const now = date("2026-11-28T06:05:00Z");
+    const inputs = (cash: PricePoint[]) => {
+      const input = coinSources(() => [], { IBIT: cash, "BTC-USD": coin });
+      input.dataProvider.getDetailedPriceHistoryWithMetadata = async (symbol, _exchange, _start, _end, interval) => ({
+        points: interval === "1d" ? symbol === "IBIT" ? cash : coin : [], resolution: interval === "1d" ? "1d" : "1h",
+      });
+      return { ...input, now };
+    };
+    const window = { start: "2026-11-23", end: "2026-11-27" };
+    const authored = await resolveChartSpecData(chart(window), inputs(equity));
+    expect(authored.priceComparison?.legs?.IBIT).toEqual({ baseDay: labels[0]!, endDay: labels[5]!, intraday: false });
+    expect(authored.series[0]?.points.map((point) => point.date.toISOString().slice(0, 10))).toEqual([labels[0], labels[3], labels[5]]);
+    expect(authored.bufferedSeries?.[0]?.points.some((point) => point.partial)).toBe(false);
+    expect(authored.series[0]?.points.at(-1)?.value).toBeCloseTo((33.5 / 33 - 1) * 100, 8);
+
+    const noAuthoredBase = await resolveChartSpecData(chart(window), inputs(equity.slice(1)));
+    expect(noAuthoredBase.priceComparison?.legs?.IBIT?.baseDay).toBe(labels[3]!);
+    expect(noAuthoredBase.series[0]?.points.map((point) => point.date.toISOString().slice(0, 10))).toEqual([labels[3], labels[5]]);
+
+    for (const cash of [equity.slice(0, 2), []]) {
+      const missing = await resolveChartSpecData(chart(window), inputs(cash));
+      expect(missing.priceComparison?.incompleteSessions).toContain("IBIT 2026-11-27 18:00 UTC: daily close unavailable. Try 1h bars");
+      expect(missing.series[0]?.points).toEqual([]);
+    }
+  });
+
+  test("total return cannot reinvest a cash distribution at an ineligible interior ex-date close", async () => {
+    const window = { start: "2026-11-23", end: "2026-11-27" };
+    const exDate = "2026-11-24";
+    const equity = rows([["2026-11-20", 100], ["2026-11-23", 100], [exDate, 95], ["2026-11-25", 98], ["2026-11-27", 100]]);
+    const coin = equity.map(({ date }, index) => ({ date, close: 100 + index }));
+    const base = chart(window);
+    const total = { ...base, viewport: { ...base.viewport, totalReturn: true } };
+    const resolve = (partial: boolean) => {
+      const cash = equity.map((point) => ({ ...point, partial: partial && +point.date === +date(exDate) }));
+      const input = coinSources(() => [], { IBIT: cash, "BTC-USD": coin });
+      input.dataProvider.getDetailedPriceHistoryWithMetadata = async (symbol, _exchange, _start, _end, interval) => ({
+        points: interval === "1d" ? symbol === "IBIT" ? cash : coin : [], resolution: interval === "1d" ? "1d" : "1h",
+      });
+      input.dataProvider.getCorporateActions = async (symbol) => ({ symbol, currency: "USD", coverage: { dividends: "available" },
+        splits: [], earnings: [], dividends: symbol === "IBIT" ? [{ exDate, amount: 5 }] : [] });
+      input.dataProvider.getQuoteMetadata = async (symbol) => ({ symbol, currency: "USD", source: {},
+        instrumentType: symbol === "IBIT" ? "ETF" : "CRYPTOCURRENCY", listingExchangeName: symbol === "IBIT" ? "NASDAQ" : "CCC" });
+      return resolveChartSpecData(total, { ...input, now: date("2026-11-28T06:05:00Z") });
+    };
+    const incomplete = await resolve(true);
+    const complete = await resolve(false);
+    expect(incomplete.series.map((leg) => leg.returnBasis)).toEqual(["price", "total"]);
+    expect(incomplete.priceComparison?.notice).toContain("Price return for IBIT: ex-date close unavailable (2026-11-24).");
+    expect(incomplete.series[0]?.points.map((point) => point.date.toISOString().slice(0, 10)))
+      .toEqual(["2026-11-20", "2026-11-23", "2026-11-25", "2026-11-27"]);
+    expect(incomplete.series[0]?.points.at(-1)?.value).toBe(0);
+    expect(complete.series[0]?.returnBasis).toBe("total");
+    expect(complete.series[0]?.points.at(-1)?.value).toBeCloseTo(100 * 5 / 95, 9);
+    expect(incomplete.series[1]?.points).toEqual(complete.series[1]?.points);
+  });
+
+  test("the hourly alternative reaches the early bell on both legs without applying daily partial rules", async () => {
+    const window = { start: "2026-11-23", end: "2026-11-27" };
+    const fundHours = rows([["2026-11-20T20:30:00Z", 33.02], ["2026-11-27T16:30:00Z", 33.70], ["2026-11-27T17:30:00Z", 33.86]]);
+    const coinHours = rows([["2026-11-20T20:00:00Z", 58_345], ["2026-11-27T16:00:00Z", 60_000], ["2026-11-27T17:00:00Z", 59_867.8]]);
+    const inputs = coinSources(coinHourly(), { IBIT: fundHours, "BTC-USD": coinHours });
+    const now = date("2026-11-28T06:05:00Z");
+    inputs.dataProvider.getDetailedPriceHistoryWithMetadata = async (symbol) => ({
+      resolution: "1h", points: symbol === "IBIT" ? fundHours : coinHours,
+      ...(symbol === "IBIT" ? { session: { version: 1, kind: "regular", calendar: "us-equity", timeZone: "America/New_York",
+        symbol, exchange: "NASDAQ", interval: "1h", source: "gloom", timestampConvention: "bar-open", barAlignment: "session-open", observedAt: +now } } : {}),
+    });
+    const result = await resolveChartSpecData(chart(window, "1h"), { ...inputs, now });
+    expect(result.priceComparison?.incompleteSessions).toBeUndefined();
+    expect(result.series.map((leg) => leg.points.at(-1)?.availableAt?.toISOString())).toEqual(["2026-11-27T18:00:00.000Z", "2026-11-27T18:00:00.000Z"]);
+    expect(result.series.map((leg) => leg.points.at(-1)?.value?.toFixed(2))).toEqual(["2.54", "2.61"]);
+  });
 
   test("the coin is measured at the fund's close on every day of the line, a weekend at that clock, and the notice says so", async () => {
     const result = await resolveChartSpecData(chart({ start: "2026-10-19", end: "2026-10-23" }), coinSources());

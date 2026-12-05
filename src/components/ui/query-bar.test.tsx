@@ -1,52 +1,313 @@
 import { expect, test } from "bun:test";
-import { act, useReducer } from "react";
-import { createOpenTuiTestHarness } from "../../renderers/opentui/test-utils";
-import { AppContext, PaneInstanceProvider, appReducer, createInitialState } from "../../state/app/context";
-import { createStaticAppStore } from "../../test-support/app-store";
+import { act, createRef, useState } from "react";
+import { createOpenTuiTestHarness, settleFrame, TestDialogProvider } from "../../renderers/opentui/test-utils";
+import { RemoteUiRegistryProvider, useRemoteUiRegistry, type RemoteUiRegistry } from "../../remote/semantic-tree";
+import { AppContext, PaneInstanceProvider, appReducer, createInitialState, useAppSelector, type AppAction, type AppState } from "../../state/app/context";
 import { createDefaultConfig } from "../../types/config";
-import { QueryBar } from "./query-bar";
+import { Box } from "../../ui";
+import { useDialog } from "../../ui/dialog";
+import { Button } from "./button";
+import { QueryBar, type QueryBarFilter } from "./query-bar";
+import { Tabs } from "./tabs";
+import type { SelectControl } from "./select-button";
 
-const tui = createOpenTuiTestHarness({ width: 120, height: 3 });
+const tui = createOpenTuiTestHarness();
 
-/** FA's bar: the statement as inline segments, the period view, and the as-of and growth basis at the right. */
-function Bar({ width }: { width: number }) {
-  const [state, dispatch] = useReducer(appReducer, createInitialState(createDefaultConfig("/tmp/gloom-query-bar")));
-  return (
-    <AppContext value={createStaticAppStore(state, dispatch)}>
-      <PaneInstanceProvider paneId="query-bar:test">
-        <QueryBar
-          width={width}
-          filters={[{
-            id: "statement",
-            label: "Statement",
-            inline: true,
-            value: "income",
-            options: ["Income", "Cash Flow", "Balance Sheet", "Ratios"].map((label) => ({ label, value: label.toLowerCase() })),
-            onChange: () => {},
-          }]}
-          view={{ value: "annual", options: [{ label: "Annual", value: "annual" }, { label: "Quarterly", value: "quarterly" }], onChange: () => {} }}
-          asOf="as of 2026-06-30"
-          meta="USD bn · YoY"
-        />
+// A pane shortcut opens its filter through `controlRef`, and remote control sets it through its `select` node.
+// At a width the bar leaves that filter out behind `+N`, its button is not drawn, and neither may stop working.
+test("a filter a narrow bar leaves out behind +N still opens from its pane shortcut, and +N and the filter answer remote control", async () => {
+  const statusControl = createRef<SelectControl>();
+  const chosen: string[] = [];
+  let registry: RemoteUiRegistry | null = null;
+  let resize: (width: number) => void = () => {};
+  function Registry() {
+    registry = useRemoteUiRegistry();
+    return null;
+  }
+  function Harness({ initialWidth }: { initialWidth: number }) {
+    const [width, setWidth] = useState(initialWidth);
+    resize = setWidth;
+    const [status, setStatus] = useState("all");
+    const filters: QueryBarFilter[] = [
+      { id: "side", label: "Side", value: "all", options: [{ value: "all", label: "All" }, { value: "buy", label: "Buy" }], onChange: () => {} },
+      { id: "status", label: "Status", value: status, defaultValue: "all", controlRef: statusControl,
+        options: [{ value: "all", label: "All" }, { value: "expired", label: "Expired only" }],
+        onChange: (value) => { chosen.push(value); setStatus(value); } },
+    ];
+    return <QueryBar width={width} filters={filters} />;
+  }
+  const { root } = await tui.createRoot({ width: 60, height: 12 });
+  await act(async () => {
+    root.render(
+      <RemoteUiRegistryProvider>
+        <Registry />
+        <TestDialogProvider><Harness initialWidth={20} /></TestDialogProvider>
+      </RemoteUiRegistryProvider>,
+    );
+  });
+  const nodes = () => registry!.snapshot();
+
+  await settleFrame(tui.setup(), 4);
+  expect(tui.frame()).toContain("+1");
+  expect(tui.frame()).not.toContain("Status");
+  await act(async () => { statusControl.current!.open(); });
+  await settleFrame(tui.setup(), 6);
+  expect(tui.frame()).toContain("Expired only");
+  await tui.emitKeypress({ name: "escape" });
+  await settleFrame(tui.setup(), 4);
+
+  const status = nodes().find((node) => node.role === "select" && node.label === "Status");
+  expect(status?.actions).toEqual(["select"]);
+  await act(async () => { await registry!.invoke(status!.id, "select", "expired"); });
+  expect(chosen).toEqual(["expired"]);
+  const more = nodes().find((node) => node.role === "button" && node.label?.startsWith("1 more filter"));
+  expect(more?.actions).toEqual(["press"]);
+  await act(async () => { await registry!.invoke(more!.id, "press"); });
+  await settleFrame(tui.setup(), 6);
+  expect(tui.frame()).toContain("Expired only");
+  await tui.emitKeypress({ name: "escape" });
+
+  // The drawn button takes the handle back when the bar widens, and gives it up again when it narrows.
+  for (const width of [60, 20]) {
+    await act(async () => { resize(width); });
+    await settleFrame(tui.setup(), 4);
+    expect(tui.frame().includes("+1")).toBe(width === 20);
+    expect(statusControl.current?.open).toBeFunction();
+  }
+});
+
+test("first click on unfocused pane transitions real focus and acts while keeping keyboard focus, dialogs, and floating windows isolated", async () => {
+  const config = createDefaultConfig("/tmp/gloom-querybar-focus-test");
+  config.layout = {
+    dockRoot: {
+      kind: "split",
+      axis: "horizontal",
+      ratio: 0.5,
+      first: { kind: "pane", instanceId: "pane-left" },
+      second: { kind: "pane", instanceId: "pane-chart" },
+    },
+    instances: [
+      { instanceId: "pane-left", paneId: "ticker-detail" },
+      { instanceId: "pane-chart", paneId: "chart" },
+      { instanceId: "pane-float", paneId: "financials" },
+      { instanceId: "pane-float-top", paneId: "news" },
+    ],
+    floating: [
+      { instanceId: "pane-float", x: 10, y: 8, width: 32, height: 6, zIndex: 10 },
+      { instanceId: "pane-float-top", x: 14, y: 10, width: 32, height: 6, zIndex: 20 },
+    ],
+    detached: [],
+  };
+  let state: AppState = appReducer(createInitialState(config), { type: "FOCUS_PANE", paneId: "pane-left" });
+  expect(state.focusedPaneId).toBe("pane-left");
+  const listeners = new Set<() => void>();
+  const store = {
+    dispatch: (action: AppAction) => {
+      const next = appReducer(state, action);
+      if (next === state) return;
+      state = next;
+      for (const listener of listeners) listener();
+    },
+    getState: () => state,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+
+  const toggled: boolean[] = [];
+  const leftTabsPicked: string[] = [];
+  const chartTabsPicked: string[] = [];
+  const dialogClicks: string[] = [];
+  let floatRange = "FY";
+  let openHostDialog: (() => void) | null = null;
+  let openOverlay: (() => void) | null = null;
+
+  function PaneLeft() {
+    const focused = useAppSelector((s) => s.focusedPaneId === "pane-left");
+    const [tab, setTab] = useState("l1");
+    return (
+      <PaneInstanceProvider paneId="pane-left">
+        <Box flexDirection="column" width={60} height={2}>
+          <Tabs
+            tabs={[{ value: "l1", label: "LeftA" }, { value: "l2", label: "LeftB" }]}
+            activeValue={tab}
+            onSelect={(next) => { leftTabsPicked.push(next); setTab(next); }}
+            focused={focused}
+            scrollable={false}
+          />
+        </Box>
       </PaneInstanceProvider>
-    </AppContext>
-  );
-}
+    );
+  }
 
-async function row(width: number): Promise<string> {
-  await tui.render(<Bar width={width} />, { width, height: 3 });
-  await act(async () => tui.setup().renderOnce());
-  return tui.setup().captureCharFrame().split("\n")[0]!;
-}
+  function PaneChart() {
+    const focused = useAppSelector((s) => s.focusedPaneId === "pane-chart");
+    const [range, setRange] = useState("5Y");
+    const [checked, setChecked] = useState(false);
+    const [tab, setTab] = useState("a");
+    return (
+      <PaneInstanceProvider paneId="pane-chart">
+        <Box flexDirection="column" width={60} height={3}>
+          <QueryBar
+            width={60}
+            filters={[
+              { id: "range", label: "Range", value: range, options: [{ value: "1Y", label: "1Y" }, { value: "5Y", label: "5Y" }], onChange: setRange },
+              { id: "ext", kind: "toggle", label: "Extended", value: checked, onChange: (next) => { toggled.push(next); setChecked(next); } },
+            ]}
+          />
+          <Tabs
+            tabs={[{ value: "a", label: "Overview" }, { value: "b", label: "Chart" }]}
+            activeValue={tab}
+            onSelect={(next) => { chartTabsPicked.push(next); setTab(next); }}
+            focused={focused}
+            scrollable={false}
+          />
+        </Box>
+      </PaneInstanceProvider>
+    );
+  }
 
-test("short of room, the inline segments become a menu so the as-of stays whole; the context gives way", async () => {
-  const wide = await row(120);
-  expect(wide).toContain("Cash Flow");
-  expect(wide).toMatch(/as of 2026-06-30 +USD bn · YoY/);
-  const narrow = await row(64);
-  expect(narrow).not.toContain("Cash Flow");
-  expect(narrow).toContain("Statement");
-  expect(narrow).toContain("Income");
-  expect(narrow).toContain("as of 2026-06-30");
-  expect(narrow).toContain("Quarterly");
+  function FloatingPane() {
+    const [period, setPeriod] = useState(floatRange);
+    return (
+      <PaneInstanceProvider paneId="pane-float">
+        <Box flexDirection="column" width={60} height={2}>
+          <QueryBar
+            width={60}
+            filters={[
+              { id: "period", label: "Period", value: period, options: [{ value: "FY", label: "FY" }, { value: "QTR", label: "QTR" }], onChange: (next) => { floatRange = next; setPeriod(next); } },
+            ]}
+          />
+        </Box>
+      </PaneInstanceProvider>
+    );
+  }
+
+  function DialogLauncher() {
+    const dialog = useDialog();
+    openHostDialog = () => {
+      void dialog.alert({
+        content: ({ dismiss }) => (
+          <Button label="HostDialogConfirm" stopPropagation onPress={() => { dialogClicks.push("host-dialog"); dismiss(); }} />
+        ),
+      });
+    };
+    return null;
+  }
+
+  function WorkspaceHarness() {
+    const [overlayOpen, setOverlayOpen] = useState(false);
+    openOverlay = () => setOverlayOpen(true);
+    return (
+      <AppContext.Provider value={store}>
+        <TestDialogProvider>
+          <DialogLauncher />
+          <Box flexDirection="column" width={60} height={14}>
+            <PaneLeft />
+            <PaneChart />
+            <FloatingPane />
+            {overlayOpen ? (
+              <Box flexDirection="row" width={60} height={1}>
+                <Button label="DialogConfirm" stopPropagation onPress={() => { dialogClicks.push("overlay"); setOverlayOpen(false); }} />
+              </Box>
+            ) : null}
+          </Box>
+        </TestDialogProvider>
+      </AppContext.Provider>
+    );
+  }
+
+  const { root } = await tui.createRoot({ width: 60, height: 14 });
+  await act(async () => { root.render(<WorkspaceHarness />); });
+  await settleFrame(tui.setup(), 4);
+
+  const findCoords = (needle: string): [number, number] => {
+    const lines = tui.frame().split("\n");
+    for (let y = 0; y < lines.length; y += 1) {
+      const x = lines[y]!.indexOf(needle);
+      if (x !== -1) return [x + 1, y];
+    }
+    throw new Error(`Could not find "${needle}" in frame:\n${tui.frame()}`);
+  };
+
+  // 1. Keyboard input while pane-left is focused affects pane-left only, never unfocused pane-chart.
+  await tui.emitKeypress({ name: "right" });
+  await settleFrame(tui.setup(), 4);
+  expect(store.getState().focusedPaneId).toBe("pane-left");
+  expect(leftTabsPicked).toEqual(["l2"]);
+  expect(chartTabsPicked).toEqual([]);
+
+  // 2. First click on SelectButton ("Range 5Y") in unfocused pane-chart transitions real focus AND opens menu in one click.
+  const [rangeX, rangeY] = findCoords("Range");
+  await act(async () => { await tui.setup().mockMouse.click(rangeX, rangeY); });
+  await settleFrame(tui.setup(), 6);
+  expect(store.getState().focusedPaneId).toBe("pane-chart");
+  expect(tui.frame()).toContain("1Y");
+  await tui.emitKeypress({ name: "escape" });
+  await settleFrame(tui.setup(), 4);
+  expect(store.getState().focusedPaneId).toBe("pane-chart");
+
+  // 3. Return focus to pane-left; first click on Checkbox ("Extended") in pane-chart focuses pane-chart AND toggles in one click.
+  await act(async () => { store.dispatch({ type: "FOCUS_PANE", paneId: "pane-left" }); });
+  await settleFrame(tui.setup(), 4);
+  expect(store.getState().focusedPaneId).toBe("pane-left");
+  const [extX, extY] = findCoords("Extended");
+  await act(async () => { await tui.setup().mockMouse.click(extX, extY); });
+  await settleFrame(tui.setup(), 4);
+  expect(store.getState().focusedPaneId).toBe("pane-chart");
+  expect(toggled).toEqual([true]);
+
+  // 4. Return focus to pane-left; first click on Tabs ("Chart") in pane-chart focuses pane-chart AND switches tab in one click.
+  await act(async () => { store.dispatch({ type: "FOCUS_PANE", paneId: "pane-left" }); });
+  await settleFrame(tui.setup(), 4);
+  const [chartX, chartY] = findCoords("Chart");
+  await act(async () => { await tui.setup().mockMouse.click(chartX, chartY); });
+  await settleFrame(tui.setup(), 4);
+  expect(store.getState().focusedPaneId).toBe("pane-chart");
+  expect(chartTabsPicked).toEqual(["b"]);
+
+  // 5. Keyboard navigation now targets pane-chart (the newly focused pane) and leaves pane-left untouched.
+  leftTabsPicked.length = 0;
+  await tui.emitKeypress({ name: "left" });
+  await settleFrame(tui.setup(), 4);
+  expect(chartTabsPicked).toEqual(["b", "a"]);
+  expect(leftTabsPicked).toEqual([]);
+
+  // 6. Both a real dialog opened via useDialog() and an in-tree non-pane overlay button act without altering focusedPaneId.
+  await act(async () => { openHostDialog?.(); });
+  await settleFrame(tui.setup(), 6);
+  const [hostDlgX, hostDlgY] = findCoords("HostDialogConfirm");
+  await act(async () => { await tui.setup().mockMouse.click(hostDlgX, hostDlgY); });
+  await settleFrame(tui.setup(), 6);
+  expect(dialogClicks).toEqual(["host-dialog"]);
+  expect(store.getState().focusedPaneId).toBe("pane-chart");
+
+  await act(async () => { openOverlay?.(); });
+  await settleFrame(tui.setup(), 4);
+  const [dlgX, dlgY] = findCoords("DialogConfirm");
+  await act(async () => { await tui.setup().mockMouse.click(dlgX, dlgY); });
+  await settleFrame(tui.setup(), 4);
+  expect(dialogClicks).toEqual(["host-dialog", "overlay"]);
+  expect(store.getState().focusedPaneId).toBe("pane-chart");
+
+  // 7. First click on SelectButton inside an unfocused floating pane behind another floating pane focuses that floating pane,
+  //    raises its zIndex above the other floating pane, acts immediately, and leaves tiled panes unfocused on keyboard input.
+  const topFloatZ = store.getState().config.layout.floating.find((entry) => entry.instanceId === "pane-float-top")!.zIndex;
+  const [periodX, periodY] = findCoords("Period");
+  await act(async () => { await tui.setup().mockMouse.click(periodX, periodY); });
+  await settleFrame(tui.setup(), 6);
+  expect(store.getState().focusedPaneId).toBe("pane-float");
+  const raisedFloatZ = store.getState().config.layout.floating.find((entry) => entry.instanceId === "pane-float")!.zIndex;
+  expect(raisedFloatZ).toBeGreaterThan(topFloatZ);
+  expect(tui.frame()).toContain("QTR");
+  await tui.emitKeypress({ name: "escape" });
+  await settleFrame(tui.setup(), 4);
+  chartTabsPicked.length = 0;
+  leftTabsPicked.length = 0;
+  await tui.emitKeypress({ name: "right" });
+  await settleFrame(tui.setup(), 4);
+  expect(chartTabsPicked).toEqual([]);
+  expect(leftTabsPicked).toEqual([]);
+  expect(store.getState().focusedPaneId).toBe("pane-float");
 });

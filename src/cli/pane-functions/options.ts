@@ -1,12 +1,12 @@
 import type { HeadlessPaneDefinition, PaneDef, PaneTemplateCreateOptions, PaneTemplateDef } from "../../types/plugin";
 import { parseTickerListInput } from "../../tickers/list";
 import { normalizeTickerInput } from "../../tickers/search";
-import { resolveFinancialPeriodOption } from "../../plugins/builtin/ticker-detail/financials/model";
+import { resolveFinancialPeriodOption } from "../../plugins/builtin/equities/ticker-detail/financials/model";
 import {
   FINANCIAL_SECTIONS,
   RATIO_TAB_KEYS,
   resolveFinancialSectionKey,
-} from "../../plugins/builtin/ticker-detail/financials/ratios";
+} from "../../plugins/builtin/equities/ticker-detail/financials/ratios";
 import type { PaneRuntimeState } from "../../core/state/app/state";
 import type { NormalizedPaneFunctionOptions } from "./capabilities";
 import type { CliListing } from "../listing-arg";
@@ -90,13 +90,7 @@ export function cleanTickerInput(value: string): string {
   return value.trim().replace(/^\$/, "").toUpperCase();
 }
 
-/**
- * Whether a function's argument names the ticker its pane shows. Its report
- * says first: AUCT's `10Y` and IPO's `pending` are free text its own resolver
- * reads, never a symbol to look up. Without a report, a rendered pane whose
- * argument is an id it opens (the story pane's story id) says so, then the
- * shortcut.
- */
+/** Whether a function's argument names the ticker its pane shows. */
 export function argumentNamesTicker(
   template: Pick<PaneTemplateDef, "shortcut"> | undefined,
   headless: Pick<HeadlessPaneDefinition, "argument"> | undefined,
@@ -126,10 +120,7 @@ export type OptionValueWords = (key: string) => number;
 /** Words in the last value of a list (`TRY -20, EUR 5` ends with two); a decimal comma (`TRY -2,5`) separates nothing. */
 const lastValueWords = (value: string) => value.split(/(?<!\d),|,(?!\d)/).at(-1)!.trim().split(/\s+/).filter(Boolean).length;
 
-/**
- * What only `shot` draws: the capture's height, theme, text scale, watermark
- * and status line. `--width` is not one: on `fn` it is the CLI's table width.
- */
+/** What only `shot` draws: the capture's height, theme, text scale, watermark and status line. */
 const SHOT_ONLY_KEYS = new Set(["height", "theme", "scale", "watermark"]);
 
 export function parsePaneFunctionArgs(
@@ -406,19 +397,20 @@ export function optionPaneState(options: PaneOptionValues | NormalizedPaneFuncti
   if (activeTab) state.activeTabId = activeTab;
 
   const tab = optionString(options, "tab");
+  // `--tab income` names a statement; `--tab financials --statement income` names both, and the tab stands.
+  const tabStatement = normalizeFinancialSubTabOption(tab);
   const financialTab = normalizeFinancialSubTabOption(
     optionString(options, "statement")
-      ?? optionString(options, "financialStatement")
-      ?? tab,
-  );
-  if (financialTab) {
-    state.financialSubTab = financialTab;
-  } else if (tab) {
-    state.activeTabId = tab;
-  }
+      ?? optionString(options, "financialStatement"),
+  ) ?? tabStatement;
+  if (financialTab) state.financialSubTab = financialTab;
+  if (tab && !tabStatement) state.activeTabId = tab;
 
   const period = resolveFinancialPeriodOption(optionString(options, "period") ?? optionString(options, "financialPeriod"));
   if (period) state.financialPeriod = period;
+
+  // A statement or a period is the financials tab's: DES opens on it, not on the overview.
+  if ((financialTab || period) && !state.activeTabId) state.activeTabId = "financials";
 
   return state;
 }

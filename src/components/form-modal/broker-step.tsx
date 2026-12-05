@@ -11,10 +11,8 @@ import { isPlainKey } from "../../utils/keyboard";
 import type { FormStep, FormStepContext } from "./model";
 
 /**
- * Connecting a signed-in broker inside New Portfolio: the link and note the
- * connect dialog shows, in the form's own dialog. One step per attempt, so
- * the attempt after a new Gloom sign-in starts a controller of its own rather
- * than reading the refusal the last one ended on.
+ * Connecting a signed-in broker inside New Portfolio: the link and note the connect dialog shows, in
+ * the form's own dialog.
  */
 export function brokerConnectStep(
   broker: SignedInBroker,
@@ -43,7 +41,7 @@ function BrokerConnectStep({
   write: boolean;
   onOutcome: (outcome: "connected" | "signed-out") => void;
 }) {
-  const { snapshot, restart, finish } = useBrokerSignInAttempt(broker, write, onOutcome);
+  const { snapshot, restart, finish, submitAddress } = useBrokerSignInAttempt(broker, write, onOutcome);
 
   // Nothing to type into, so every key is the step's, but Esc: the host
   // takes that one and closes the form, which cancels the attempt.
@@ -59,5 +57,5 @@ function BrokerConnectStep({
     }
   }, { allowEditable: true });
 
-  return <BrokerConnectView broker={broker} snapshot={snapshot} height={bodyRows} width={contentWidth} />;
+  return <BrokerConnectView broker={broker} snapshot={snapshot} height={bodyRows} width={contentWidth} onPasteAddress={submitAddress} />;
 }

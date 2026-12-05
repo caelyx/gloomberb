@@ -24,6 +24,7 @@ import type { PaneDef, PinTickerOptions } from "../../types/plugin";
 import type { BrokerContractRef } from "../../types/instrument";
 import {
   resolveTickerOpenTarget,
+  savedListingRow,
   tickerOpenFailureMessage,
   type TickerOpenTarget,
 } from "../../tickers/open-target";
@@ -34,13 +35,13 @@ import {
   upsertTickerFromSearchResult,
 } from "../../tickers/search";
 import { offerTickerListings, publishTickerOpenTarget as publishOpenTarget } from "./ticker-open-target";
-import { parsePublicTickerKey, publicTickerKey } from "../../utils/exchanges";
-import { attentionActionForPane, captureAttentionAction } from "../../telemetry/attention-counts";
+import { parsePublicTickerKey } from "../../utils/exchanges";
 import { tickerHasListingSuffix } from "../../sources/listing-symbols";
 import { instrumentFromTicker } from "../../market-data/request-types";
 import { tickerInstrumentLabel } from "../../tickers/instrument-label";
 import { markTickerPaneOpening } from "../../state/opening-ticker-panes";
 import { stableStringify } from "../../utils/hash";
+import { errorMessage } from "../../utils/errors";
 
 type LayoutHistoryEntry = AppState["layoutHistory"][number];
 
@@ -163,10 +164,12 @@ export function useAppTickerOpenRuntime({
     rawSymbol: string,
     publicOnly = false,
     canPresentFeedback: () => boolean = () => true,
+    /** The venue of the listing the caller shows under the symbol (`PinTickerOptions.exchange`). */
+    exchange?: string,
   ): Promise<TickerOpenTarget | null> => {
     try {
       const target = await resolveTickerOpenTarget({
-        query: rawSymbol, publicOnly,
+        query: rawSymbol, publicOnly, exchange,
         tickers: stateRef.current.tickers,
         dataProvider,
         tickerRepository,
@@ -178,7 +181,7 @@ export function useAppTickerOpenRuntime({
     } catch (err) {
       if (!canPresentFeedback()) return null;
       offerTickerListings(err, rawSymbol, dispatch);
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       pluginRegistry.notify({ body: `Failed to open ${rawSymbol}: ${message}`, type: "error" });
       return null;
     }
@@ -308,7 +311,8 @@ export function useAppTickerOpenRuntime({
     if (paneType !== TICKER_RESEARCH_PANE_ID || !paneDef || !symbol || options?.instrument || options?.reusePaneId) return null;
     const state = stateRef.current;
     const layout = state.config.layout;
-    if (savedTickerForQuery(rawSymbol, state.tickers)) return null;
+    if (savedTickerForQuery(rawSymbol, state.tickers)
+      || (options?.exchange !== undefined && savedListingRow(rawSymbol, options.exchange, state.tickers))) return null;
     if (!options?.forceNewPane && layout.instances.some((instance) => instance.paneId === paneType
       && instance.binding?.kind === "fixed" && instance.binding.symbol === symbol && isPaneInLayout(layout, instance.instanceId))) return null;
     const binding: PaneBinding = {
@@ -405,7 +409,6 @@ export function useAppTickerOpenRuntime({
   const openPinnedTicker = useCallback(async (rawSymbol: string, options?: PinTickerOptions) => {
     // Before resolving, so a refused open adds no ticker either.
     if (refuseWhileOwnerOff(rawSymbol, options, () => { void openPinnedTicker(rawSymbol, options); })) return;
-    const recordAttention = captureAttentionAction();
     let selected = options?.instrument !== undefined && (options.instrument || options.listing)
       ? { ticker: await tickerRepository.loadTicker(rawSymbol), created: false } : null;
     // A listing the caller chose, such as one contract of an options chain,
@@ -428,14 +431,14 @@ export function useAppTickerOpenRuntime({
       // The pane of a ticker found over the network shows now, not once the lookup answers.
       const ahead = openPaneAhead(rawSymbol, options);
       if (!ahead) {
-        target = await resolveOpenTickerTarget(rawSymbol, options?.instrument === null);
+        target = await resolveOpenTickerTarget(rawSymbol, options?.instrument === null, undefined, options?.exchange);
         if (target) placePinnedTickerTarget(target, options, rawSymbol);
       } else {
         // Cleared once it settles, so no frame between says no ticker is selected.
         try {
           // A failure, or the choice of listings, is said only while the pane still waits: one closed was given up.
           target = await resolveOpenTickerTarget(rawSymbol, options?.instrument === null,
-            () => isPaneAheadInPlace(stateRef.current.config.layout, ahead));
+            () => isPaneAheadInPlace(stateRef.current.config.layout, ahead), options?.exchange);
           placed = settlePaneAhead(ahead, target, options, rawSymbol);
         } finally {
           ahead.stopOpening();
@@ -443,10 +446,6 @@ export function useAppTickerOpenRuntime({
       }
     }
     if (!target || !placed) return;
-    const action = attentionActionForPane(options?.paneType ?? TICKER_RESEARCH_PANE_ID);
-    if (action && pluginRegistry.panes.has(options?.paneType ?? TICKER_RESEARCH_PANE_ID)) {
-      recordAttention(publicTickerKey(target.symbol, target.listing?.exchange ?? target.ticker.metadata.exchange), action);
-    }
   }, [openPaneAhead, placePinnedTickerTarget, pluginRegistry, refuseWhileOwnerOff, resolveOpenTickerTarget, settlePaneAhead, stateRef, tickerRepository]);
 
   return {

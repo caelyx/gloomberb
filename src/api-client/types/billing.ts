@@ -1,36 +1,3 @@
-export interface BuildoutAccountResponse {
-  user: {
-    id: string;
-    email: string;
-    emailVerified: boolean;
-  };
-  subscription: {
-    product: "buildout";
-    plan: "free" | "pro";
-    active: boolean;
-    billingInterval: "month" | "year" | null;
-    stripeSubscriptionId: string | null;
-    stripeSubscriptionStatus: string | null;
-  };
-  prices: {
-    monthly: {
-      priceId: string;
-      amountUsd: number;
-      interval: "month";
-    };
-    yearly: {
-      priceId: string;
-      amountUsd: number;
-      interval: "year";
-    };
-  };
-}
-
-export interface BuildoutTokenResponse {
-  token: string;
-  expiresAt: string;
-}
-
 interface CloudPricingTier {
   /** Charged amount, in integer cents. */
   amount: number;
@@ -41,14 +8,22 @@ export interface CloudAccountPlan {
   /** The account's own Cloud subscription; Pro through a team is never here. */
   subscription?: {
     status: string | null;
+    /** The plan the subscription is on. Older servers leave it out. */
+    plan?: "free" | "plus" | "pro";
     /** Paid or trialing now. */
     active?: boolean;
+    /** The interval it bills on; null without a subscription. */
+    billingInterval?: "month" | "year" | null;
+    /** What the subscription's own price bills each interval, in dollars before any discount; null without a subscription. */
+    amountUsd?: number | null;
     /** ISO end of the period paid for: the renewal, or the end once cancelled. */
     currentPeriodEnd?: string | null;
     /** A cancel is scheduled for the period end. */
     cancelAtPeriodEnd?: boolean;
   };
   effectivePlan?: "free" | "pro";
+  /** The plan in force right now. Older servers leave it out. */
+  tier?: "free" | "plus" | "pro";
   /** Whether a checkout started now comes with the free trial attached. */
   trialAvailable?: boolean;
   /** The last charge failed; checkout opens the unpaid invoice instead. */
@@ -56,9 +31,8 @@ export interface CloudAccountPlan {
   /** The team whose plan gives this account Pro, when its own plan does not. */
   proTeam?: { id: string; name: string } | null;
   /**
-   * ISO time the account first paid for Pro, while its own subscription is
-   * paid; null on a trial, through a team, or when unknown. Older servers
-   * leave it out.
+   * ISO time the account first paid for Pro, while its own subscription is paid; null on a trial,
+   * through a team, or when unknown.
    */
   firstChargeAt?: string | null;
 }
@@ -78,6 +52,8 @@ export interface CloudRetentionOfferAnswer {
   offer: CloudRetentionOffer | null;
   extendedTrialEndsAt: string | null;
   keptPrice: CloudKeptPrice | null;
+  /** Plus at this price instead of leaving, for a Pro subscription. Older servers leave it out. */
+  plusOffer?: { amount: number; interval: "month" | "year" } | null;
 }
 
 /** Moving a monthly Pro subscription to yearly billing, in integer cents. */
@@ -128,9 +104,15 @@ export type CloudYearlyResult =
 export interface CloudPricing {
   currency: "usd";
   trialDays: number;
+  /** Pro. */
   monthly: CloudPricingTier;
   yearly: CloudPricingTier;
+  /** Plus, from servers that sell it. */
+  plus?: { monthly: CloudPricingTier; yearly: CloudPricingTier };
 }
+
+/** A plan an account can pay for. */
+export type PaidCloudPlan = "plus" | "pro";
 
 /** Why someone cancelled, as gloom.sh's cancel window and the cancel endpoint name it. */
 export type CloudCancelReason = "bugs" | "missing_feature" | "too_expensive" | "not_using" | "temporary" | "other";

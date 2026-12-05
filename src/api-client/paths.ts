@@ -1,14 +1,10 @@
 import type {
   CloudSearchDocType,
   CloudSearchSort,
-  CloudTweetQueryType,
 } from "./types";
-import { isUsListingExchange, normalizeSymbol, parsePublicTickerKey, publicTickerKey } from "../utils/exchanges";
+import { isUsListingExchange, normalizeSymbol, parsePublicTickerKey } from "../utils/exchanges";
 import { nonUsSecListingVenue } from "../utils/sec";
 import type { HistoryRetention } from "../sources/history-retention";
-import type { CloudBeneficialOwnersParams } from "./beneficial-owners";
-import type { CloudInsiderSignalsParams } from "./insider-signals";
-import type { RevenueBreakdownView } from "./revenue-breakdown";
 
 export type CloudHistoryParams = {
   interval?: string;
@@ -39,25 +35,6 @@ export type CloudCdsHistoryParams = {
   /** Company name; the backend matches it to one reference entity. */
   issuer: string;
   days?: number;
-};
-
-type CloudCongressChamber = "all" | "house" | "senate";
-
-export type CloudCongressHouseParams = {
-  /** Which feed to read; House when omitted. */
-  chamber?: CloudCongressChamber;
-  year?: number;
-  limit?: number;
-  offset?: number;
-  filingLimit?: number;
-  filingOffset?: number;
-  member?: string;
-  ticker?: string;
-  refresh?: boolean;
-  side?: "BUY" | "SELL" | "EXCHANGE" | "OTHER";
-  owner?: "self" | "spouse" | "joint" | "dependent" | "other";
-  assetType?: "stock" | "option" | "other";
-  minAmount?: number;
 };
 
 /** The listing an issuer lookup is for, so a listing abroad never reads a US namesake. */
@@ -99,22 +76,6 @@ export type CloudNewsParams = {
   cursor?: string;
 };
 
-export type CloudTickerTweetsParams = {
-  ticker: string;
-  limit?: number;
-  offset?: number;
-  hours?: number;
-  includeReplies?: boolean;
-};
-
-export type CloudTweetSearchParams = {
-  query: string;
-  queryType?: CloudTweetQueryType;
-  limit?: number;
-  offset?: number;
-  hours?: number;
-};
-
 const LOGO_SYMBOL_RE = /^[A-Z0-9][A-Z0-9._^:-]{0,23}$/;
 const CRYPTO_QUOTE = /[-/](USD|USDT|USDC|EUR|GBP|BTC)$/;
 
@@ -139,117 +100,40 @@ export function cloudLogoPath(
   return `/cloud/logos/${kind}/${encodeURIComponent(normalized)}`;
 }
 
-function appendQuery(path: string, search: URLSearchParams): string {
-  const query = search.toString();
-  return `${path}${query ? `?${query}` : ""}`;
-}
+export type QueryParamValue = string | number | boolean | readonly (string | number)[] | null | undefined;
 
-/**
- * `deep`: the search waits for a venue's own site (the CLI's), which a search
- * box's keystroke gives about a second.
- */
-export function cloudMarketSearchPath(query: string, limit: number, deep = false): string {
-  return appendQuery(
-    "/market/search",
-    new URLSearchParams({
-      q: query,
-      limit: String(limit),
-      ...(deep ? { deep: "1" } : {}),
-    }),
-  );
-}
-
-export function cloudMarketSymbolPath(
+/** Appends defined, non-null entries to `path` as `?a=1&b=2`; omits `?` when empty. Non-empty arrays join with `,`. */
+export function queryPath(
   path: string,
-  symbol: string,
-  exchange?: string,
-): string {
-  const search = new URLSearchParams({ symbol });
-  if (exchange) search.set("exchange", exchange);
-  return appendQuery(path, search);
-}
-
-export function cloudOptionsChainPath(
-  symbol: string,
-  exchange?: string,
-  expirationDate?: number,
-  /** The contracts adjusted for a corporate action, in place of the standard ones. */
-  adjusted = false,
-): string {
-  const search = new URLSearchParams({ symbol });
-  if (exchange) search.set("exchange", exchange);
-  if (expirationDate != null)
-    search.set("expirationDate", String(expirationDate));
-  if (adjusted) search.set("adjusted", "1");
-  return appendQuery("/market/options", search);
-}
-
-export function cloudHistoryPath(
-  symbol: string,
-  exchange: string,
-  params: CloudHistoryParams = {},
-): string {
-  const search = new URLSearchParams({ symbol, exchange });
-  if (params.interval) search.set("interval", params.interval);
-  if (params.outputsize != null)
-    search.set("outputsize", String(params.outputsize));
-  if (params.startDate) search.set("startDate", params.startDate);
-  if (params.endDate) search.set("endDate", params.endDate);
-  if (params.rangeKey) search.set("rangeKey", params.rangeKey);
-  if (params.historyRecovery) search.set("historyRecovery", JSON.stringify(params.historyRecovery));
-  if (params.session) search.set("session", params.session);
-  return appendQuery("/market/history", search);
-}
-
-export function cloudShillerPath(): string {
-  return "/cloud/econ/shiller";
-}
-
-export function cloudExchangeRatePath(fromCurrency: string): string {
-  return appendQuery(
-    "/market/exchange-rate",
-    new URLSearchParams({ fromCurrency }),
-  );
-}
-
-export function cloudFredSeriesPath(
-  seriesId: string,
-  params: CloudFredSeriesParams = {},
+  params: Record<string, QueryParamValue> | object,
+  options?: { skipEmpty?: boolean },
 ): string {
   const search = new URLSearchParams();
-  if (params.startDate) search.set("startDate", params.startDate);
-  if (params.endDate) search.set("endDate", params.endDate);
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.sortOrder) search.set("sortOrder", params.sortOrder);
-  return appendQuery(
-    `/cloud/econ/series/${encodeURIComponent(seriesId)}`,
-    search,
-  );
-}
-
-export function cloudCdsPath(params: CloudCdsParams = {}): string {
-  const search = new URLSearchParams();
-  const issuer = params.issuer?.trim();
-  if (issuer) search.set("issuer", issuer);
-  if (params.days != null) search.set("days", String(params.days));
-  if (params.limit != null) search.set("limit", String(params.limit));
-  return appendQuery("/cloud/credit/cds", search);
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null) continue;
+    if (Array.isArray(value)) {
+      if (value.length > 0) search.set(key, value.join(","));
+      continue;
+    }
+    if (options?.skipEmpty && value === "") continue;
+    search.set(key, String(value));
+  }
+  const query = search.toString();
+  return query ? `${path}?${query}` : path;
 }
 
 export function cloudCdsHistoryPath(params: CloudCdsHistoryParams): string {
-  const search = new URLSearchParams({ issuer: params.issuer.trim() });
-  if (params.days != null) search.set("days", String(params.days));
-  return appendQuery("/cloud/credit/cds/history", search);
+  // `upfrontDays`: the days of a line quoted upfront that only points read, with no spread, are sent too.
+  return queryPath("/cloud/credit/cds/history", { issuer: params.issuer.trim(), days: params.days, upfrontDays: 1 });
 }
 
-/** `/cloud/credit/cdx` or `/cloud/credit/sovr`. */
-export function cloudCreditBoardPath(board: "cdx" | "sovr", params: { days?: number } = {}): string {
-  const search = new URLSearchParams();
-  if (params.days != null) search.set("days", String(params.days));
-  return appendQuery(`/cloud/credit/${board}`, search);
+/** Every issuer's latest 5Y level, each the last day its history reads, a day only points read included. */
+export function cloudCdsLevelsPath(): string {
+  return queryPath("/cloud/credit/cds/levels", { upfrontDays: 1 });
 }
 
 export type CloudSecFilingsParams = {
+  proceedsSince?: string;
   ticker: string;
   /** The listing's venue. Sent only for a venue outside the US, with `name`. */
   exchange?: string;
@@ -259,6 +143,8 @@ export type CloudSecFilingsParams = {
   offset?: number;
   /** Only these forms, each with its amendment (`8-K` is also `8-K/A`). A server that predates the filter sends every form. */
   forms?: readonly string[];
+  /** Also the newest filing day of each form the whole list holds (`newestByForm`), whatever the page's forms. */
+  newestByForm?: boolean;
 };
 
 export type CloudSecFilingParams = {
@@ -270,37 +156,10 @@ export type CloudSecFilingParams = {
   filingUrl?: string;
 };
 
-export function cloudCongressHousePath(
-  params: CloudCongressHouseParams = {},
-): string {
-  const search = new URLSearchParams();
-  if (params.year != null) search.set("year", String(params.year));
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset != null) search.set("offset", String(params.offset));
-  if (params.filingLimit != null)
-    search.set("filingLimit", String(params.filingLimit));
-  if (params.filingOffset != null)
-    search.set("filingOffset", String(params.filingOffset));
-  if (params.member) search.set("member", params.member);
-  if (params.ticker) search.set("ticker", params.ticker);
-  if (params.side) search.set("side", params.side);
-  if (params.owner) search.set("owner", params.owner);
-  if (params.assetType) search.set("assetType", params.assetType);
-  if (params.minAmount != null) search.set("minAmount", String(params.minAmount));
-  if (params.refresh != null) search.set("refresh", String(params.refresh));
-  return appendQuery(`/cloud/congress/${params.chamber ?? "house"}`, search);
-}
-
 /** Issuer endpoints accept US ticker symbols, not the pane's listing key. */
 export function normalizeIssuerResearchTicker(ticker: string): string {
   const parsed = parsePublicTickerKey(ticker);
   return isUsListingExchange(parsed.exchange) ? parsed.symbol : normalizeSymbol(ticker);
-}
-
-export function cloudJobsPath(ticker: string, name?: string | null): string {
-  const search = new URLSearchParams();
-  if (name) search.set("name", name);
-  return appendQuery(`/cloud/jobs/${encodeURIComponent(normalizeIssuerResearchTicker(ticker))}`, search);
 }
 
 export interface CloudJobsPostingsParams {
@@ -309,31 +168,6 @@ export interface CloudJobsPostingsParams {
   limit?: number;
   offset?: number;
   includeClosed?: boolean;
-}
-
-export function cloudJobsPostingsPath(ticker: string, params: CloudJobsPostingsParams = {}): string {
-  const search = new URLSearchParams();
-  if (params.function) search.set("function", params.function);
-  if (params.q) search.set("q", params.q);
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset != null) search.set("offset", String(params.offset));
-  if (params.includeClosed) search.set("includeClosed", "true");
-  return appendQuery(`/cloud/jobs/${encodeURIComponent(normalizeIssuerResearchTicker(ticker))}/postings`, search);
-}
-
-/** One posting of a company, by the database id the jobs list carries or the careers system's own id HIRE's evidence carries. */
-export function cloudJobsPostingPath(ticker: string, posting: { id: number } | { externalId: string }): string {
-  const search = new URLSearchParams();
-  if ("id" in posting) search.set("id", String(posting.id));
-  else search.set("externalId", posting.externalId);
-  return appendQuery(`/cloud/jobs/${encodeURIComponent(normalizeIssuerResearchTicker(ticker))}/posting`, search);
-}
-
-export function cloudJobsMoversPath(limit?: number, offset?: number): string {
-  const search = new URLSearchParams();
-  if (limit != null) search.set("limit", String(limit));
-  if (offset) search.set("offset", String(offset));
-  return appendQuery("/cloud/jobs", search);
 }
 
 /** A listing outside the US, as an issuer lookup names it: its bare symbol, venue and company. */
@@ -355,40 +189,9 @@ export function listingAbroad(ticker: string, exchange?: string, name?: string |
   return { symbol: parsePublicTickerKey(ticker).symbol, exchange: venue, ...(company ? { name: company } : {}) };
 }
 
-/** Sets a listing abroad's venue and company on an issuer lookup. */
-function setListingAbroad(search: URLSearchParams, listing: ListingAbroad | null): void {
-  if (!listing) return;
-  search.set("exchange", listing.exchange);
-  if (listing.name) search.set("name", listing.name);
-}
-
-/** A US listing or a bare symbol looks up its US ticker as before; a listing abroad names its venue and company. */
-export function cloudEarningsCallsPath(
-  params: CloudEarningsCallsParams = {},
-): string {
-  const search = new URLSearchParams();
-  if (params.ticker) {
-    const abroad = listingAbroad(params.ticker, params.exchange, params.name);
-    search.set("ticker", abroad?.symbol ?? normalizeIssuerResearchTicker(params.ticker));
-    setListingAbroad(search, abroad);
-  }
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset != null) search.set("offset", String(params.offset));
-  if (params.includePending) search.set("includePending", "true");
-  if (params.upcoming) {
-    search.set("upcoming", "true");
-    search.set("from", params.upcoming.from);
-    search.set("to", params.upcoming.to);
-  }
-  return appendQuery("/cloud/transcripts", search);
-}
-
-export function cloudEarningsTranscriptPath(id: string): string {
-  return `/cloud/transcripts/${encodeURIComponent(id)}`;
-}
-
-export function cloudEarningsCallAudioPath(id: string): string {
-  return `${cloudEarningsTranscriptPath(id)}/audio`;
+/** Query entries for a listing abroad (empty for a US listing). */
+export function listingAbroadParams(listing: ListingAbroad | null): Record<string, QueryParamValue> {
+  return listing ? { exchange: listing.exchange, name: listing.name } : {};
 }
 
 /**
@@ -396,149 +199,23 @@ export function cloudEarningsCallAudioPath(id: string): string {
  * and sends nothing else; a listing abroad sends its bare symbol with its
  * venue and company (listingAbroad).
  */
-function issuerPath(base: string, ticker: string, listing: IssuerListingParams = {}, suffix = ""): string {
+export function issuerPath(base: string, ticker: string, listing: IssuerListingParams = {}, suffix = "", extra?: Record<string, QueryParamValue>): string {
   const abroad = listingAbroad(ticker, listing.exchange, listing.name);
-  const search = new URLSearchParams();
-  setListingAbroad(search, abroad);
-  return appendQuery(`${base}/${encodeURIComponent(abroad?.symbol ?? normalizeIssuerResearchTicker(ticker))}${suffix}`, search);
-}
-
-/**
- * RISK, EXEC and EK are Pro: these reads need a verified Pro account. The same
- * risk factors and pay are open under /public for the gloom.sh pages.
- */
-export function cloudProxyStatementsPath(ticker: string, listing?: IssuerListingParams): string {
-  return issuerPath("/cloud/proxies", ticker, listing);
-}
-
-export function cloudFilingEventsPath(ticker: string, limit?: number, listing: IssuerListingParams = {}): string {
-  const abroad = listingAbroad(ticker, listing.exchange, listing.name);
-  const search = new URLSearchParams();
-  setListingAbroad(search, abroad);
-  if (limit != null) search.set("limit", String(limit));
-  return appendQuery(`/cloud/events/${encodeURIComponent(abroad?.symbol ?? normalizeIssuerResearchTicker(ticker))}`, search);
-}
-
-export function cloudRiskReportsPath(ticker: string, listing?: IssuerListingParams): string {
-  return issuerPath("/cloud/risks", ticker, listing);
-}
-
-export function cloudRiskReportPath(ticker: string, year: number, listing?: IssuerListingParams): string {
-  return issuerPath("/cloud/risks", ticker, listing, `/${year}`);
-}
-
-export function cloudProxyStatementPath(ticker: string, year: number, listing?: IssuerListingParams): string {
-  return issuerPath("/cloud/proxies", ticker, listing, `/${year}`);
+  return queryPath(
+    `${base}/${encodeURIComponent(abroad?.symbol ?? normalizeIssuerResearchTicker(ticker))}${suffix}`,
+    { ...listingAbroadParams(abroad), ...extra },
+  );
 }
 
 /**
  * The maturity schedule; a US symbol goes as given, as it always has.
- * `version=2` asks for schedules in a filing's own bands too, which servers
- * before them ignore.
+ * `version=3` asks for schedules in a filing's own bands too, and for the
+ * schedules a newer debt-free 10-K superseded under history; servers before
+ * it answer version 2 or 1.
  */
 export function cloudDebtMaturitiesPath(symbol: string, listing: IssuerListingParams = {}): string {
   const abroad = listingAbroad(symbol, listing.exchange, listing.name);
-  const search = new URLSearchParams({ symbol: abroad?.symbol ?? symbol });
-  setListingAbroad(search, abroad);
-  search.set("version", "2");
-  return appendQuery("/cloud/debt-maturities", search);
-}
-
-export function cloudRevenueBreakdownPath(symbol: string, view?: RevenueBreakdownView, listing: IssuerListingParams = {}): string {
-  const abroad = listingAbroad(symbol, listing.exchange, listing.name);
-  const search = new URLSearchParams({ symbol: abroad?.symbol ?? symbol });
-  setListingAbroad(search, abroad);
-  if (view) search.set("view", view);
-  return appendQuery("/cloud/revenue-breakdown", search);
-}
-
-/**
- * A US listing, or a symbol with no venue, looks up its US ticker as before.
- * A listing elsewhere sends its bare symbol with the venue and company name:
- * its symbol can be another company's US ticker.
- */
-export function cloudSecFilingsPath(params: CloudSecFilingsParams): string {
-  const abroad = listingAbroad(params.ticker, params.exchange, params.name);
-  const search = new URLSearchParams({
-    ticker: abroad?.symbol ?? normalizeIssuerResearchTicker(params.ticker),
-  });
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset != null) search.set("offset", String(params.offset));
-  if (params.forms?.length) search.set("form", params.forms.join(","));
-  setListingAbroad(search, abroad);
-  return appendQuery("/cloud/sec/filings", search);
-}
-
-/** A US-listed company's bank figures: SEC deposits and its lead bank's FDIC call report. */
-export function cloudBankFiguresPath(symbol: string): string {
-  return appendQuery("/cloud/bank-figures", new URLSearchParams({ symbol }));
-}
-
-/** Schedule 13D and 13G reports about the issuer behind `ticker`. */
-export function cloudSecBeneficialOwnersPath(params: CloudBeneficialOwnersParams): string {
-  const abroad = listingAbroad(params.ticker, params.exchange, params.name);
-  const search = new URLSearchParams({ ticker: abroad?.symbol ?? normalizeIssuerResearchTicker(params.ticker) });
-  setListingAbroad(search, abroad);
-  if (params.form) search.set("form", params.form);
-  if (params.history) search.set("history", "1");
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset != null) search.set("offset", String(params.offset));
-  return appendQuery("/cloud/sec/beneficial-owners", search);
-}
-
-/** Companies ranked by recent open-market insider buying or selling. Defaults are left out of the query. */
-export function cloudSecInsiderSignalsPath(params: CloudInsiderSignalsParams = {}): string {
-  const search = new URLSearchParams();
-  if (params.side === "sell") search.set("side", "sell");
-  if (params.window != null) search.set("window", String(params.window));
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.role && params.role !== "all") search.set("role", params.role);
-  if (params.minValue) search.set("minValue", String(params.minValue));
-  if (params.cluster) search.set("cluster", "true");
-  if (params.position) search.set("position", params.position);
-  if (params.cap) search.set("cap", params.cap);
-  if (params.ticker) search.set("ticker", params.ticker);
-  return appendQuery("/cloud/sec/insider-signals", search);
-}
-
-export function cloudSecFilingDocumentsPath(
-  params: CloudSecFilingParams,
-): string {
-  const search = new URLSearchParams();
-  if (params.cik) search.set("cik", params.cik);
-  if (params.accession) search.set("accession", params.accession);
-  if (params.form) search.set("form", params.form);
-  if (params.primaryDocument)
-    search.set("primaryDocument", params.primaryDocument);
-  if (params.filingUrl) search.set("filingUrl", params.filingUrl);
-  return appendQuery("/cloud/sec/filing/documents", search);
-}
-
-export function cloudSecFilingContentPath(
-  params: CloudSecFilingParams,
-): string {
-  const search = new URLSearchParams();
-  if (params.cik) search.set("cik", params.cik);
-  if (params.accession) search.set("accession", params.accession);
-  if (params.form) search.set("form", params.form);
-  if (params.primaryDocument)
-    search.set("primaryDocument", params.primaryDocument);
-  if (params.primaryDocumentUrl)
-    search.set("primaryDocumentUrl", params.primaryDocumentUrl);
-  if (params.filingUrl) search.set("filingUrl", params.filingUrl);
-  return appendQuery("/cloud/sec/filing/content", search);
-}
-
-export function cloudSec13FPath(
-  path: string,
-  params: Record<string, string | number | undefined> = {},
-): string {
-  const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined) search.set(key, String(value));
-  }
-  const normalized = path.startsWith("/") ? path.slice(1) : path;
-  return appendQuery(`/cloud/sec/13f/${normalized}`, search);
+  return queryPath("/cloud/debt-maturities", { symbol: abroad?.symbol ?? symbol, ...listingAbroadParams(abroad), version: "3" });
 }
 
 export type CloudSearchParams = {
@@ -557,114 +234,3 @@ export type CloudSearchParams = {
   /** One row per source document instead of one per matching chunk. */
   distinct?: boolean;
 };
-
-function csvParam(values: readonly string[] | undefined): string | null {
-  if (!values) return null;
-  const cleaned = values
-    .map((value) => value.trim())
-    .filter((value) => value.length > 0);
-  return cleaned.length > 0 ? cleaned.join(",") : null;
-}
-
-export function cloudSearchPath(params: CloudSearchParams): string {
-  const search = new URLSearchParams({ q: params.query.trim() });
-  const tickers = csvParam(params.tickers?.map(normalizeSymbol));
-  if (tickers) search.set("tickers", tickers);
-  const docTypes = csvParam(params.docTypes);
-  if (docTypes) search.set("docTypes", docTypes);
-  const sources = csvParam(params.sources);
-  if (sources) search.set("sources", sources);
-  if (params.from) search.set("from", params.from);
-  if (params.to) search.set("to", params.to);
-  if (params.sort) search.set("sort", params.sort);
-  if (params.limit != null) search.set("limit", String(params.limit));
-  // Offset 0 is the default page, so sending it only lengthens the cache key.
-  if (params.offset) search.set("offset", String(params.offset));
-  // Counting is the server default, so only opting out is worth a parameter.
-  if (params.count === false) search.set("count", "false");
-  if (params.distinct) search.set("distinct", "true");
-  return appendQuery("/cloud/search", search);
-}
-
-export function cloudSearchDocumentPath(
-  docType: CloudSearchDocType,
-  sourceId: string,
-): string {
-  return `/cloud/search/documents/${encodeURIComponent(docType)}/${encodeURIComponent(sourceId)}`;
-}
-
-export function cloudSavedSearchesPath(): string {
-  return "/cloud/search/saved";
-}
-
-export function cloudSavedSearchPath(id: string): string {
-  return `/cloud/search/saved/${encodeURIComponent(id)}`;
-}
-
-export function cloudNewsPath(params: CloudNewsParams = {}): string {
-  const search = new URLSearchParams();
-  if (params.feed) search.set("feed", params.feed);
-  if (params.ticker) {
-    const tickerFilter = params.exchange
-      ? publicTickerKey(params.ticker, params.exchange)
-      : normalizeSymbol(params.ticker);
-    search.set("tickers", tickerFilter);
-  }
-  if (params.tickerTier) search.set("tickerTier", params.tickerTier);
-  if (params.tickerRelations?.length)
-    search.set("tickerRelations", params.tickerRelations.join(","));
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.topics?.length) search.set("topics", params.topics.join(","));
-  if (params.categories?.length)
-    search.set("categories", params.categories.join(","));
-  if (params.sectors?.length) search.set("sectors", params.sectors.join(","));
-  if (params.sources?.length) search.set("sources", params.sources.join(","));
-  if (params.excludeSources?.length)
-    search.set("excludeSources", params.excludeSources.join(","));
-  if (params.sentiment) search.set("sentiment", params.sentiment);
-  if (params.minImportance != null)
-    search.set("minImportance", String(params.minImportance));
-  if (params.minUrgency != null)
-    search.set("minUrgency", String(params.minUrgency));
-  if (params.breaking != null) search.set("breaking", String(params.breaking));
-  if (params.since) search.set("since", params.since.toISOString());
-  if (params.until) search.set("until", params.until.toISOString());
-  if (params.cursor) search.set("cursor", params.cursor);
-  return appendQuery("/news", search);
-}
-
-/** Stories whose headline, summary or publisher matches the text, best match first; the service takes at most 100. */
-/** `topics` are NI codes the stories must carry: `query=gold&topics=metals` is gold's market news. */
-/**
- * `closest`: when no story has every word, the stories with the most of them, marked `match: "closest"`.
- * `tickers`: only the stories filed under them (`HAWK:NYSE`).
- */
-export function cloudNewsSearchPath(
-  query: string, limit?: number, topics?: readonly string[], options: { closest?: boolean; tickers?: readonly string[] } = {},
-): string {
-  const search = new URLSearchParams({ query });
-  if (limit != null) search.set("limit", String(limit));
-  if (topics?.length) search.set("topics", topics.join(","));
-  if (options.tickers?.length) search.set("tickers", options.tickers.join(","));
-  if (options.closest) search.set("closest", "1");
-  return appendQuery("/news/search", search);
-}
-
-export function cloudTickerTweetsPath(params: CloudTickerTweetsParams): string {
-  const search = new URLSearchParams({ ticker: params.ticker });
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset) search.set("offset", String(params.offset));
-  if (params.hours != null) search.set("hours", String(params.hours));
-  if (params.includeReplies != null)
-    search.set("includeReplies", String(params.includeReplies));
-  return appendQuery("/news/tweets", search);
-}
-
-export function cloudTweetSearchPath(params: CloudTweetSearchParams): string {
-  const search = new URLSearchParams({ query: params.query });
-  if (params.queryType) search.set("queryType", params.queryType);
-  if (params.limit != null) search.set("limit", String(params.limit));
-  if (params.offset) search.set("offset", String(params.offset));
-  if (params.hours != null) search.set("hours", String(params.hours));
-  return appendQuery("/news/tweets/search", search);
-}

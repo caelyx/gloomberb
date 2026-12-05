@@ -7,11 +7,11 @@ export interface CloudEarningsCallPayload {
   fiscalYear: number | null;
   fiscalQuarter: number | null;
   /**
-   * 1 for a half year's results ("H1 2026", a Hong Kong interim results
-   * briefing), stored with no quarter as a year's results are. Absent for any
-   * other call, and from a server that predates it.
+   * 1 for a half year's results ("H1 2026", a Hong Kong interim results briefing), stored with no
+   * quarter as a year's results are.
    */
   fiscalHalf?: number;
+  fiscalFullYear?: true;
   callAt: string | null;
   status: string;
   durationSeconds: number | null;
@@ -20,10 +20,7 @@ export interface CloudEarningsCallPayload {
   sentiment: number | null;
   /** The replay or event page the transcript came from. */
   webcastUrl?: string | null;
-  /**
-   * Whether `callAt` is the call's start or its day alone (00:00 UTC of that
-   * New York day). Absent from a server that predates it.
-   */
+  /** Whether `callAt` is the call's start or its day alone (00:00 UTC of that New York day). */
   callTimeKnown?: boolean;
   /**
    * "other" for an event that is not an earnings call (a deal call, a
@@ -84,10 +81,8 @@ interface CloudProxyStatementSummaryPayload {
 
 export interface CloudProxyStatementPayload extends CloudProxyStatementSummaryPayload {
   /**
-   * `preview` for an account without Pro: each executive's total pay from
-   * the latest proxy, with the breakdown, the year before, the pay ratio,
-   * say-on-pay, highlights, key figures and other years null or empty.
-   * Absent on Pro's full statement.
+   * `preview` for an account without Pro: each executive's total pay from the latest proxy, with the
+   * breakdown, the year before, the pay ratio, say-on-pay, highlights, key figures and other years null or empty.
    */
   access?: "preview";
   docUrl: string;
@@ -135,11 +130,7 @@ interface CloudRiskReportSummaryPayload {
   removedCount: number | null;
   rewordedCount: number | null;
   overview: string | null;
-  /**
-   * The 10-K lists no risk factors (a smaller reporting company need not):
-   * no risks, and `overview` says so. Older servers leave it out and send a
-   * risk count of 0.
-   */
+  /** The 10-K lists no risk factors (a smaller reporting company need not): no risks, and `overview` says so. */
   listsNoRiskFactors?: boolean;
 }
 
@@ -261,6 +252,7 @@ export interface CloudEarningsTranscriptPayload {
   fiscalQuarter: number | null;
   /** 1 for a half year's results (CloudEarningsCallPayload.fiscalHalf). */
   fiscalHalf?: number;
+  fiscalFullYear?: true;
   /**
    * "other" for an event that is not an earnings call (a deal call, a
    * conference, an investor day), named by eventLabel and with no fiscal
@@ -297,10 +289,7 @@ export interface CloudEarningsTranscriptPayload {
   updatedAt: string | null;
 }
 
-/**
- * A call's audio to play beside its transcript. `kind` names what it is; a
- * stored recording is the only kind so far.
- */
+/** A call's audio to play beside its transcript. */
 export interface CloudEarningsCallAudioPayload {
   kind: "recording";
   /** A signed address that plays until `expiresAt`, seeking included. */
@@ -344,11 +333,13 @@ interface CloudSecDocumentPayload {
 }
 
 export interface CloudSecFilingsResponse {
-  filings: CloudSecFilingPayload[];
+  filings: Array<CloudSecFilingPayload & { netProceedsUsd?: number }>;
   hasMore: boolean;
   nextOffset: number;
   /** The company's home line the filings are read from, when not the listing asked (a foreign line). */
   companyFrom?: CompanyFrom;
+  /** Asked with `newestByForm`: each form's newest filing day across the whole list. Absent from older servers. */
+  newestByForm?: Record<string, string>;
 }
 
 export interface CloudSecDocumentsResponse {

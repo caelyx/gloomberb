@@ -1,19 +1,4 @@
-/**
- * Server half of the plugin HTTP transport for the hosted web app.
- *
- * The terminal reaches third-party APIs directly, and the desktop forwards
- * them to its Bun process (`http.fetch`). The web build has neither: it runs
- * on a real origin, so a plugin's request is subject to CORS, and it cannot
- * set `Cookie` because browsers own that header. This route is the web's
- * equivalent of the desktop backend, using the same envelope so the client
- * side of both transports behaves identically.
- *
- * The desktop version deliberately has no allowlist: it runs on the user's own
- * machine, reaching only what that machine could already reach. This one is
- * on the public internet, so an unrestricted copy would be an open proxy
- * running on our bandwidth and our IP reputation. Everything below exists to
- * keep that from happening.
- */
+/** Server half of the plugin HTTP transport for the hosted web app. */
 import {
   encodeResponseBody,
   readRequestInit,
@@ -36,33 +21,30 @@ export interface SignedOutRoute {
 const READ = ["GET", "HEAD"] as const;
 
 /**
- * What a caller without a confirmed session may send, host by host: the
- * reads the plugins that work signed out make, and nothing else. The Origin
- * check is no barrier to a script, so anonymous use stays a read-only proxy
- * to those endpoints (a POST carries a search, as FINRA's tape and Pascal's
- * market search do), never to the rest of an exchange's API. Every proxied
- * host is listed, with no routes when it needs a sign-in; a test holds the
- * two lists together.
+ * What a caller without a confirmed session may send, host by host: the reads the plugins that work
+ * signed out make, and nothing else.
  */
 export const SIGNED_OUT_ROUTES: Readonly<Record<string, readonly SignedOutRoute[]>> = {
   "api.crypto.com": [{ methods: READ, path: "/dcm/v1/public/" }],
-  "api.elections.kalshi.com": [{ methods: READ, path: "/trade-api/v2/" }],
+  "api.elections.kalshi.com": [
+    { methods: READ, path: "/trade-api/v2/" },
+    { methods: READ, path: "/v1/search/series" },
+  ],
   "api.fda.gov": [{ methods: READ, path: "/" }],
   "api.gemini.com": [{ methods: READ, path: "/v1/prediction-markets/" }],
   "api.limitless.exchange": [{ methods: READ, path: "/markets/" }],
   "api.votehub.com": [{ methods: READ, path: "/polls" }],
   "clinicaltrials.gov": [{ methods: READ, path: "/api/v2/" }],
-  "data.pascal.trade": [
-    { methods: READ, path: "/api/v1/markets" },
-    { methods: ["POST"], path: "/api/v1/markets/text-search" },
-  ],
   "efts.sec.gov": [{ methods: READ, path: "/LATEST/search-index" }],
   "forms13f.com": [{ methods: READ, path: "/api/v1/" }],
   "gateway.polymarket.us": [{ methods: READ, path: "/v1/markets" }],
   "markets.newyorkfed.org": [{ methods: READ, path: "/api/" }],
   "nasdaqtrader.com": [{ methods: READ, path: "/rss.aspx" }],
   "production.dataviz.cnn.io": [{ methods: READ, path: "/index/fearandgreed/" }],
-  "services-dynarep.ddwa.finra.org": [{ methods: ["POST"], path: "/public/reporting/v2/data/group/" }],
+  // GET opens FINRA's XSRF-TOKEN cookie session; POST submits the search query.
+  "services-dynarep.ddwa.finra.org": [
+    { methods: ["GET", "POST"], path: "/public/reporting/v2/data/group/FixedIncomeMarket/name/corporateAndAgencySecurities" },
+  ],
   "www.treasurydirect.gov": [{ methods: READ, path: "/TA_WS/securities/search" }],
 };
 
@@ -215,7 +197,13 @@ export async function handleHttpProxy(request: Request, options: HttpProxyOption
   try {
     result = await fetchCheckingRedirects(target.url, init, {
       fetch: fetchUpstream,
-      check: (url) => validateProxyTarget(url, hosts),
+      // Every hop passes the checks the first URL passed: a signed-out caller
+      // is held to the signed-out routes wherever a redirect points.
+      check: (url, method) => {
+        const hop = validateProxyTarget(url, hosts);
+        if ("error" in hop || admission.signedIn || signedOutRouteAllows(hop.url, method, signedOutRoutes)) return hop;
+        return { error: "Sign in to Gloom to follow it.", status: 401 };
+      },
       signal,
     });
   } catch (error) {

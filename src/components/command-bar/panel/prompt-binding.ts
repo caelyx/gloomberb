@@ -1,15 +1,9 @@
-import { useSyncExternalStore } from "react";
+import { useSyncExternalStore, type RefObject } from "react";
+import type { InputRenderable } from "../../../ui/host";
+import { createListenerSet } from "../../../utils/listeners";
 import type { DialogKeyHint } from "../../ui/frame";
 
-/**
- * What the header prompt needs to act as the command bar's input while the bar
- * is open. Published by the panel, read by the header.
- *
- * A store rather than app state or context: the header and the command bar are
- * siblings, and the query of a nested screen (a picker, pane settings) lives in
- * the bar's own route stack, not in app state, so `state.commandBarQuery` alone
- * cannot drive the input.
- */
+/** What the header prompt needs to act as the command bar's input while the bar is open. */
 export interface CommandBarPromptBinding {
   /** Changes per screen so the input remounts with a fresh buffer. */
   screenKey: string;
@@ -23,7 +17,39 @@ export interface CommandBarPromptBinding {
 }
 
 let binding: CommandBarPromptBinding | null = null;
-const listeners = new Set<() => void>();
+const listeners = createListenerSet();
+
+/**
+ * The prompt's field while the bar is open, so the bar's own editing keys (Ctrl+W, Ctrl+U) act at the
+ * caret the person sees, as in every other field, and leave the caret where the text was cut.
+ */
+let promptInput: RefObject<InputRenderable | null> | null = null;
+let pendingCaret: { query: string; caret: number } | null = null;
+
+export function attachCommandBarPromptInput(input: RefObject<InputRenderable | null>): () => void {
+  promptInput = input;
+  return () => {
+    if (promptInput === input) promptInput = null;
+  };
+}
+
+/** Where the prompt's caret is now, or null with no prompt open. */
+export function commandBarPromptCaret(): number | null {
+  const offset = promptInput?.current?.cursorOffset;
+  return typeof offset === "number" ? offset : null;
+}
+
+/** Asks the prompt to put its caret at `caret` once it shows `query`. */
+export function placeCommandBarPromptCaret(query: string, caret: number): void {
+  pendingCaret = { query, caret };
+}
+
+/** The caret asked for with `query`, once: the prompt reads it when it shows that query. */
+export function takeCommandBarPromptCaret(query: string): number | null {
+  const pending = pendingCaret;
+  pendingCaret = null;
+  return pending && pending.query === query ? pending.caret : null;
+}
 
 function sameBinding(a: CommandBarPromptBinding | null, b: CommandBarPromptBinding | null): boolean {
   if (a === b) return true;
@@ -39,14 +65,7 @@ function sameBinding(a: CommandBarPromptBinding | null, b: CommandBarPromptBindi
 export function publishCommandBarPrompt(next: CommandBarPromptBinding | null): void {
   if (sameBinding(binding, next)) return;
   binding = next;
-  for (const listener of listeners) listener();
-}
-
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+  listeners.notify();
 }
 
 function getSnapshot(): CommandBarPromptBinding | null {
@@ -54,5 +73,5 @@ function getSnapshot(): CommandBarPromptBinding | null {
 }
 
 export function useCommandBarPromptBinding(): CommandBarPromptBinding | null {
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return useSyncExternalStore(listeners.subscribe, getSnapshot, getSnapshot);
 }

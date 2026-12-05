@@ -1,9 +1,10 @@
-import type { CachedResourceRecord, ResourceStore } from "../../data/resource-store";
+import type { AppResourceStorePort } from "../../core/app-service-ports";
+import type { CachedResourceRecord } from "../../data/resource-store";
 import type { AnalystResearchData, CompanyProfile, CorporateActionsData, FinancialStatement, Fundamentals, Quote, TickerFinancials } from "../../types/financials";
 import { hasLikelyQuoteUnitMismatch } from "../../utils/currency-units";
 import { coalesceFinancialPeriodAliases, mergeFinancialStatementRows } from "../../utils/financial-statements";
 import { normalizePriceHistory, normalizeTickerFinancialsPriceHistory } from "../../utils/price-history";
-import { redactUnavailableFundamentals, RETRACTABLE_VALUATION_FIELDS, RETRACTED_FUNDAMENTALS_FIELDS } from "../../utils/fundamentals";
+import { redactUnavailableFundamentals, RETRACTABLE_VALUATION_FIELDS, RETRACTED_FUNDAMENTALS_FIELDS, withReceiptCapGuarded } from "../../utils/fundamentals";
 import { hasValidQuoteObservationTime, isExtendedHoursExchange, isQuoteStaleForCurrentSession } from "../../market-data/quotes/freshness";
 import { mergeQuoteMetadata, quoteMetadataFromQuote, quoteMetadataMatchesTarget } from "../../market-data/quotes/metadata";
 import { canonicalExchange, parsePublicTickerKey } from "../../utils/exchanges";
@@ -11,6 +12,7 @@ import {
   activeUsMarketSession,
   delayedFeedLagMs,
   isMiddayBreakPrint,
+  isPublishedEquityHoliday,
   isRegularSessionTime,
   isUsExtendedHoursSessionPrint,
   isUsPriorSessionPremarketQuote,
@@ -51,11 +53,7 @@ function isFundFinancials(financials: Pick<TickerFinancials, "quote" | "quoteMet
   return ["etf", "exchangetradedfund", "mutualfund", "fund"].includes(researchInstrumentType(financials) ?? "");
 }
 
-/**
- * What a fund's profile keeps: its description, and where a quoted one is
- * from with the fund's own page beside it. A provider's website for a fund is
- * its manager's, not the fund's.
- */
+/** What a fund's profile keeps: its description, and where a quoted one is from with the fund's own page beside it. */
 function fundProfile(profile: CompanyProfile): CompanyProfile {
   const source = profile.descriptionSource;
   return {
@@ -88,6 +86,8 @@ function excludeNonCompanyFinancials(financials: TickerFinancials): TickerFinanc
     nextEarnings: undefined,
     annualStatements: [],
     quarterlyStatements: [],
+    periodFilings: undefined,
+    taiwanExchangeStatements: undefined,
   };
 }
 
@@ -95,12 +95,12 @@ export function sanitizeCachedFinancials(
   financials: TickerFinancials,
   options: { includeStaleQuotes?: boolean; allowIncompleteSession?: boolean } = {},
 ): TickerFinancials {
-  financials = excludeNonCompanyFinancials({
+  financials = excludeNonCompanyFinancials(withReceiptCapGuarded({
     ...financials,
     fundamentals: redactUnavailableFundamentals(financials.fundamentals),
     annualStatements: coalesceFinancialPeriodAliases(financials.annualStatements),
     quarterlyStatements: coalesceFinancialPeriodAliases(financials.quarterlyStatements),
-  });
+  }));
   const stale = financials.quote && (options.allowIncompleteSession
     ? isQuoteContributionStaleForCurrentSession(financials.quote)
     : isQuoteStaleForCurrentSession(financials.quote));
@@ -132,51 +132,17 @@ const ACTIVE_PROVIDER_QUOTE_MAX_AGE_MS = 10 * 60_000;
 // the server cache on top of that before calling the provider stuck.
 const ACTIVE_DELAYED_PROVIDER_QUOTE_MAX_AGE_MS = 30 * 60_000;
 
-/**
- * PRE and POST are live sessions only where the exchange trades outside
- * regular hours. Some sources report POST for Tokyo or Sydney for hours after the
- * close, and that closing quote is exactly what a world board should show.
- */
+/** PRE and POST are live sessions only where the exchange trades outside regular hours. */
 function isQuoteInActiveSession(quote: Quote, now: number): boolean {
-  if (isExtendedHoursExchange(quote)) return activeUsMarketSession(now) != null;
-  const state = quote.marketState ?? "";
-  if (state === "REGULAR") return true;
-  return false;
+  const exchange = quote.listingExchangeName || quote.exchangeName;
+  if (isExtendedHoursExchange(quote)) return activeUsMarketSession(now, exchange) != null;
+  return quote.marketState === "REGULAR" && !isPublishedEquityHoliday(exchange, now);
 }
 
 // An opening auction can print before the continuous open (Hong Kong's at 09:20).
 const OPENING_AUCTION_MS = 15 * 60_000;
 
-/**
- * Whether Gloom Cloud vouches that a quote is current, however long ago its
- * last trade was. The service judges more than that trade's age: it knows
- * when it asked for the quote and how often the listing trades, so a thinly
- * traded listing's hour-old trade can be the current price while its venue
- * trades. Its verdict stands in for the age bound when:
- * - the service answered on this request, or a cache entry still inside its
- *   TTL holds that answer (`recentAnswer`); a copy past the TTL is not vouched for;
- * - the answer says `stale: false`. One without the flag vouches for nothing,
- *   and one flagged stale never gets this far;
- * - it reports a US extended-hours session and the trade is no older than
- *   the regular session that session extends: after the close, today's
- *   regular session or its after-hours; before the open, the previous
- *   regular session or anything since. Whether the quote carries the
- *   session's price is the freshness rule's call, made before this one. The
- *   service bounds an extended-hours print's age itself, real-time or
- *   delayed: past half an hour it asks the source again and keeps the print
- *   only when the source shows nothing has traded since. GS after hours on
- *   16 Nov 2026 went more than ten minutes between trades, and its real-time
- *   quote was dropped as stuck, so the put screen had no price for it; or
- * - the quote is delayed, it reports the regular session, the venue's
- *   session is in progress as the delayed feed shows it, and the trade
- *   belongs to that session; a currency pair's session is the service's to
- *   judge. The service bounds a delayed quote's feed age in the regular
- *   session but not a real-time one's, so there real-time quotes keep the
- *   age bound.
- * The answer says nothing about how often a listing trades, so a liquid
- * listing the service wrongly vouches for is accepted too. The service's own
- * bound for liquid listings, about twenty minutes, is tighter than this one.
- */
+/** Whether Gloom Cloud vouches that a quote is current, however long ago its last trade was. */
 function isVouchedCurrentByService(quote: Quote, exchange: string | undefined, now: number): boolean {
   if (quote.providerId !== "gloomberb-cloud" || quote.stale !== false) return false;
   if (quote.dataSource !== "live" && quote.dataSource !== "delayed") return false;
@@ -188,7 +154,7 @@ function isVouchedCurrentByService(quote: Quote, exchange: string | undefined, n
   // measures its silence against how often that pair prints: a pegged or
   // exotic pair such as SAR=X goes hours without a print while its feed is fine.
   if (canonicalExchange(exchange) === "CCY") return true;
-  const feedTime = now - delayedFeedLagMs(exchange);
+  const feedTime = now - delayedFeedLagMs(exchange, quote.symbol);
   if (isRegularSessionTime(exchange, feedTime) !== true) return false;
   const open = latestRegularSessionOpen(exchange, feedTime);
   return open != null && quote.lastUpdated >= open - OPENING_AUCTION_MS;
@@ -213,7 +179,7 @@ function isActiveProviderQuoteTooOld(quote: Quote, now = Date.now(), recentAnswe
   const maxAge = delayed ? ACTIVE_DELAYED_PROVIDER_QUOTE_MAX_AGE_MS : ACTIVE_PROVIDER_QUOTE_MAX_AGE_MS;
   if (now - quote.lastUpdated <= maxAge) return false;
   // While the venue pauses at midday, the morning's last print is the current price.
-  if (isMiddayBreakPrint(quote.lastUpdated, exchange, now, delayed ? delayedFeedLagMs(exchange) : 0)) return false;
+  if (isMiddayBreakPrint(quote.lastUpdated, exchange, now, delayed ? delayedFeedLagMs(exchange, quote.symbol) : 0)) return false;
   return !(recentAnswer && isVouchedCurrentByService(quote, exchange, now));
 }
 
@@ -225,20 +191,14 @@ export function providerQuoteMatchesTarget(quote: Quote | null | undefined, symb
   if ([quote.listingExchangeName, quote.exchangeName, quote.instrumentType]
     .some((value) => value != null && typeof value !== "string")) return false;
   if (symbol) {
-    const metadata = quoteMetadataFromQuote(quote);
     // Older quote providers omit listing metadata. They must still return the
-    // requested symbol; when they do name a listing it must agree as well.
-    const hasListing = !!(metadata.listingExchangeName || parsePublicTickerKey(quote.symbol).exchange);
-    if (!quoteMetadataMatchesTarget(metadata, hasListing ? symbol : parsePublicTickerKey(symbol).symbol, hasListing ? exchange : undefined)) return false;
+    // requested symbol; an explicit OTC tier also needs matching evidence.
+    if (!quoteMetadataMatchesTarget(quoteMetadataFromQuote(quote), symbol, exchange, { allowUnnamedListing: true })) return false;
   }
   return true;
 }
 
-/**
- * `recentAnswer`: the source answered with this quote on this request, or a
- * cache entry still inside its TTL holds it. Only then can the source's own
- * verdict on a delayed quote stand in for the age bound.
- */
+/** `recentAnswer`: the source answered with this quote on this request, or a cache entry still inside its TTL holds it. */
 export function isProviderQuoteUsableForCurrentSession(
   quote: Quote | null | undefined,
   exchange?: string,
@@ -269,12 +229,8 @@ function hasQuotedPrice(quote: Quote): boolean {
 }
 
 /**
- * A source's answer for the target that is priced and dated but not current
- * for its session, flagged stale: the last price there is, for when no source
- * has a current one. It keeps its own observation time, which dates it
- * wherever it is shown, and the flag keeps it out of anything that needs a
- * current price. Null for an answer that names another listing, carries no
- * price or no valid time.
+ * A source's answer for the target that is priced and dated but not current for its session, flagged
+ * stale: the last price there is, for when no source has a current one.
  */
 export function lastKnownProviderQuote(quote: Quote | null | undefined, exchange?: string, symbol?: string): Quote | null {
   if (!providerQuoteMatchesTarget(quote, symbol, exchange)) return null;
@@ -284,14 +240,16 @@ export function lastKnownProviderQuote(quote: Quote | null | undefined, exchange
 }
 
 export function providerFinancialsMatchTarget(value: TickerFinancials, symbol: string, exchange?: string): boolean {
+  const listing = parsePublicTickerKey(symbol);
+  const venue = canonicalExchange(listing.exchange || exchange || value.quote?.listingExchangeName);
+  if (listing.symbol === "VYLR" && (!venue || venue === "NYSE") && !value.statementScope && hasStatementRows(value)) return false;
   if (value.quote && !providerQuoteMatchesTarget(value.quote, symbol, exchange)) return false;
   if (Object.values(value.quoteContributions ?? {}).some((quote) => !providerQuoteMatchesTarget(quote, symbol, exchange))) return false;
   const metadata = value.quoteMetadata;
   if (!metadata) return true;
   if (typeof metadata.symbol !== "string" || !metadata.symbol.trim()
     || [metadata.listingExchangeName, metadata.instrumentType].some((field) => field != null && typeof field !== "string")) return false;
-  const hasListing = !!(metadata.listingExchangeName || parsePublicTickerKey(metadata.symbol).exchange);
-  return quoteMetadataMatchesTarget(metadata, hasListing ? symbol : parsePublicTickerKey(symbol).symbol, hasListing ? exchange : undefined);
+  return quoteMetadataMatchesTarget(metadata, symbol, exchange, { allowUnnamedListing: true });
 }
 
 export function dropUnusableProviderQuote(
@@ -339,28 +297,30 @@ export function needsFinancialProfile(data: TickerFinancials | null | undefined)
 }
 
 /** Retry a missing profile after a short pause, scoped to the listing and providers. */
-export function hasRecentFinancialProfileAttempt(resources: ResourceStore | undefined, entityKey: string, variantKey: string, sourceKeys: string[]): boolean {
+export function hasRecentFinancialProfileAttempt(resources: AppResourceStorePort | undefined, entityKey: string, variantKey: string, sourceKeys: string[]): boolean {
   const attempt = resources?.get<{ sourceKeys: string[] }>({ namespace: "market", kind: "financial-profile-attempt", entityKey, variantKey, sourceKey: "router" });
   return !!attempt && !attempt.stale && Array.isArray(attempt.value.sourceKeys)
     && attempt.value.sourceKeys.length === sourceKeys.length
     && attempt.value.sourceKeys.every((key, index) => key === sourceKeys[index]);
 }
 
-/** Company classification may only cross sources for the same explicit listing. */
-export function profileForSameListing(source: TickerFinancials, target: TickerFinancials, request?: { symbol: string; exchange?: string }): TickerFinancials["profile"] {
-  if (!hasMeaningfulProfile(source)) return undefined;
+function sameFinancialListing(source: TickerFinancials, target: TickerFinancials, request?: { symbol: string; exchange?: string }): boolean {
   const identity = (value: TickerFinancials) => [
     value.quote ? quoteMetadataFromQuote(value.quote) : undefined, value.quoteMetadata,
   ].find(metadata => metadata && typeof metadata.symbol === "string" && (metadata.listingExchangeName || parsePublicTickerKey(metadata.symbol).exchange));
   const actual = identity(source), requested = identity(target);
-  if (!actual || !requested) return undefined;
+  if (!actual || !requested) return false;
   const symbol = request?.symbol ?? requested.symbol;
   const listing = parsePublicTickerKey(symbol).exchange || request?.exchange || requested.listingExchangeName || parsePublicTickerKey(requested.symbol).exchange;
   const actualListing = actual.listingExchangeName || parsePublicTickerKey(actual.symbol).exchange;
-  if (typeof listing !== "string" || typeof actualListing !== "string" || !listing.trim() || !actualListing.trim()
-    || !providerFinancialsMatchTarget(source, symbol, listing) || !providerFinancialsMatchTarget(target, symbol, listing)
-    || !quoteMetadataMatchesTarget(requested, symbol, listing) || !quoteMetadataMatchesTarget(actual, symbol, listing)) return undefined;
-  return source.profile;
+  return typeof listing === "string" && typeof actualListing === "string" && !!listing.trim() && !!actualListing.trim()
+    && providerFinancialsMatchTarget(source, symbol, listing) && providerFinancialsMatchTarget(target, symbol, listing)
+    && quoteMetadataMatchesTarget(requested, symbol, listing) && quoteMetadataMatchesTarget(actual, symbol, listing);
+}
+
+/** Company classification may only cross sources for the same explicit listing. */
+export function profileForSameListing(source: TickerFinancials, target: TickerFinancials, request?: { symbol: string; exchange?: string }): TickerFinancials["profile"] {
+  return hasMeaningfulProfile(source) && sameFinancialListing(source, target, request) ? source.profile : undefined;
 }
 
 export function hasStatementRows(data: TickerFinancials | null | undefined): boolean {
@@ -400,13 +360,18 @@ export function hasShallowStatementHistory(data: TickerFinancials | null | undef
 }
 
 export function mergeMissingStatementArrays(primary: TickerFinancials, fallback: TickerFinancials): TickerFinancials {
+  const scoped = scopedResearch(primary, fallback);
+  const pending = hasStatementRows(primary) ? primary.filedStatementsPending : fallback.filedStatementsPending;
+  const { filedStatementsPending: _primaryPending, ...primaryRest } = primary;
   return excludeNonCompanyFinancials({
-    ...primary,
+    ...primaryRest,
+    ...pending ? { filedStatementsPending: true as const } : {},
     profile: mergeDefinedObject(primary.profile, profileForSameListing(fallback, primary)),
     statementHistory: fallback.statementHistory?.status === "available" ? fallback.statementHistory : primary.statementHistory ?? fallback.statementHistory,
+    periodFilings: primary.periodFilings ?? (fallback.periodFilings && sameFinancialListing(fallback, primary) ? fallback.periodFilings : undefined),
+    taiwanExchangeStatements: primary.taiwanExchangeStatements ?? fallback.taiwanExchangeStatements,
     financialCurrency: primary.financialCurrency ?? (hasStatementRows(primary) ? undefined : fallback.financialCurrency),
-    annualStatements: mergeFinancialStatementRows(primary.annualStatements, fallback.annualStatements),
-    quarterlyStatements: mergeFinancialStatementRows(primary.quarterlyStatements, fallback.quarterlyStatements),
+    ...scoped,
   });
 }
 
@@ -472,6 +437,10 @@ function mergeFundamentals(primary: Fundamentals | undefined, fallback: Fundamen
   }
   const merged = mergeDefinedObject(primary, fallback);
   if (merged) {
+    const cashFlow = primary?.freeCashFlow != null ? primary : fallback;
+    if (cashFlow?.freeCashFlow != null) {
+      merged.freeCashFlowCurrency = cashFlow.freeCashFlowCurrency === undefined ? cashFlow.financialCurrency ?? null : cashFlow.freeCashFlowCurrency;
+    } else delete merged.freeCashFlowCurrency;
     const unavailable = new Set(fallback?.unavailableFields ?? []);
     for (const field of RETRACTED_FUNDAMENTALS_FIELDS) {
       if (primary?.unavailableFields?.includes(field)) unavailable.add(field);
@@ -499,9 +468,7 @@ function mergeFundamentals(primary: Fundamentals | undefined, fallback: Fundamen
     setOrDelete(merged, "dividendRate", dividend.dividendRate);
   }
   const forward = primary?.forwardPE != null || readsConsensus(primary) ? primary : fallback;
-  // Forward EPS reprices the forward multiple, so it pairs with that multiple's
-  // observation; a withdrawn one never comes back from an older fallback, and
-  // a consensus that is a loss or none never takes an older multiple.
+  // Forward EPS reprices the forward multiple, so it pairs with that multiple's observation.
   if (merged && forward) {
     if (readsConsensus(forward)) for (const key of FORWARD_FIELDS) setOrDelete(merged, key, forward[key]);
     else setOrDelete(merged, "forwardEps", forward.forwardEps);
@@ -532,6 +499,18 @@ function mergeFundamentals(primary: Fundamentals | undefined, fallback: Fundamen
   return redactUnavailableFundamentals(merged);
 }
 
+function scopedResearch(primary: TickerFinancials, fallback: TickerFinancials) {
+  const owned = !primary.statementScope ? (fallback.statementScope ? fallback : undefined) : !fallback.statementScope ? primary
+    : primary.statementScope.basis !== fallback.statementScope.basis ? (fallback.statementScope.basis === "standalone" ? fallback : primary)
+    : (fallback.statementReview?.reviewedThrough ?? "") > (primary.statementReview?.reviewedThrough ?? "") ? fallback : primary;
+  return owned ? { statementScope: owned.statementScope, statementReview: owned.statementReview, financialCurrency: owned.financialCurrency,
+    annualStatements: owned.annualStatements, quarterlyStatements: owned.quarterlyStatements,
+    trailingStatement: owned.trailingStatement, fundamentals: owned.fundamentals } : {
+    annualStatements: mergeFinancialStatementRows(primary.annualStatements, fallback.annualStatements),
+    quarterlyStatements: mergeFinancialStatementRows(primary.quarterlyStatements, fallback.quarterlyStatements),
+  };
+}
+
 export function mergeFinancials(primary: TickerFinancials | null, fallback: TickerFinancials | null): TickerFinancials | null {
   if (!primary || !fallback) {
     const single = primary ?? fallback;
@@ -557,15 +536,19 @@ export function mergeFinancials(primary: TickerFinancials | null, fallback: Tick
     mergeQuoteMetadata(metadata(primary), metadata(fallback)),
   );
   const resolvedIdentity = { quote: resolvedQuote, quoteMetadata };
-  // A fund's distribution yield or description must not be borrowed from an
-  // old company response for a colliding symbol. Only classified fund sources
-  // can contribute those fields when the resolved security is a fund.
+  // A fund's distribution yield or description must not be borrowed from an old company response for a colliding symbol.
   const primaryResearch = isFundFinancials(resolvedIdentity) && !isFundFinancials(primary) ? undefined : primary;
   const fallbackResearch = isFundFinancials(resolvedIdentity) && !isFundFinancials(fallback) ? undefined : fallback;
 
+  // Whether the rows stood in for the filed ones follows the side whose rows lead: the primary's, or with none,
+  // the fallback's (a saved quote enriched by a fresh read).
+  const { filedStatementsPending: _primaryPending, ...primaryRest } = primary;
+  const { filedStatementsPending: _fallbackPending, ...fallbackRest } = fallback;
+  const pending = hasStatementRows(primary) ? primary.filedStatementsPending : fallback.filedStatementsPending;
   return excludeNonCompanyFinancials({
-    ...fallback,
-    ...primary,
+    ...fallbackRest,
+    ...primaryRest,
+    ...pending ? { filedStatementsPending: true as const } : {},
     statementHistory: primary.statementHistory ?? fallback.statementHistory,
     financialCurrency: primary.financialCurrency ?? (hasStatementRows(primary) ? undefined : fallback.financialCurrency),
     quote: resolvedQuote,
@@ -574,8 +557,7 @@ export function mergeFinancials(primary: TickerFinancials | null, fallback: Tick
     profile: mergeDefinedObject(primaryResearch?.profile, fallbackResearch?.profile),
     fundamentals: mergeFundamentals(primaryResearch?.fundamentals, fallbackResearch?.fundamentals),
     priceHistory: normalizePriceHistory(dominant.priceHistory.length > 0 ? dominant.priceHistory : secondary.priceHistory),
-    annualStatements: mergeFinancialStatementRows(primary.annualStatements, fallback.annualStatements),
-    quarterlyStatements: mergeFinancialStatementRows(primary.quarterlyStatements, fallback.quarterlyStatements),
+    ...scopedResearch(primary, fallback),
   });
 }
 
@@ -583,6 +565,7 @@ export function mergeFinancials(primary: TickerFinancials | null, fallback: Tick
  * must supersede the older cache that caused this provider fetch. */
 export function mergeRefreshedFinancials(cached: TickerFinancials, fresh: TickerFinancials | null): TickerFinancials {
   const merged = mergeFinancials(cached, fresh)!;
+  if (merged.statementScope) return fresh?.statementScope ? { ...merged, ...scopedResearch(fresh, cached) } : merged;
   const statistics = redactUnavailableFundamentals(fresh?.fundamentals);
   if (!statistics) return merged;
   const update: Fundamentals = {

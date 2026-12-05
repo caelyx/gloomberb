@@ -71,6 +71,12 @@ export interface AppContextStoreValue {
   dispatch: Dispatch<AppAction>;
   getState: () => AppState;
   subscribe: (listener: () => void) => () => void;
+  /**
+   * The store of a pane drawn inside another (`embedded-pane-store.ts`): what
+   * a pane writes of itself through it lasts as long as the pane, so nothing
+   * read from it is saved.
+   */
+  ephemeral?: true;
 }
 
 /**
@@ -123,11 +129,7 @@ export function useAppStateRef() {
   return stateRef;
 }
 
-/**
- * Reads the store at the moment of the call. Unlike `useAppStateRef`, it stays
- * current after the component unmounts, for work that outlives it: a confirm
- * the command bar opened and then closed behind.
- */
+/** Reads the store at the moment of the call. */
 export function useAppGetState(): () => AppState {
   const context = useRequiredAppContext();
   return useMemo(
@@ -220,6 +222,17 @@ export function useOptionalPaneInstanceId(): string | null {
   return useContext(PaneContext);
 }
 
+/** Focuses the pane that owns the caller (no-op outside a pane or AppProvider, e.g. dialogs or isolated tests). */
+export function useFocusOwningPane(): () => void {
+  const context = useContext(AppContext);
+  const paneId = useContext(PaneContext);
+  const dispatch = context?.dispatch ?? null;
+  return useCallback(() => {
+    if (!dispatch || !paneId) return;
+    dispatch({ type: "FOCUS_PANE", paneId });
+  }, [dispatch, paneId]);
+}
+
 export function usePaneInstance(): PaneInstanceConfig | null {
   const paneId = useContext(PaneContext);
   return useAppSelector((state) => (paneId ? findPaneInstance(state.config.layout, paneId) ?? null : null));
@@ -235,15 +248,7 @@ function sameConfigOutsideLayoutMirror(previous: AppConfig, next: AppConfig): bo
   return true;
 }
 
-/**
- * The config for panes that read settings and collections but never the saved
- * layouts. Every pane-state update mirrors the live pane state into
- * `config.layouts`, which replaces the config object; a pane subscribed to the
- * whole config re-renders on every cursor move in every other pane. This
- * keeps the previous reference while nothing outside that mirror changed.
- * Anything that writes config back must read the live `state.config` instead,
- * because `SET_CONFIG` reapplies the saved pane state it carries.
- */
+/** The config for panes that read settings and collections but never the saved layouts. */
 export function usePaneAppConfig(): AppConfig {
   const lastRef = useRef<AppConfig | null>(null);
   return useAppSelector((state) => {
@@ -342,9 +347,8 @@ export function usePaneStateValue<T>(key: string, fallback: T, paneId?: string):
 }
 
 /**
- * Whether this pane's `key` was chosen in this session rather than restored
- * with the workspace, and the call for a pick that may leave the value as it
- * is (see `pane-choices.ts`). Any write of the key already counts.
+ * Whether this pane's `key` was chosen in this session rather than restored with the workspace, and
+ * the call for a pick that may leave the value as it is (see `pane-choices.ts`).
  */
 export function usePaneChoice(key: string, paneId?: string): [chosen: boolean, choose: () => void] {
   const dispatch = useAppDispatch();
@@ -384,19 +388,22 @@ export function usePaneSettingValue<T>(
 export function useUpdatePaneSettings(paneId?: string) {
   const scopedPaneId = useScopedPaneId(paneId);
   const updateLayout = useUpdatePaneLayout();
-  return useCallback((patch: Record<string, unknown>) => {
+  return useCallback((patch: Record<string, unknown>, retitle?: (title: string | undefined) => string | null) => {
     updateLayout((layout) => {
       const pane = findPaneInstance(layout, scopedPaneId);
-      if (!pane || Object.entries(patch).every(([key, value]) => Object.is(pane.settings?.[key], value))) return layout;
-      return setPaneSettings(layout, scopedPaneId, { ...pane.settings, ...patch });
+      if (!pane) return layout;
+      const title = retitle?.(pane.title) ?? null;
+      const settled = Object.entries(patch).every(([key, value]) => Object.is(pane.settings?.[key], value));
+      if (settled && (title === null || title === pane.title)) return layout;
+      const next = settled ? layout : setPaneSettings(layout, scopedPaneId, { ...pane.settings, ...patch });
+      return title === null || title === pane.title ? next : updatePaneInstance(next, scopedPaneId, (instance) => ({ ...instance, title }));
     });
   }, [scopedPaneId, updateLayout]);
 }
 
 /**
- * Rewrites one setting of a pane that may be absent (a table drawn outside a
- * pane): `update` gets its value and returns the next one, `undefined` to
- * remove it, or the same value to leave the layout alone.
+ * Rewrites one setting of a pane that may be absent (a table drawn outside a pane): `update` gets its
+ * value and returns the next one, `undefined` to remove it, or the same value to leave the layout alone.
  */
 export function useOptionalPaneSettingUpdater(paneId: string | null, key: string) {
   const updateLayout = useUpdatePaneLayout();
@@ -423,19 +430,26 @@ function useScopedPaneId(paneId?: string): string {
 }
 
 function useUpdatePaneLayout(options: { saveDelayMs?: number } = {}) {
+  const context = useRequiredAppContext();
   const dispatch = useAppDispatch();
   const stateRef = useAppStateRef();
   const { saveDelayMs } = options;
+  const ephemeral = isAppStoreContextValue(context) && context.ephemeral === true;
   return useCallback((update: (layout: AppConfig["layout"]) => AppConfig["layout"]) => {
     const state = stateRef.current;
     const layout = update(state.config.layout);
     if (layout === state.config.layout) return;
+    if (ephemeral) {
+      // An embedded pane's settings are its own and last as long as it does.
+      dispatch({ type: "UPDATE_LAYOUT", layout });
+      return;
+    }
     const config = syncConfigActiveLayoutState(
       { ...state.config, layout }, state.paneState, state.focusedPaneId,
     );
     dispatch({ type: "SET_CONFIG", config });
     scheduleConfigSave(config, { delayMs: saveDelayMs });
-  }, [dispatch, saveDelayMs, stateRef]);
+  }, [dispatch, ephemeral, saveDelayMs, stateRef]);
 }
 
 /** Keep a content-derived pane title in its saved layout, without exposing config writes. Null leaves the title alone. */
@@ -633,9 +647,7 @@ export function AppProvider({
     if (signature === lastMainSyncRef.current) return;
     lastMainSyncRef.current = signature;
     latestMainStateRevisionRef.current += 1;
-    // A snapshot that did not arrive must not count as sent. Forget it, unless
-    // a newer one has replaced it, so the next effect run sends it again. The
-    // two syncs below dedupe the same way.
+    // A snapshot that did not arrive must not count as sent.
     fireAndForget(
       desktopBridge.syncMainState(
         { ...snapshot, mainStateRevision: latestMainStateRevisionRef.current },
@@ -690,10 +702,23 @@ export function AppProvider({
     );
   }, [desktopBridge, serializePaneState, state.paneState]);
 
+  // A popped-out pane at work keeps its window when the main window shows
+  // another tab: its window says so while it is (and that it is not, once
+  // loaded, so a reload forgets an answer that went with it).
+  const detachedPaneBusy = desktopBridge?.kind === "detached" && !!desktopBridge.paneId
+    && !!state.busyPaneIds?.has(desktopBridge.paneId);
+  const lastDetachedBusyRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    if (desktopBridge?.kind !== "detached" || !desktopBridge.setPaneBusy) return;
+    if (lastDetachedBusyRef.current === detachedPaneBusy) return;
+    lastDetachedBusyRef.current = detachedPaneBusy;
+    fireAndForget(desktopBridge.setPaneBusy(detachedPaneBusy), "desktop.setPaneBusy", () => {
+      if (lastDetachedBusyRef.current === detachedPaneBusy) lastDetachedBusyRef.current = null;
+    });
+  }, [desktopBridge, detachedPaneBusy]);
+
   useLayoutEffect(() => {
-    // The DOM renderer measures everything in grid cells, so resizing the cell
-    // is what actually scales panes and windows. A resize notification makes
-    // viewport-derived measurements re-read the new grid immediately.
+    // The DOM renderer measures everything in grid cells, so resizing the cell is what actually scales panes and windows.
     if (syncFontScale(state.config.fontSize) && typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
       window.dispatchEvent(new Event("resize"));
     }

@@ -1,16 +1,19 @@
 /** @jsxImportSource react */
 import { createRoot } from "react-dom/client";
 import { useEffect, useState, type ReactNode } from "react";
-import { TapeClientContext } from "../../../plugins/builtin/time-sales/use-tape";
-import { createSnapshotTapeClient } from "../../../plugins/builtin/time-sales/snapshot-client";
+import { TapeClientContext } from "../../../plugins/builtin/equities/time-sales/use-tape";
+import { createSnapshotTapeClient } from "../../../plugins/builtin/equities/time-sales/snapshot-client";
 import { createSnapshotScannerClient, ScannerClientContext } from "../../../plugins/builtin/shared/scanner-capture";
 import type { TapeSnapshot } from "../../../api-client/tape";
-import { AppProvider, useAppDispatch } from "../../../state/app/context";
+import { AppProvider, useAppDispatch, useAppSelector } from "../../../state/app/context";
 import { createCliPaneShotConnectionHealth } from "./cli-pane-shot-health";
-import { changedThePage, SHOT_MUTATION_OPTIONS } from "./cli-pane-shot-mutations";
+import { changedThePage, createShotStabilityCheck, SHOT_MUTATION_OPTIONS } from "./cli-pane-shot-mutations";
 import { ChartSnapshotContext } from "../../../time-series/hooks";
+import { TableColumnFitContext } from "../../../components/ui/data-table/column-fit";
 import { decodeRpcValue } from "../shared/rpc-codec";
+import { ApiRequestError } from "../../../api-client/errors";
 import { createSnapshotDataProvider } from "../../../market-data/snapshot-provider";
+import { TickerSnapshotLoadTracker } from "../../../market-data/hooks";
 import { createAppRuntime } from "../../../core/app-runtime";
 import { JsonPersistence } from "../../../data/json-persistence";
 import { JsonTickerRepository } from "../../../data/json-ticker-repository";
@@ -39,14 +42,17 @@ import {
 } from "../../../remote/semantic-tree";
 import type { RemoteUiNodeSnapshot } from "../../../remote/types";
 import { PaneShotFrame } from "./cli-pane-shot-frame";
+import { CaptureChartRowsContext } from "../../../components/layout/pane/capture-status";
 import { PaneContent } from "../../../components/layout/pane/content";
 import { getPaneDisplayTitle } from "../../../components/layout/pane/title";
+import { findPaneInstance } from "../../../types/config";
 import type {
   DataProvider,
   EarningsEvent,
   QuoteBatchResult,
   SecFilingDocument,
   SecFilingItem,
+  SecFilingsPage,
 } from "../../../types/data-provider";
 import type {
   AnalystResearchData,
@@ -56,6 +62,7 @@ import type {
   PricePoint,
   Quote,
   QuoteMetadata,
+  SplitHistory,
 } from "../../../types/financials";
 import type { NewsCapability } from "../../../capabilities/types";
 import { setHttpFetchTransport } from "../../../utils/http-transport";
@@ -66,11 +73,13 @@ import {
 } from "../../../utils/http-proxy-response";
 import type { AppState } from "../../../core/state/app/state";
 import { canonicalTickerKey, parsePublicTickerKey } from "../../../utils/exchanges";
-import { valuationCache } from "../../../plugins/builtin/market-valuation/cache";
-import { statsCache } from "../../../plugins/builtin/econ-statistics/cache";
+import { valuationCache } from "../../../plugins/builtin/macro/market-valuation/cache";
+import { statsCache } from "../../../plugins/builtin/macro/econ-statistics/cache";
 import { apiClient, setCloudApiFetchTransport } from "../../../api-client";
 import { createGloomberbCloudCapabilities, createGloomberbCloudProvider } from "../../../sources/gloomberb-cloud";
 import { logFailure } from "../../../utils/log-failure";
+import { setDisplayTimeZone, setReaderClockZone } from "../../../utils/utc-time";
+import { markSavedCopy, stampRetrievedAt } from "../../../data/saved-copies";
 
 declare global {
   interface Window {
@@ -81,18 +90,15 @@ declare global {
     __GLOOM_CLI_SHOT_SEMANTIC_UI__?: RemoteUiNodeSnapshot[];
     /** Redraws the pane this many cells tall and waits for it to settle again: a capture growing to fit its rows. */
     __GLOOM_CLI_SHOT_RESIZE__?: (heightCells: number) => void;
+    /** Draws each named chart in that many rows: the ones a capture of a set height would cut. */
+    __GLOOM_CLI_SHOT_FIT_CHARTS__?: (rowsByChart: Record<string, number>) => void;
   }
 }
 
-// Effects that request pane data start after the first paint. Waiting only two
-// frames can capture the shell before those requests register, leaving a
-// loading chart or stale performance table in an otherwise valid PNG.
-const SHOT_READY_STABLE_FRAMES = 10;
-// Loading is detected from an explicit marker rendered by Spinner and
-// PaneStatusBody. Matching on body text instead made any pane whose real
-// content contains the word "loading" (a changelog release note, a news
-// headline) wait forever and time out.
+// Loading is detected from an explicit marker rendered by Spinner and PaneStatusBody.
 const SHOT_LOADING_SELECTOR = "[data-gloom-status=\"loading\"]";
+/** How long a capture waits for the one read that stands in for a pane's quote stream. */
+const STREAMED_QUOTES_WAIT_MS = 4_000;
 const TRACKED_RESPONSE_METHODS = new Set<PropertyKey>([
   "arrayBuffer",
   "blob",
@@ -128,9 +134,18 @@ function updatePendingShotWork(next: number): void {
   window.__GLOOM_CLI_SHOT_PENDING__ = pendingShotWork;
 }
 
-function trackShotWork<T>(promise: Promise<T>): Promise<T> {
+function beginShotWork(): () => void {
   updatePendingShotWork(pendingShotWork + 1);
-  return promise.finally(() => updatePendingShotWork(pendingShotWork - 1));
+  let pending = true;
+  return () => {
+    if (!pending) return;
+    pending = false;
+    updatePendingShotWork(pendingShotWork - 1);
+  };
+}
+
+function trackShotWork<T>(promise: Promise<T>): Promise<T> {
+  return promise.finally(beginShotWork());
 }
 
 function wrapTrackedResponse(response: Response): Response {
@@ -221,6 +236,24 @@ async function restoreShotCloudSession(): Promise<void> {
  * of the corporate action history come from providers the router merges in.
  */
 async function requestShotMarketData<T>(operation: string, args: unknown[], signal?: AbortSignal): Promise<T> {
+  return (await requestShotMarketReply<T>(operation, args, signal)).data as T;
+}
+
+/**
+ * A dataset read through the bridge (holders, filings, analyst research,
+ * corporate actions), marked as the Bun side served it: a copy saved earlier
+ * that a failed refresh fell back to, or one read earlier and served again,
+ * with the time it was saved or read. JSON keeps no marks, so the reply
+ * carries the times; `revive` restores what else JSON loses first.
+ */
+async function requestShotDataset<T extends object>(operation: string, args: unknown[], revive: (value: T) => T = (value) => value): Promise<T> {
+  const reply = await requestShotMarketReply<T>(operation, args);
+  const data = revive(reply.data as T);
+  if (typeof reply.savedAt === "number") return markSavedCopy(data, reply.savedAt);
+  return typeof reply.retrievedAt === "number" ? stampRetrievedAt(data, reply.retrievedAt) : data;
+}
+
+async function requestShotMarketReply<T>(operation: string, args: unknown[], signal?: AbortSignal): Promise<{ data?: T; savedAt?: number; retrievedAt?: number }> {
   const viaFetch = () => window.fetch(shotRouteUrl(SHOT_MARKET_BRIDGE_PATH, SHOT_PAGE_URL), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -233,9 +266,12 @@ async function requestShotMarketData<T>(operation: string, args: unknown[], sign
     const send = await shotSocket();
     return await send?.({ market: { operation, args } }, signal) ?? await viaFetch();
   })());
-  const result = await response.json() as { ok: boolean; data?: T; error?: string };
-  if (!result.ok) throw new Error(result.error ?? `Screenshot data request failed: ${operation}`);
-  return result.data as T;
+  const result = await response.json() as { ok: boolean; data?: T; error?: string; status?: number; retryAfterMs?: number; savedAt?: number; retrievedAt?: number };
+  if (!result.ok) {
+    const message = result.error ?? `Screenshot data request failed: ${operation}`;
+    throw typeof result.status === "number" ? new ApiRequestError(message, result.status, result.retryAfterMs) : new Error(message);
+  }
+  return result;
 }
 
 /** JSON has no Date, so every bridged date arrives as a string. */
@@ -288,33 +324,28 @@ function hasUnresolvedChartData(): boolean {
   ));
 }
 
-function waitForShotReadiness(): () => void {
+function waitForShotReadiness(readTickerReport = false): () => void {
   let cancelled = false;
   let mutationVersion = 0;
   let lastSeenMutationVersion = 0;
-  let stableFrames = 0;
+  const stable = createShotStabilityCheck(readTickerReport);
   const observer = new MutationObserver((records) => {
     if (changedThePage(records)) mutationVersion += 1;
   });
   observer.observe(document.body, SHOT_MUTATION_OPTIONS);
 
-  const check = () => {
+  const check = (now: number) => {
     if (cancelled || window.__GLOOM_CLI_SHOT_READY__) return;
     const changedSinceLastFrame = mutationVersion !== lastSeenMutationVersion;
     lastSeenMutationVersion = mutationVersion;
-    if (
+    if (stable(now,
       pendingShotWork === 0
       && !isShotLoadingTextVisible()
       && !hasUnresolvedChartData()
       && !hasUndrawnSurface()
       && !changedSinceLastFrame
-    ) {
-      stableFrames += 1;
-    } else {
-      stableFrames = 0;
-    }
-
-    if (stableFrames >= SHOT_READY_STABLE_FRAMES) {
+      && (!readTickerReport || document.fonts.status === "loaded"),
+    )) {
       observer.disconnect();
       window.__GLOOM_CLI_SHOT_READY__ = true;
       return;
@@ -367,10 +398,14 @@ function createShotDataProvider(payload: DesktopPaneShotPayload): DataProvider {
         }));
     },
     getArticleSummary: async () => null,
-    getAnalystResearch: (symbol, exchange) => requestShotMarketData<AnalystResearchData>("getAnalystResearch", [symbol, exchange]),
-    getCorporateActions: (symbol, exchange) => requestShotMarketData<CorporateActionsData>("getCorporateActions", [symbol, exchange]),
-    getHolders: (symbol, exchange) => requestShotMarketData<HolderData>("getHolders", [symbol, exchange]),
-    getSecFilings: (symbol, count, exchange) => requestShotMarketData<SecFilingItem[]>("getSecFilings", [symbol, count, exchange]).then(reviveSecFilings),
+    getAnalystResearch: (symbol, exchange) => requestShotDataset<AnalystResearchData>("getAnalystResearch", [symbol, exchange]),
+    getCorporateActions: (symbol, exchange) => requestShotDataset<CorporateActionsData>("getCorporateActions", [symbol, exchange]),
+    getSplitHistoryBatch: (symbols) => requestShotMarketData<Array<[string, SplitHistory | null]> | null>("getSplitHistoryBatch", [symbols])
+      .then((answers) => answers ? new Map(answers) : null),
+    getHolders: (symbol, exchange) => requestShotDataset<HolderData>("getHolders", [symbol, exchange]),
+    getSecFilings: (symbol, count, exchange) => requestShotDataset<SecFilingItem[]>("getSecFilings", [symbol, count, exchange], reviveSecFilings),
+    getSecFilingsPage: (symbol, query, exchange) => requestShotDataset<SecFilingsPage>("getSecFilingsPage", [symbol, query, exchange],
+      (page) => ({ ...page, filings: reviveSecFilings(page.filings) })),
     // The page holds no session credential, so verified cloud reads such as
     // Form 4 content would fail as signed out if the page made them itself.
     getSecFilingDocuments: (filing) => requestShotMarketData<SecFilingDocument[]>("getSecFilingDocuments", [filing]),
@@ -387,7 +422,7 @@ function createShotDataProvider(payload: DesktopPaneShotPayload): DataProvider {
         return true;
       });
       if (fresh.length > 0) {
-        void requestShotMarketData<QuoteBatchResult[]>("getQuotesBatch", [fresh, {}])
+        void requestShotMarketData<QuoteBatchResult[]>("getQuotesBatch", [fresh, {}], AbortSignal.timeout(STREAMED_QUOTES_WAIT_MS))
           .then((results) => results.forEach((result, index) => {
             const target = fresh[index];
             if (target && result?.quote) onQuote(target, result.quote);
@@ -418,11 +453,13 @@ function createShotDataProvider(payload: DesktopPaneShotPayload): DataProvider {
 
 function createShotAppServices(payload: DesktopPaneShotPayload, externalPlugins: LoadedExternalPlugin[]) {
   const dataProvider = createShotDataProvider(payload);
+  const persistence = new JsonPersistence();
+  for (const { pluginId, key, value } of payload.deviceState ?? []) persistence.pluginState.set(pluginId, key, value);
   return createAppRuntime({
     config: payload.config,
     plugins: getLoadablePlugins(externalPlugins),
     dataProvider,
-    persistence: new JsonPersistence(),
+    persistence,
     tickerRepository: new JsonTickerRepository(undefined, payload.tickers),
     registryOptions: {
       enableCapabilityHandlers: false,
@@ -476,7 +513,7 @@ function HydratePayload({
     }
     dispatch({ type: "SET_INITIALIZED" });
 
-    return waitForShotReadiness();
+    return waitForShotReadiness(payload.readTickerReport);
   }, [dispatch, payload]);
 
   return children;
@@ -498,6 +535,8 @@ function CaptureShotSemanticUi() {
   return null;
 }
 
+const NO_CHART_ROWS: ReadonlyMap<string, number> = new Map();
+
 function ShotPane({ payload, registry }: { payload: DesktopPaneShotPayload; registry: PluginRegistry }) {
   const instance = payload.config.layout.instances.find((entry) => entry.instanceId === payload.paneId);
   if (!instance) throw new Error(`Pane instance ${payload.paneId} is missing from the screenshot layout.`);
@@ -510,34 +549,52 @@ function ShotPane({ payload, registry }: { payload: DesktopPaneShotPayload; regi
     config: payload.config,
     paneState: payload.paneState,
   } as Pick<AppState, "config" | "paneState">;
-  const title = getPaneDisplayTitle(titleState, instance, pane, registry.panes);
+  // The title the pane gives itself once open (RRG's "RRG vs BTC-USD"), as the app shows it, else the one it opened with.
+  const liveTitle = useAppSelector((state) => {
+    const live = findPaneInstance(state.config.layout, payload.paneId);
+    return live ? getPaneDisplayTitle(state, live, pane, registry.panes) : null;
+  });
+  const title = liveTitle ?? getPaneDisplayTitle(titleState, instance, pane, registry.panes);
   const width = payload.widthCells;
   const [height, setHeight] = useState(payload.heightCells);
+  const [chartRows, setChartRows] = useState<ReadonlyMap<string, number>>(NO_CHART_ROWS);
   useEffect(() => {
     let cancelReadiness: (() => void) | null = null;
-    window.__GLOOM_CLI_SHOT_RESIZE__ = (heightCells) => {
+    const settleAgain = () => {
       window.__GLOOM_CLI_SHOT_READY__ = false;
-      setHeight(heightCells);
       cancelReadiness?.();
       cancelReadiness = waitForShotReadiness();
+    };
+    window.__GLOOM_CLI_SHOT_RESIZE__ = (heightCells) => {
+      settleAgain();
+      setHeight(heightCells);
+    };
+    window.__GLOOM_CLI_SHOT_FIT_CHARTS__ = (rowsByChart) => {
+      settleAgain();
+      setChartRows(new Map(Object.entries(rowsByChart)));
     };
     return () => {
       cancelReadiness?.();
       delete window.__GLOOM_CLI_SHOT_RESIZE__;
+      delete window.__GLOOM_CLI_SHOT_FIT_CHARTS__;
     };
   }, []);
   // PORT keeps what its basket covers, so a capture never reads as the whole account.
   return (
     <PaneShotFrame paneId={instance.instanceId} title={title} width={width} height={height} statusLine={payload.statusLine === true} preserveStatus={["time-sales", "gpu", "hiring", "apps", "catalysts", "litigation", "perps", "members", "analytics"].includes(pane.id)}>
-      {(bodyFrame) => <PaneContent
-        component={pane.component}
-        paneId={instance.instanceId}
-        paneType={instance.paneId}
-        title={title}
-        focused
-        width={bodyFrame.width ?? 1}
-        height={bodyFrame.height ?? 1}
-      />}
+      {(bodyFrame) => (
+        <CaptureChartRowsContext.Provider value={chartRows}>
+          <PaneContent
+            component={pane.component}
+            paneId={instance.instanceId}
+            paneType={instance.paneId}
+            title={title}
+            focused
+            width={bodyFrame.width ?? 1}
+            height={bodyFrame.height ?? 1}
+          />
+        </CaptureChartRowsContext.Provider>
+      )}
     </PaneShotFrame>
   );
 }
@@ -547,6 +604,10 @@ async function render() {
   if (!payload) throw new Error("Missing CLI pane screenshot payload.");
   const rootElement = document.getElementById("root");
   if (!rootElement) throw new Error("Missing root element.");
+  // A report's text puts the reader's clock beside each UTC time, as the CLI's own text does.
+  setDisplayTimeZone(payload.readerTimeZone);
+  // News and footer times read on the clock the reader set, in a picture too, where UTC times stay alone.
+  setReaderClockZone(payload.readerClockZone);
   installShotFetchTracker();
   installShotCloudApiTransport();
   installShotHttpFetchTransport();
@@ -584,7 +645,11 @@ async function render() {
             }}>
               <HydratePayload payload={payload}>
                 <ChartSnapshotContext.Provider value={payload.chartModel ?? null}>
-                  <ShotPane payload={payload} registry={services.pluginRegistry} />
+                  <TickerSnapshotLoadTracker.Provider value={payload.readTickerReport ? beginShotWork : null}>
+                    <TableColumnFitContext.Provider value={payload.everyColumn !== true}>
+                      <ShotPane payload={payload} registry={services.pluginRegistry} />
+                    </TableColumnFitContext.Provider>
+                  </TickerSnapshotLoadTracker.Provider>
                 </ChartSnapshotContext.Provider>
               </HydratePayload>
             </AppProvider>

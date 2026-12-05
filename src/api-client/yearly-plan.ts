@@ -7,10 +7,8 @@ import type {
 } from "./types/billing";
 
 /**
- * The yearly billing switch's answers, checked before anything is shown: an
- * offer whose figures disagree, a review whose lines do not add up to its
- * total, or a link that is not Stripe's own hosted invoice is never shown
- * as it came.
+ * The yearly billing switch's answers, checked before anything is shown: an offer whose figures
+ * disagree, a review whose lines do not add up to its total, or a link that is not Stripe's own hosted invoice is never shown as it came.
  */
 
 function isCents(value: unknown): value is number {
@@ -26,7 +24,7 @@ function optionalString(value: unknown): string | null {
 }
 
 /** Stripe's hosted invoice page, else null. */
-export function hostedInvoiceUrl(value: unknown): string | null {
+function hostedInvoiceUrl(value: unknown): string | null {
   if (typeof value !== "string") return null;
   try {
     const url = new URL(value);
@@ -38,7 +36,7 @@ export function hostedInvoiceUrl(value: unknown): string | null {
   }
 }
 
-export function readYearlyOffer(value: unknown): CloudYearlyOffer | null {
+function readYearlyOffer(value: unknown): CloudYearlyOffer | null {
   const offer = record(value);
   if (
     offer.currency !== "usd"

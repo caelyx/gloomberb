@@ -161,14 +161,15 @@ export function pricePointIntegrity(point: PricePoint): PriceHistoryIntegrity | 
   });
 }
 
-/** Calculation/display fields deliberately exclude the contradictory source row. */
-export function pricePointValues(point: PricePoint, integrity = pricePointIntegrity(point)) {
-  const value = (number: number | undefined) => !integrity && isFiniteNumber(number) ? number : null;
+/** A contradictory range does not invalidate the separately reported close and volume. */
+export function pricePointValues(point: PricePoint & { integrity?: PriceHistoryIntegrity }, integrity = point.integrity ?? pricePointIntegrity(point)) {
+  const value = (number: number | undefined) => isFiniteNumber(number) ? number : null;
   // A wick too far from the body to have traded is left out; the rest of the bar stands.
   const wicks = pricePointWicks(point);
   return {
     // An open alone outside the bar's range is withheld; the rest of the bar stands (pricePointOpenWithheld).
-    open: pricePointOpenWithheld(point) ? null : value(point.open), high: value(wicks.high), low: value(wicks.low),
+    open: integrity || pricePointOpenWithheld(point) ? null : value(point.open),
+    high: integrity ? null : value(wicks.high), low: integrity ? null : value(wicks.low),
     close: value(point.close), volume: value(point.volume),
     ...(integrity ? { integrity } : {}),
   };
@@ -178,13 +179,11 @@ export function pricePointValues(point: PricePoint, integrity = pricePointIntegr
 export const CONTRADICTORY_PRICES = "contradictory prices";
 
 /**
- * "2 bars have contradictory prices; left blank.", or undefined for none: the bars a view shows blank because their
- * high, low, open and close contradict each other. Only views that show those bars say it; a figure read across them
- * names itself instead (priceReturnIntegrityNotice).
+ * What a view says of bars whose range is withheld, without implying their closes were discarded.
  */
 export function priceHistoryIntegrityNotice(count: number): string | undefined {
   return count > 0
-    ? `${count === 1 ? "1 bar has" : `${count} bars have`} ${CONTRADICTORY_PRICES}; left blank.`
+    ? `${count === 1 ? "1 bar has" : `${count} bars have`} ${CONTRADICTORY_PRICES}; open, high and low are blank, close and volume kept where reported.`
     : undefined;
 }
 
@@ -195,11 +194,21 @@ export const MISSING_VOLUME_TEXT = "\u2014";
  * "2 of 178 bars have no reported volume (\u2014)": the bars of a history that reports volume whose own is missing,
  * such as a coin's hours its trading venues did not report, which are never read as 0. `missing` counts only bars
  * without a reason of their own (still forming, rebuilt, prices left blank as contradictory, the latest trade).
- * Undefined when there are none.
+ * `closeOnly` counts those of them with a close and no open, high or low either (closeOnlyCount), the day after the
+ * bell a source has only the close of: "1 of 251 bars has a close only: no reported open, high, low or volume
+ * (\u2014)", where naming the volume alone left three more blank columns unexplained. Undefined when there are none.
  */
-export function missingVolumeNotice(missing: number, total: number): string | undefined {
+export function missingVolumeNotice(missing: number, total: number, closeOnly = 0): string | undefined {
   if (missing <= 0) return undefined;
-  return `${missing} of ${total} ${missing === 1 && total === 1 ? "bar" : "bars"} ${missing === 1 ? "has" : "have"} no reported volume (${MISSING_VOLUME_TEXT})`;
+  const bars = `${missing} of ${total} ${missing === 1 && total === 1 ? "bar" : "bars"} ${missing === 1 ? "has" : "have"}`;
+  if (closeOnly >= missing) return `${bars} a close only: no reported open, high, low or volume (${MISSING_VOLUME_TEXT})`;
+  const volume = `${bars} no reported volume (${MISSING_VOLUME_TEXT})`;
+  return closeOnly > 0 ? `${volume}; ${closeOnly} of them ${closeOnly === 1 ? "has" : "have"} no reported open, high or low either` : volume;
+}
+
+/** The bars with a close and no open, high or low: of a history's bars without reported volume, the ones that are a close alone. */
+export function closeOnlyCount(bars: readonly PriceOnlyCandidate[]): number {
+  return bars.filter((bar) => bar.close != null && bar.open == null && bar.high == null && bar.low == null).length;
 }
 
 /** Bars spaced less than this apart are intraday; daily bars can be stamped at a session open, hours from midnight. */
@@ -211,7 +220,7 @@ const INTRADAY_BAR_MAX_MS = 20 * 60 * 60 * 1000;
  * bars): less than a bar after it, off the bars' grid. It belongs to that bar, as charts fold it in (live-bars.ts), so
  * it has no volume of its own and is never a bar without reported volume. `times` may be in any order.
  */
-export function latestTradeIndex(times: readonly number[]): number {
+function latestTradeIndex(times: readonly number[]): number {
   const order = times.map((time, index) => ({ time, index }))
     .filter(({ time }) => Number.isFinite(time))
     .sort((left, right) => left.time - right.time);
@@ -229,16 +238,65 @@ function barTime(date: Date | string | number | undefined): number {
   return typeof date === "string" ? Date.parse(date) : Number.NaN;
 }
 
+/** The fields priceOnlyPoint reads of a bar, as a price point, a history row or a chart point carries them. */
+export interface PriceOnlyCandidate {
+  date?: Date | string | number;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  close?: number | null;
+  volume?: number | null;
+}
+
+/**
+ * Where an intraday history's newest point is a price on its own rather than a bar, or null. Either the latest trade
+ * off the bars' grid, inside the bar before it (latestTradeIndex), or a price some sources stamp as a bar after the
+ * last one: one price for its open, high, low and close, with a volume of 0 or none, after a bar that traded, at a
+ * price of its own or a bar's time or more after it. That one is a session's closing auction price at several venues
+ * (15:30 in Tokyo after the 15:20 bar), whose shares are in the day's bar and not in this point. Neither has volume of
+ * its own: a 0 there is no bar that traded nothing, and no view shows or counts it as one. A thin listing's bar that
+ * traded nothing repeats the close before it on the grid and keeps its 0, as does a day's flat bar without volume.
+ * `bars` may be in any order.
+ */
+export function priceOnlyPoint(bars: readonly PriceOnlyCandidate[]): { index: number; insideBar: boolean } | null {
+  const times = bars.map((bar) => barTime(bar.date));
+  const latestTrade = latestTradeIndex(times);
+  if (latestTrade >= 0) return { index: latestTrade, insideBar: true };
+  const order = times.map((time, index) => ({ time, index }))
+    .filter(({ time }) => Number.isFinite(time))
+    .sort((left, right) => left.time - right.time);
+  if (order.length < 3) return null;
+  const step = medianBarGap(order.slice(0, -1).map(({ time }) => time));
+  if (step == null || step >= INTRADAY_BAR_MAX_MS) return null;
+  const last = bars[order.at(-1)!.index]!;
+  const before = bars[order.at(-2)!.index]!;
+  const price = last.close;
+  const flat = isFiniteNumber(price) && last.open === price && last.high === price && last.low === price;
+  const traded = isFiniteNumber(before.volume) && before.volume > 0;
+  const apart = price !== before.close || order.at(-1)!.time - order.at(-2)!.time > step;
+  return flat && !last.volume && traded && apart ? { index: order.at(-1)!.index, insideBar: false } : null;
+}
+
+/**
+ * The bars with a price-only point's volume (priceOnlyPoint) of 0 read as none, so no table prints 0 for it and no
+ * chart draws or reads a column of it. The same array when there is none to clear.
+ */
+export function withoutPriceOnlyVolume<T extends PriceOnlyCandidate>(bars: T[]): T[] {
+  const point = priceOnlyPoint(bars);
+  if (!point || bars[point.index]!.volume !== 0) return bars;
+  return bars.map((bar, index) => index === point.index ? { ...bar, volume: null } as T : bar);
+}
+
 /**
  * The bars of a history that reports volume left without it for no reason of their own: not still forming, not
- * rebuilt from hourly bars, not blank for contradictory prices and not the latest trade (latestTradeIndex), as
- * `history` counts them. 0 for a history that reports no volume at all, such as an index or a currency pair.
+ * rebuilt from hourly bars, not blank for contradictory prices and not a price on its own (priceOnlyPoint), as
+ * `history` counts them. None for a history that reports no volume at all, such as an index or a currency pair.
  */
-export function missingVolumeCount(bars: readonly {
-  volume: number | null; integrity?: unknown; partial?: boolean; filled?: boolean; date?: Date | string | number;
-}[]): number {
-  if (!bars.some((bar) => bar.volume != null)) return 0;
-  const latestTrade = latestTradeIndex(bars.map((bar) => barTime(bar.date)));
+export function missingVolumeBars<T extends PriceOnlyCandidate & {
+  volume: number | null; integrity?: unknown; partial?: boolean; filled?: boolean;
+}>(bars: readonly T[]): T[] {
+  if (!bars.some((bar) => bar.volume != null)) return [];
+  const priceOnly = priceOnlyPoint(bars)?.index;
   return bars.filter((bar, index) => bar.volume == null && !bar.integrity && !bar.partial && !bar.filled
-    && index !== latestTrade).length;
+    && index !== priceOnly);
 }

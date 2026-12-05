@@ -1,6 +1,8 @@
 import { handleHttpProxy } from "./http-proxy";
 import { anonymousRateKey, createProxySessionGate } from "./proxy-session";
-import { HTTP_PROXY_PATH, WEB_DIRECT_HOSTS } from "../../utils/plugin-proxy-hosts";
+import { HTTP_PROXY_PATH, WEB_DIRECT_HOSTS, WEB_DIRECT_WS_HOSTS } from "../../utils/plugin-proxy-hosts";
+import { SESSION_BINDING_HEADER, SESSION_BINDING_META } from "../../api-client/session-cookie";
+import { sessionCookieBinding } from "./session-binding";
 
 interface StaticAssetsBinding {
   fetch(request: Request): Promise<Response>;
@@ -39,29 +41,16 @@ const API_PATH = /^\/api(?:\/|$)/;
 const APPLE_APP_SITE_ASSOCIATION_PATH = "/.well-known/apple-app-site-association";
 const ROBOTS_PATH = "/robots.txt";
 /**
- * Files the web build names after their contents (`main-<hash>.js`, the launch
- * frame, the bundled plugins: `withContentHash` in scripts/build-web.ts, the
- * first 16 hex digits of a SHA-256). A name never serves other bytes, so a
- * browser keeps them for a year without asking again; the bundle audit checks
- * each such name against its file. Lazy chunks keep plain names and are
- * revalidated as before.
+ * Files the web build names after their contents (`main-<hash>.js`, the launch frame, the bundled
+ * plugins: `withContentHash` in scripts/build-web.ts, the first 16 hex digits of a SHA-256).
  */
 export const IMMUTABLE_ASSET_PATH = /^\/assets\/.+-[a-f0-9]{16}\.(?:js|css)$/;
 const IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable";
-/**
- * The icons and the install manifest keep their names from build to build.
- * The browser asked whether each had changed before the first paint of every
- * open; a copy up to a day old does no harm.
- */
+/** The icons and the install manifest keep their names from build to build. */
 const DAILY_ASSET_PATH = /^\/(?:favicon\.(?:ico|svg)|manifest\.webmanifest|app-icon-\d+\.png)$/;
 const DAILY_CACHE_CONTROL = "public, max-age=86400";
 
-/**
- * Crawling stays allowed on purpose. Deep links are kept out of the index by
- * the `x-robots-tag` header on their HTML, which a crawler only sees if it may
- * fetch the page. A `Disallow` would leave already indexed URLs stuck as
- * "Indexed, though blocked by robots.txt".
- */
+/** Crawling stays allowed on purpose. */
 const ROBOTS_TXT = "User-agent: *\nAllow: /\n";
 
 /**
@@ -94,29 +83,29 @@ type ApiFetch = (request: Request) => Promise<Response>;
 const proxySessions = createProxySessionGate({ sessionUrl: `${API_ORIGIN}/auth/get-session` });
 
 /**
- * Google Identity Services, which draws Google One Tap for signed-out
- * visitors: its script, the frame and requests it makes, and its stylesheet,
- * each by the narrowest path Google documents. The script is only added to
- * the page when the prompt is about to be asked for.
+ * The desktop app's own links. Open in Desktop App hands one to the system
+ * from a hidden frame (renderers/browser/ui-host.tsx), and a frame may only go
+ * where `frame-src` says. The scheme loads no page: the browser asks before
+ * it passes the link to the app, or does nothing when no app answers it.
  */
-const GOOGLE_IDENTITY = "https://accounts.google.com/gsi/";
+const DESKTOP_APP_LINKS = "gloomberb:";
 
 /**
  * What the page may fetch: itself (the API and the plugin proxy are both
- * same-origin), the app's own hosts, Google sign-in, and the plugin hosts the
- * browser calls directly. Every other plugin host goes through the proxy.
+ * same-origin), the app's own hosts, and the plugin hosts the browser calls
+ * directly. Every other plugin host goes through the proxy.
  */
 const CONNECT_SRC = [
   "'self'",
   "https://api.github.com",
   "https://plugins.gloom.sh",
   "https://gloom.sh",
-  GOOGLE_IDENTITY,
   ...WEB_DIRECT_HOSTS.map((host) => `https://${host}`),
+  ...WEB_DIRECT_WS_HOSTS.map((host) => `wss://${host}`),
 ].join(" ");
 
 export const SECURITY_HEADERS = {
-  "content-security-policy": `default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' ${GOOGLE_IDENTITY}client; frame-src 'self' ${GOOGLE_IDENTITY}; style-src 'self' 'unsafe-inline' ${GOOGLE_IDENTITY}style; img-src 'self' data: https:; media-src 'self' https:; connect-src ${CONNECT_SRC}; form-action 'self'; upgrade-insecure-requests`,
+  "content-security-policy": `default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self'; frame-src 'self' ${DESKTOP_APP_LINKS}; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; media-src 'self' https:; connect-src ${CONNECT_SRC}; form-action 'self'; upgrade-insecure-requests`,
   "cross-origin-opener-policy": "same-origin",
   "cross-origin-resource-policy": "same-origin",
   "permissions-policy": "camera=(), geolocation=(), microphone=(), payment=(), usb=()",
@@ -168,7 +157,15 @@ async function proxyApi(request: Request, fetchApi: ApiFetch): Promise<Response>
   }
   const upstreamUrl = apiUpstreamUrl(url);
   if (!upstreamUrl) return Response.json({ error: "Not found" }, { status: 404 });
-  return fetchApi(new Request(upstreamUrl, request));
+  const response = await fetchApi(new Request(upstreamUrl, request));
+  if (url.pathname !== "/api/auth/get-session" || request.method !== "GET") return response;
+  const headers = new Headers(response.headers);
+  headers.delete(SESSION_BINDING_HEADER);
+  headers.set("cache-control", "private, no-store");
+  if (response.ok && !request.headers.has("authorization")) {
+    headers.set(SESSION_BINDING_HEADER, await sessionCookieBinding(request));
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 export async function handleRequest(request: Request, env: WorkerEnv, fetchApi: ApiFetch = fetch): Promise<Response> {
@@ -221,7 +218,12 @@ export async function handleRequest(request: Request, env: WorkerEnv, fetchApi: 
   // bare root stays indexable.
   const deepLink = url.pathname !== "/" || url.search !== "";
   const keep = IMMUTABLE_ASSET_PATH.test(url.pathname) ? "immutable" : DAILY_ASSET_PATH.test(url.pathname) ? "daily" : undefined;
-  return withSecurityHeaders(await env.ASSETS.fetch(request), { noindex: deepLink, keep });
+  const asset = withSecurityHeaders(await env.ASSETS.fetch(request), { noindex: deepLink, keep });
+  if (request.method !== "GET" || !asset.ok || !asset.headers.get("content-type")?.includes("text/html")) return asset;
+  const binding = await sessionCookieBinding(request);
+  return new HTMLRewriter().on("head", {
+    element(head) { head.prepend(`<meta name="${SESSION_BINDING_META}" content="${binding}">`, { html: true }); },
+  }).transform(asset);
 }
 
 export default {

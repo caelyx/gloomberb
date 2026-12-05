@@ -1,7 +1,7 @@
 import { readdir, readFile, stat } from "fs/promises";
 import { dirname, join, relative } from "path";
 import { WEB_BUNDLED_PLUGIN_PACKAGES } from "../src/plugins/web-bundled";
-import { WORLD_MAP_DATA_SPECIFIER } from "../src/renderers/dom/build-assets";
+import { ES2023_ARRAY_METHODS, es2023ArrayMethodsScript } from "../src/renderers/dom/build-assets";
 import { isProxiedHost } from "../src/utils/plugin-proxy-hosts";
 import { IMMUTABLE_ASSET_PATH, SECURITY_HEADERS } from "../src/renderers/cloudflare/worker";
 import { WEB_LINK_ONLY_HOSTS } from "./web-link-hosts";
@@ -111,6 +111,23 @@ for (const packageName of WEB_BUNDLED_PLUGIN_PACKAGES) {
   }
 }
 
+// Chrome before 110 and Firefox before 115 lack the ES2023 array methods: each page bundle starts with their polyfill, and a script that runs before the bundle may not call them.
+const arrayPolyfill = await es2023ArrayMethodsScript();
+const shareBundleName = named("assets/share", "main", ".js")[0];
+if (!shareBundleName) failures.push("assets/share/main-<hash>.js: missing share bundle");
+for (const entry of [appBundleName, shareBundleName]) {
+  if (entry && !(await readFile(join(root, ...entry.split("/")), "utf8")).startsWith(arrayPolyfill)) {
+    failures.push(`${entry}: does not start with the array polyfill (src/renderers/dom/es2023-array-methods.ts)`);
+  }
+}
+for (const path of outputFiles.filter((file) => file.endsWith(".js"))) {
+  const name = relative(root, path).replaceAll("\\", "/");
+  if (name === appBundleName || name === shareBundleName || name.startsWith("assets/plugins/") || name.endsWith(".chunk.js")) continue;
+  const content = await readFile(path, "utf8");
+  const called = ES2023_ARRAY_METHODS.filter((method) => new RegExp(`\\.${method}\\b`).test(content));
+  if (called.length) failures.push(`${name}: calls .${called.join(", .")} before any array polyfill has run`);
+}
+
 /**
  * Lazy chunks (see src/renderers/dom/build-assets.ts) are fetched by path the
  * first time a pane asks, so a chunk missing from the build only shows up as
@@ -125,8 +142,12 @@ for (const path of outputFiles.filter((file) => file.endsWith(".js"))) {
     }
   }
 }
-if (!appBundle.includes(`import(${JSON.stringify(WORLD_MAP_DATA_SPECIFIER)})`)) {
-  failures.push(`${appBundleName}: the world map's land data is not wired in`);
+const mapPluginName = named("assets/plugins/gloom-map", "index", ".js")[0];
+if (mapPluginName) {
+  const mapPlugin = await readFile(join(root, ...mapPluginName.split("/")), "utf8");
+  if (!mapPlugin.includes('import("./natural-earth/index.chunk.js")')) {
+    failures.push(`${mapPluginName}: the world map's land data is not wired in as a lazy chunk`);
+  }
 }
 
 /**
@@ -136,13 +157,18 @@ if (!appBundle.includes(`import(${JSON.stringify(WORLD_MAP_DATA_SPECIFIER)})`)) 
  * the browser with nothing but "Failed to fetch", while the same function
  * works on the desktop, so it is caught here instead.
  */
-const connectSrcHosts = new Set((SECURITY_HEADERS["content-security-policy"]
+const connectSrcTokens = SECURITY_HEADERS["content-security-policy"]
   .split(";")
   .map((directive) => directive.trim().split(/\s+/))
-  .find(([name]) => name === "connect-src") ?? [])
+  .find(([name]) => name === "connect-src") ?? [];
+const connectSrcHosts = new Set(connectSrcTokens
   .filter((source) => source.startsWith("https://"))
   .map((source) => new URL(source).hostname));
+const connectSrcWsHosts = new Set(connectSrcTokens
+  .filter((source) => source.startsWith("wss://"))
+  .map((source) => new URL(source).hostname));
 const unreachableHosts = new Map<string, string>();
+const unreachableWsHosts = new Map<string, string>();
 for (const path of outputFiles.filter((file) => file.endsWith(".js"))) {
   const content = await readFile(path, "utf8");
   for (const [, raw] of content.matchAll(/https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})/gi)) {
@@ -150,11 +176,21 @@ for (const path of outputFiles.filter((file) => file.endsWith(".js"))) {
     if (connectSrcHosts.has(host) || isProxiedHost(host) || WEB_LINK_ONLY_HOSTS.has(host) || unreachableHosts.has(host)) continue;
     unreachableHosts.set(host, relative(root, path));
   }
+  for (const [, raw] of content.matchAll(/wss:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,})/gi)) {
+    const host = raw!.toLowerCase();
+    if (connectSrcWsHosts.has(host) || unreachableWsHosts.has(host)) continue;
+    unreachableWsHosts.set(host, relative(root, path));
+  }
 }
 for (const [host, name] of unreachableHosts) {
   failures.push(
     `${name}: names https://${host}, which the page cannot fetch. If the web build fetches it, declare it in the plugin's hosts `
       + "and run bun run web:proxy-hosts (or list it in WEB_DIRECT_HOSTS when it sends CORS); if it is only a link, add it to scripts/web-link-hosts.ts.",
+  );
+}
+for (const [host, name] of unreachableWsHosts) {
+  failures.push(
+    `${name}: names wss://${host}, which connect-src blocks. Add it to WEB_DIRECT_WS_HOSTS in src/utils/plugin-proxy-hosts.ts if the web build connects to it.`,
   );
 }
 

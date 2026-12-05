@@ -41,6 +41,7 @@ export function resolveDataTableScrollTop(
   visibleHeight: number,
   itemCount: number,
   align: DataTableScrollAlign,
+  fromIndex?: number | null,
 ): number {
   const maxTop = Math.max(0, itemCount - visibleHeight);
   let nextTop = currentTop;
@@ -52,6 +53,9 @@ export function resolveDataTableScrollTop(
     nextTop = targetIndex;
   } else if (targetIndex >= currentTop + visibleHeight) {
     nextTop = targetIndex - visibleHeight + 1;
+  }
+  if (align !== "center" && fromIndex != null && fromIndex < targetIndex && fromIndex < nextTop) {
+    nextTop = Math.max(fromIndex, targetIndex - visibleHeight + 1);
   }
   return Math.max(0, Math.min(maxTop, nextTop));
 }

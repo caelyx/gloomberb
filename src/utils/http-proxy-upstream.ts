@@ -19,8 +19,8 @@ const REQUEST_BODY_HEADERS = ["content-encoding", "content-language", "content-l
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECTS = 5;
 
-/** Whether a proxy may reach a URL: the URL to fetch, or why not and the status to answer with. */
-export type ProxyTargetCheck = (url: string) => ProxyTargetVerdict | Promise<ProxyTargetVerdict>;
+/** Whether a proxy may send `method` to a URL: the URL to fetch, or why not and the status to answer with. */
+export type ProxyTargetCheck = (url: string, method: string) => ProxyTargetVerdict | Promise<ProxyTargetVerdict>;
 type ProxyTargetVerdict = { url: URL } | { error: string; status: number };
 
 export type ProxyUpstreamResult = { response: Response } | { error: string; status: number };
@@ -39,14 +39,8 @@ function upstreamHeaders(raw: Record<string, string>): Headers {
 }
 
 /**
- * Fetches a proxied plugin request, following redirects one hop at a time
- * instead of letting `fetch` do it, so every `Location` passes the same
- * `check` as the first URL. A host that redirects elsewhere (an open
- * redirect, a moved API) would otherwise carry the request anywhere.
- *
- * Method and header handling mirror the Fetch spec: 303, and 301/302 after a
- * POST, become a bodiless GET; credentials the plugin set are dropped when the
- * redirect leaves the origin they were meant for.
+ * Fetches a proxied plugin request, following redirects one hop at a time instead of letting `fetch`
+ * do it, so every `Location` passes the same `check` as the first URL.
  */
 export async function fetchCheckingRedirects(
   first: URL,
@@ -81,16 +75,15 @@ export async function fetchCheckingRedirects(
       // Intentional ignore: a Location that does not parse is reported as an invalid redirect, never followed.
       return { error: "The upstream sent an invalid redirect.", status: 502 };
     }
-    const target = await check(next);
+    const becomesGet = (response.status === 303 && method !== "GET" && method !== "HEAD")
+      || ((response.status === 301 || response.status === 302) && method === "POST");
+    const target = await check(next, becomesGet ? "GET" : method);
     if ("error" in target) return { error: `The upstream redirect was refused. ${target.error}`, status: 502 };
 
     if (target.url.origin !== url.origin) {
       for (const name of CROSS_ORIGIN_STRIPPED_HEADERS) headers.delete(name);
     }
-    if (
-      (response.status === 303 && method !== "GET" && method !== "HEAD")
-      || ((response.status === 301 || response.status === 302) && method === "POST")
-    ) {
+    if (becomesGet) {
       method = "GET";
       body = undefined;
       for (const name of REQUEST_BODY_HEADERS) headers.delete(name);

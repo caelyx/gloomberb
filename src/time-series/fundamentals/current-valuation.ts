@@ -9,6 +9,7 @@ import { liveForwardPE, liveTrailingPE } from "../../market-data/quotes/live-val
 import { listingEnterpriseValue } from "../../market-data/quotes/listing-enterprise-value";
 import { BANK_OR_INSURER_EBITDA, isBankOrInsurerIndustry } from "../../utils/ebitda";
 import { comparablePriceEarnings } from "../../utils/price-earnings";
+import { listingOwnsSeries } from "../../utils/statement-scope";
 import { buildTtmStatements, deriveQuarterlyStatements } from "./quarterly-ttm";
 import { sourceStatements, valuationStatements } from "./source-statements";
 import { type InternalStatement, validDate } from "./statement";
@@ -52,13 +53,8 @@ function servedTrailingPE(financials: TickerFinancials): number | null {
 }
 
 /**
- * A current EV multiple over the listing's enterprise value, the one
- * `valuation` and RV show (listingEnterpriseValue): EV/EBITDA and EV/S then
- * read one EV on every surface. A statement in another currency than the EV
- * (an ADR's EUR or TWD statements) is converted at the rate the EV's balance
- * sheet check was, as RV's EV/S converts revenue. Undefined to read the
- * statement's own (shares times the price, plus debt, less cash) where the
- * listing has none or no rate; null where it is not meaningful.
+ * A current EV multiple over the listing's enterprise value, the one `valuation` and RV show
+ * (listingEnterpriseValue): EV/EBITDA and EV/S then read one EV on every surface.
  */
 function listingEnterpriseMultiple(financials: TickerFinancials, statement: FinancialStatement, metric: string): number | null | undefined {
   if (metric !== "evEbitda" && metric !== "evSales") return undefined;
@@ -80,9 +76,8 @@ function listingStatementRate(listing: Extract<ReturnType<typeof listingEnterpri
 }
 
 /**
- * The rate a current EV multiple converted the statement at
- * (listingEnterpriseMultiple): `{ from: "EUR", rate: 1.133 }` for an ADR's
- * EUR statements under its USD EV; null in the EV's own currency.
+ * The rate a current EV multiple converted the statement at (listingEnterpriseMultiple): `{ from:
+ * "EUR", rate: 1.133 }` for an ADR's EUR statements under its USD EV; null in the EV's own currency.
  */
 export function listingStatementConversion(financials: TickerFinancials, statement: FinancialStatement): { from: string; rate: number; to: string } | null {
   const listing = listingEnterpriseValue(financials);
@@ -93,14 +88,8 @@ export function listingStatementConversion(financials: TickerFinancials, stateme
 }
 
 /**
- * The latest value of a statement-based multiple and the period it reads:
- * the regular session price (after the close, the close, dated by it) over
- * the latest period known when the quote was observed. The statements decide
- * whether there is one; a trailing P/E then takes the served one at that
- * price where there is one, so the chart ends on the P/E `valuation` prints,
- * and an EV multiple divides the listing's EV. `value` null where that period
- * gives none (a loss, EBITDA at or below zero, a missing line); null where
- * there is no period or price to read.
+ * The latest value of a statement-based multiple and the period it reads: the regular session price
+ * (after the close, the close, dated by it) over the latest period known when the quote was observed.
  */
 function currentDerivedValuation(
   financials: TickerFinancials,
@@ -114,6 +103,11 @@ function currentDerivedValuation(
   if (!quoteDate || !isFiniteNumber(quote?.price) || quote.price <= 0) return null;
   const current = currentValuationPrice(quote);
   if (!current) return null;
+  if (metric === "trailingPE" && financials.statementScope) {
+    const earnings = financials.fundamentals?.scopedEarnings;
+    const statement = earnings && [...financials.quarterlyStatements, ...financials.annualStatements].find(row => row.date === earnings.periodEnd);
+    return statement ? { value: servedTrailingPE(financials), date: current.date, statement } : null;
+  }
   const quoteTime = quoteDate.getTime();
   // Select the latest known period first. Missing inputs, a loss or incompatible
   // currency cannot make an older period's denominator current again.
@@ -172,21 +166,36 @@ export function currentDerivedValuationPoint(
 }
 
 /**
- * The value GE's trailing-twelve-months series of a statement multiple ends
- * on, and the quarter its period ends with: the figure RV's added EV/EBITDA
- * column shows, so the two never disagree. `value` null with the reason where
- * it is not meaningful (`notMeaningful`, GE's N/M); null where GE draws no
- * current point and has no reason for it.
+ * The value GE's trailing-twelve-months series of a statement multiple ends on, and the quarter its
+ * period ends with: the figure RV's added EV/EBITDA column shows, so the two never disagree.
  */
+const ANNUAL_EBITDA_MAX_AGE_MS = 550 * 86_400_000;
+
 export function currentTrailingValuation(
   financials: TickerFinancials,
   metric: "evEbitda" | "evSales",
-): { value: number | null; notMeaningful?: string; periodEnd: string; statement: FinancialStatement } | null {
+): { value: number | null; notMeaningful?: string; periodEnd: string; statement: FinancialStatement; annual?: true } | null {
+  if (!listingOwnsSeries(financials)) return null;
   const current = currentValuation(financials, "ttm", metric);
-  if (!current) return null;
-  const dated = { periodEnd: current.statement.date.slice(0, 10), statement: current.statement };
-  if (current.value !== null) return { value: current.value, ...dated };
-  const notMeaningful = metric === "evEbitda" ? ebitdaNotMeaningful(financials, current.statement) : undefined;
+  if (current) {
+    const dated = { periodEnd: current.statement.date.slice(0, 10), statement: current.statement };
+    if (current.value !== null) return { value: current.value, ...dated };
+    const notMeaningful = metric === "evEbitda" ? ebitdaNotMeaningful(financials, current.statement) : undefined;
+    if (notMeaningful) return { value: null, notMeaningful, ...dated };
+  }
+  // HK/CN issuers often omit D&A in Q1/Q3 reports: fall back to the latest
+  // fiscal year (within 550 days of the quote) when trailing quarters lack it.
+  if (metric !== "evEbitda") return null;
+  const quoteTime = validDate(financials.quote?.lastUpdated)?.getTime();
+  if (!quoteTime) return null;
+  const annualStatements = sourceStatements(financials, "annual", metric).statements;
+  const annual = currentDerivedValuation(financials, annualStatements, metric, createValuationCurrencyContext(financials));
+  if (!annual) return null;
+  const annualTime = Date.parse(annual.statement.date);
+  if (!Number.isFinite(annualTime) || quoteTime - annualTime > ANNUAL_EBITDA_MAX_AGE_MS) return null;
+  const dated = { periodEnd: annual.statement.date.slice(0, 10), statement: annual.statement, annual: true as const };
+  if (annual.value !== null) return { value: annual.value, ...dated };
+  const notMeaningful = ebitdaNotMeaningful(financials, annual.statement);
   return notMeaningful ? { value: null, notMeaningful, ...dated } : null;
 }
 
@@ -197,10 +206,8 @@ function currentValuation(financials: TickerFinancials, period: SeriesPeriod | u
 }
 
 /**
- * Why a valuation series ends on no value: EV/EBITDA is N/M for a bank or an
- * insurer, and over EBITDA at or below zero, as RV reads it. The period the
- * series would end on dates it. Undefined for any other series, or where its
- * current value is there.
+ * Why a valuation series ends on no value: EV/EBITDA is N/M for a bank or an insurer, and over EBITDA
+ * at or below zero, as RV reads it.
  */
 export function valuationNotMeaningful(financials: TickerFinancials, source: SecuritySeriesSource): { reason: string; asOf: string } | undefined {
   const [namespace, metric = ""] = canonicalTimeSeriesFieldId(source.fieldId).split(".");
@@ -224,20 +231,18 @@ export function valuationNotMeaningful(financials: TickerFinancials, source: Sec
 }
 
 /**
- * The trailing twelve months of a statement line the way GE's `ttm` series
- * reads it (four consecutive quarters, a fiscal fourth quarter completed from
- * its year): the latest one, or null when the latest window is incomplete.
+ * The trailing twelve months of a statement line the way GE's `ttm` series reads it (four consecutive
+ * quarters, a fiscal fourth quarter completed from its year): the latest one, or null when the latest window is incomplete.
  */
 export function latestTrailingStatement(financials: TickerFinancials): FinancialStatement | null {
+  if (!listingOwnsSeries(financials)) return null;
   const selected = sourceStatements(financials, "ttm");
   return selected.statements.at(-1) ?? null;
 }
 
 /**
- * The periods a Current multiple is read from: the selected ones, and beside
- * fiscal years the trailing twelve months the quarters after them sum to, so a
- * fiscal year's EPS never prices today once later quarters are reported. A
- * fiscal year is itself a trailing twelve months at its end.
+ * The periods a Current multiple is read from: the selected ones, and beside fiscal years the trailing
+ * twelve months the quarters after them sum to, so a fiscal year's EPS never prices today once later quarters are reported.
  */
 export function currentValuationStatements(
   financials: TickerFinancials,

@@ -45,10 +45,16 @@ const assetDataPayloads: Record<string, PayloadBuilder> = {
   getExchangeRate: (fromCurrency) => ({ fromCurrency }),
   search: (query, context) => ({ query, context }),
   getSecFilings: (ticker, count, exchange, context) => ({ ticker, count, exchange, context }),
+  getSecFilingsPage: (ticker, query, exchange, context) => ({ ticker, query, exchange, context }),
   getHolders: (ticker, exchange, context) => ({ ticker, exchange, context }),
   getAnalystResearch: (ticker, exchange, context) => ({ ticker, exchange, context }),
   getCorporateActions: (ticker, exchange, context) => ({ ticker, exchange, context }),
   // An abort signal does not cross the bridge; the caller stops waiting instead.
+  getSplitHistoryBatch: (symbols) => ({ symbols }),
+  getIssuerListings: (symbol, exchange, options) => {
+    const related = (options as { related?: boolean } | undefined)?.related;
+    return related ? { symbol, exchange, related } : { symbol, exchange };
+  },
   getTickerChanges: (symbol) => ({ symbol }),
   getSecFilingDocuments: (filing) => ({ filing }),
   getSecFilingContent: (filing) => ({ filing }),
@@ -110,7 +116,7 @@ export function createRemoteAssetDataClient(): RemoteAssetDataClient {
       payload: { targets },
       ...handlers,
     }),
-    dispatch: (target, quote) => quoteSubscriptions.dispatch(target, quote),
+    dispatch: (target, quote, ticks) => quoteSubscriptions.dispatch(target, quote, ticks),
     onClockOffset: setForwardedServerClockOffset,
     onError: (error) => console.error("Failed to subscribe to backend quotes", error),
   });

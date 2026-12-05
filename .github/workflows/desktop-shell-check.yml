@@ -14,12 +14,17 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - ".github/actions/inno-setup/**"
+      - ".github/actions/setup-bun/**"
       - ".github/workflows/desktop-shell-check.yml"
       - "electrobun.config.ts"
       - "patches/electrobun-devkit@*.patch"
+      - "scripts/electrobun-toolchain.*"
+      - "scripts/electrobun-url-open-relay.ts"
       - "scripts/patch-electrobun-devkit.ts"
       - "scripts/desktop-measure/**"
       - "src/renderers/electrobun/bun/window/**"
+      - "src/renderers/electrobun/native/**"
 
 concurrency:
   group: desktop-shell-check-${{ github.ref }}
@@ -40,7 +45,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: ./.github/actions/setup-bun
         with:
@@ -104,7 +109,7 @@ jobs:
             echo "| installed Gloom.app after the updates (du KiB) | $(du -sk /Applications/Gloom.app | cut -f1) |"
           } | tee -a "$GITHUB_STEP_SUMMARY" > sizes.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: desktop-shell-macos-arm64
@@ -119,7 +124,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -195,7 +200,7 @@ jobs:
             echo "| installed app after the updates | $(du -sb "$HOME/.local/share/com.vincelwt.gloomberb/stable/app" | cut -f1) |"
           } | tee -a "$GITHUB_STEP_SUMMARY" > sizes.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: desktop-shell-linux-x64
@@ -225,7 +230,7 @@ jobs:
             runner: windows-11-arm
             renderer: webview2
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: ./.github/actions/setup-bun
         with:
@@ -237,8 +242,9 @@ jobs:
           if ("${{ matrix.renderer }}" -eq "webview2") { $env:GLOOM_WINDOWS_RENDERER = "native" }
           ./scripts/build-windows-desktop-package.ps1
 
+      # The release's pinned Inno Setup, so this checks the compiler it ships with.
       - name: Install Inno Setup
-        run: choco install innosetup -y --no-progress
+        uses: ./.github/actions/inno-setup
 
       - name: Build the installer
         shell: pwsh
@@ -297,7 +303,7 @@ jobs:
           if (Test-Path sizes.md) { Get-Content sizes.md | Add-Content $env:GITHUB_STEP_SUMMARY }
           Get-ChildItem artifacts -File | ForEach-Object { "| $($_.Name) | $($_.Length) |" } | Add-Content sizes.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: desktop-shell-windows-${{ matrix.machine }}-${{ matrix.renderer }}

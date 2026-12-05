@@ -1,3 +1,5 @@
+import { utcDay as utcDate } from "../../utils/day-format";
+import { isCurrencyPairListing, fxTradingDayAt } from "../../utils/fx-market-hours";
 import { zonedDateKey } from "../../utils/zoned-date-time";
 import {
   isAlwaysOpenExchange,
@@ -15,26 +17,15 @@ export type BarPeriod = "week" | "month";
 export interface BarPeriodToDate {
   period: BarPeriod;
   /**
-   * The last day the bar covers so far, `YYYY-MM-DD` at its venue: the latest
-   * session that closed in the period, or today while a session trades (every
-   * day for a coin). Null when the venue's sessions are unknown.
+   * The last day the bar covers so far, `YYYY-MM-DD` at its venue: the latest session that closed in the
+   * period, or today while a session trades (every day for a coin; for a currency pair the FX trading day, which turns at 17:00 New York, or the Friday that closed the FX week).
    */
   through: string | null;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
 
-function utcDate(time: number): string {
-  return new Date(time).toISOString().slice(0, 10);
-}
-
-/**
- * The first day after the calendar period a bar dated `date` falls in: the
- * next month's 1st, or the Monday after its week. Weekly bars are dated by
- * the Monday their week starts, a holiday Monday included (Labor Day week's
- * is 7 Sep 2026), and on every venue, Sunday-to-Thursday ones too; a bar
- * dated by its week's first session (Tue 8 Sep) is read in the same week.
- */
+/** The first day after the calendar period a bar dated `date` falls in: the next month's 1st, or the Monday after its week. */
 function periodEnd(date: string, period: BarPeriod): string | null {
   const start = Date.parse(`${date.slice(0, 10)}T00:00:00Z`);
   if (!Number.isFinite(start)) return null;
@@ -111,6 +102,7 @@ export function barPeriodToDate(date: string, period: BarPeriod, venue: string |
   if (!timeZone) {
     const today = utcDate(now);
     if (today >= end) return null;
+    if (venue && isCurrencyPairListing(undefined, venue)) return { period, through: fxDayInPeriod(start, end, now) };
     return { period, through: venue && isAlwaysOpenExchange(venue) && today >= start ? today : null };
   }
   const today = zonedDateKey(now, timeZone);
@@ -119,4 +111,21 @@ export function barPeriodToDate(date: string, period: BarPeriod, venue: string |
   if (!next || next.date >= end) return null;
   const close = latestRegularSessionClose(venue, now);
   return { period, through: close && close.date >= start && close.date < end ? close.date : null };
+}
+
+/**
+ * How far a currency pair's bar for the period from `start` to `end` runs at
+ * `now`: the FX trading day the market is on (the day in progress, or the
+ * Friday that closed the FX week), never a day the clock or the period's end
+ * names alone. On Sat 28 Nov 2026 November's bar runs through Fri 27 Nov, not
+ * the 30th. A day past the period, from its last evening (Mon 30 Nov 22:00
+ * UTC is Tue 1 Dec's), is its last weekday; one before it, none.
+ */
+function fxDayInPeriod(start: string, end: string, now: number): string | null {
+  const day = fxTradingDayAt(now);
+  if (!day || day < start) return null;
+  if (day < end) return day;
+  let last = Date.parse(`${end}T00:00:00Z`) - DAY_MS;
+  while ([0, 6].includes(new Date(last).getUTCDay())) last -= DAY_MS;
+  return utcDate(last) >= start ? utcDate(last) : null;
 }

@@ -2,19 +2,26 @@ import { useEffect, useState } from "react";
 import { Spinner, Prose } from "../../../../components";
 import { quoteBlockStyle, terminalAccentTint } from "../../../../components/ui/quote";
 import { useThemeColors } from "../../../../theme/theme-context";
-import { Box, Text, useUiCapabilities } from "../../../../ui";
+import { Box, Text, TextAttributes, useUiCapabilities } from "../../../../ui";
+import { ASK_PROSE_STYLE, ASK_QUESTION_STYLE, useAskFullView } from "./full-view-layout";
 import type { ASKGTurn } from "./model";
 
 /**
- * The question as it was asked, set apart from the answer under it as a
- * quote is: a rule down its left edge in the accent and a faint band of it.
- * Gloom's answer is the plain text that follows, so who said what reads at
- * a glance, in a live conversation and in a stored one alike.
+ * The question as it was asked, set apart from the answer under it as a quote is: a rule down its left
+ * edge in the accent and a faint band of it. The Ask tab sets it as the title of what answers it.
  */
 export function TurnQuestion({ text, width }: { text: string; width: number }) {
   const colors = useThemeColors();
   const { nativePaneChrome } = useUiCapabilities();
+  const fullView = useAskFullView();
   if (!text.trim()) return null;
+  if (fullView) {
+    return (
+      <Box data-gloom-role="askg-question" data-gloom-selectable="true" style={ASK_QUESTION_STYLE}>
+        <Prose text={text} width={width} color={colors.textBright} figures={false} />
+      </Box>
+    );
+  }
   if (nativePaneChrome) {
     return (
       <Box data-gloom-role="askg-question" data-gloom-selectable="true" style={quoteBlockStyle()}>
@@ -49,22 +56,33 @@ function useSecondsSince(since: number): number {
 }
 
 /**
- * The line under an answer still coming in: the spinner, what Gloom is doing
- * and how long it has been at it. It stays through the whole turn (a server
- * read can take twenty seconds without a row to show for it), so the
- * conversation never sits still while Gloom works, and it goes when the
- * answer is done. A call waiting on the person's approval has its own prompt.
+ * An answer still coming in: what Gloom said it is checking and what it has
+ * found so far, then the spinner with what it is doing now and how long it
+ * has been at it. Once the answer is being written its own lines are enough,
+ * so only the spinner stays.
  */
-export function TurnProgress({ turn }: { turn: ASKGTurn }) {
+export function TurnProgress({ turn, width }: { turn: ASKGTurn; width: number }) {
   const colors = useThemeColors();
+  const fullView = useAskFullView();
   const seconds = useSecondsSince(turn.startedAt);
   if (turn.status !== "streaming") return null;
   if (turn.tools.some((row) => row.status === "awaiting-confirmation")) return null;
-  const label = turn.answer.trim() ? "Gloom is writing…" : "Gloom is thinking…";
+  const writing = turn.answer.trim().length > 0;
+  const notes = writing ? [] : turn.progress?.notes ?? [];
+  // What the model is turning over says more than "thinking"; without it, the plain word.
+  const label = writing ? "Gloom is writing…" : turn.progress?.thinking ?? "Gloom is thinking…";
   return (
-    <Box flexDirection="row" paddingTop={1} gap={2} data-gloom-role="askg-progress">
-      <Spinner label={label} emphasized />
-      {seconds > 0 ? <Text fg={colors.textDim}>{`${seconds} s`}</Text> : null}
+    <Box flexDirection="column" paddingTop={1} gap={1} data-gloom-role="askg-progress">
+      {notes.map((note) => (
+        <Box key={note.id} flexDirection="column" data-gloom-role="askg-progress-note" style={fullView ? ASK_PROSE_STYLE : undefined}>
+          {note.headline ? <Text fg={colors.textBright} attributes={TextAttributes.BOLD}>{note.headline}</Text> : null}
+          <Prose text={note.body} width={width} color={note.stage === "opening" ? colors.textDim : colors.text} figures={note.stage === "finding"} />
+        </Box>
+      ))}
+      <Box flexDirection="row" gap={2}>
+        <Spinner label={label} emphasized />
+        {seconds > 0 ? <Text fg={colors.textDim}>{`${seconds} s`}</Text> : null}
+      </Box>
     </Box>
   );
 }

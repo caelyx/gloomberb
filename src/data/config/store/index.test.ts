@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "fs/promises";
 import { join } from "path";
 import { tmpdir } from "os";
-import { exportConfig, importConfig, loadConfig, sanitizeLayout, saveConfig } from "./index";
+import { claimReleaseNotes, exportConfig, importConfig, loadConfig, sanitizeLayout, saveConfig } from "./index";
 import { normalizeLoadedConfig } from "./normalize";
 import {
   CURRENT_CONFIG_VERSION,
@@ -58,6 +58,23 @@ function createSavedConfig(overrides: Record<string, unknown> = {}): Record<stri
 async function writeConfigJson(dataDir: string, config: Record<string, unknown>): Promise<void> {
   await writeFile(join(dataDir, "config.json"), JSON.stringify(config), "utf-8");
 }
+
+test("only one concurrent launch claims the release notes per profile and version", async () => {
+  const dataDir = await createTempConfigDir();
+  const claims = await Promise.all([
+    claimReleaseNotes(dataDir, "1.2.3"),
+    claimReleaseNotes(dataDir, "1.2.3"),
+  ]);
+  expect(claims.filter(Boolean)).toHaveLength(1);
+  expect(await claimReleaseNotes(dataDir, "1.2.4")).toBe(true);
+  expect(await claimReleaseNotes(dataDir, "1.2.3")).toBe(false);
+  expect(await claimReleaseNotes(await createTempConfigDir(), "1.2.3")).toBe(true);
+});
+
+test("a failed claim still lets the release notes open", async () => {
+  const dataDir = join(await createTempConfigDir(), "missing-profile");
+  expect(await claimReleaseNotes(dataDir, "1.2.3")).toBe(true);
+});
 
 test("parallel saves land one after another, in the same millisecond too", async () => {
   const dataDir = await createTempConfigDir();
@@ -215,6 +232,66 @@ test("existing users retain pending and completed plugin migrations", async () =
   expect(failed.pluginSeedFailure).toEqual({ plugins: ["polls", "tv"], gitMissing: true });
   await saveConfig({ ...failed, pluginSeedFailure: undefined });
   expect((await loadConfig(dataDir)).pluginSeedFailure).toBeUndefined();
+});
+
+test("extracted world-map, buildout, and twitter auto-migrate for upgrading users and respect disabled previous owners", async () => {
+  const dataDir = await createTempConfigDir();
+  const priorSeeded = EXTRACTED_PLUGINS
+    .filter((plugin) => !["world-map", "buildout", "twitter"].includes(plugin.id))
+    .map((plugin) => plugin.id);
+
+  // Upgrading user who kept Global Markets and Gloom Cloud enabled gets all three auto-installed.
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded }));
+  const upgrading = await loadConfig(dataDir);
+  const installed: string[] = [];
+  const result = await seedExtractedPlugins(upgrading, async (ref) => { installed.push(ref); }, dataDir);
+  expect(installed).toEqual(["gloom-sh/gloom-buildout", "gloom-sh/gloom-twitter", "gloom-sh/gloom-map"]);
+  expect(result.installed).toEqual(["buildout", "twitter", "world-map"]);
+
+  // User who disabled Global Markets does not get world-map force-installed, while buildout and twitter still install.
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded, disabledPlugins: ["global-markets"] }));
+  const withoutGlobalMarkets = await loadConfig(dataDir);
+  const installedWithoutMap: string[] = [];
+  const resultWithoutMap = await seedExtractedPlugins(withoutGlobalMarkets, async (ref) => { installedWithoutMap.push(ref); }, dataDir);
+  expect(installedWithoutMap).toEqual(["gloom-sh/gloom-buildout", "gloom-sh/gloom-twitter"]);
+  expect(resultWithoutMap.seeded).toContain("world-map");
+
+  // User who disabled the retired market-overview group also skips world-map.
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded, disabledPlugins: ["market-overview"] }));
+  const withoutMarketOverview = await loadConfig(dataDir);
+  const installedWithoutOverview: string[] = [];
+  await seedExtractedPlugins(withoutMarketOverview, async (ref) => { installedWithoutOverview.push(ref); }, dataDir);
+  expect(installedWithoutOverview).not.toContain("gloom-sh/gloom-map");
+});
+
+test("extracted bio, gov, alt-data-feeds, and power packs auto-migrate and respect disabled previous owners", async () => {
+  const dataDir = await createTempConfigDir();
+  const newIds = ["bio", "gov", "alt-data-feeds", "power"];
+  const priorSeeded = EXTRACTED_PLUGINS.filter((plugin) => !newIds.includes(plugin.id)).map((plugin) => plugin.id);
+
+  // Upgrading user with defaults gets all four packs auto-installed.
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded }));
+  const installed: string[] = [];
+  const res = await seedExtractedPlugins(await loadConfig(dataDir), async (ref) => { installed.push(ref); }, dataDir);
+  expect(installed).toEqual(["gloom-sh/gloom-bio", "gloom-sh/gloom-gov", "gloom-sh/gloom-alt-data", "gloom-sh/gloom-power"]);
+  expect(res.installed).toEqual(newIds);
+
+  // Disabling alt-data skips alt-data-feeds and power, but keeps bio and gov (since gloomberb-cloud is still enabled).
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded, disabledPlugins: ["alt-data"] }));
+  const withoutAltData: string[] = [];
+  await seedExtractedPlugins(await loadConfig(dataDir), async (ref) => { withoutAltData.push(ref); }, dataDir);
+  expect(withoutAltData).toEqual(["gloom-sh/gloom-bio", "gloom-sh/gloom-gov"]);
+
+  // Disabling only one of clinical-trials/openfda still installs bio; disabling both skips bio.
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded, disabledPlugins: ["clinical-trials"] }));
+  const oneBioDisabled: string[] = [];
+  await seedExtractedPlugins(await loadConfig(dataDir), async (ref) => { oneBioDisabled.push(ref); }, dataDir);
+  expect(oneBioDisabled).toContain("gloom-sh/gloom-bio");
+
+  await writeConfigJson(dataDir, createSavedConfig({ seededPlugins: priorSeeded, disabledPlugins: ["clinical-trials", "openfda"] }));
+  const bothBioDisabled: string[] = [];
+  await seedExtractedPlugins(await loadConfig(dataDir), async (ref) => { bothBioDisabled.push(ref); }, dataDir);
+  expect(bothBioDisabled).not.toContain("gloom-sh/gloom-bio");
 });
 
 // The drop targets added nothing to how a layout is saved but the `stack` key
@@ -876,6 +953,22 @@ describe("loadConfig", () => {
 
     const invalidConfig = await loadConfig(invalidDir);
     expect(invalidConfig.onboardingProgress).toBeUndefined();
+
+    const pluginsDir = await createTempConfigDir();
+    await writeConfigJson(pluginsDir, createSavedConfig({
+      onboardingComplete: false,
+      onboardingProgress: {
+        version: 1,
+        stage: "plugins",
+        tickerSymbol: "AAPL",
+        desks: ["equities"],
+      },
+    }));
+
+    const pluginsConfig = await loadConfig(pluginsDir);
+    expect(pluginsConfig.onboardingComplete).toBe(false);
+    expect(pluginsConfig.onboardingProgress?.stage).toBe("plugins");
+    expect(pluginsConfig.onboardingProgress?.desks).toEqual(["equities"]);
   });
 
   test("keeps keybinding overrides, including ones that do not parse, and drops junk shapes", async () => {
@@ -1172,6 +1265,38 @@ describe("loadConfig", () => {
       port: 4002,
       clientId: 1,
     });
+  });
+
+  test("a profile's left-out accounts load cleaned; an empty list still takes every account back, and none stays none", async () => {
+    const dataDir = await createTempConfigDir();
+    const profile = (id: string, excludedAccounts?: unknown) => ({
+      id, brokerType: "signed-in", label: id, config: {}, ...(excludedAccounts === undefined ? {} : { excludedAccounts }),
+    });
+    await writeConfigJson(dataDir, createSavedConfig({
+      brokerInstances: [
+        profile("chosen", [
+          { accountId: " ST-IRA ", name: "Roth IRA" },
+          { accountId: "ST-IRA", name: "listed twice" },
+          { name: "no id" },
+          { accountId: "ST-HSA" },
+          "junk",
+        ]),
+        profile("taken-back", []),
+        profile("never"),
+        profile("malformed", "ST-IRA"),
+      ],
+    }));
+
+    const config = await loadConfig(dataDir);
+
+    expect(config.brokerInstances.map((instance) => [instance.id, instance.excludedAccounts])).toEqual([
+      ["chosen", [{ accountId: "ST-IRA", name: "Roth IRA" }, { accountId: "ST-HSA", name: "" }]],
+      ["taken-back", []],
+      ["never", undefined],
+      ["malformed", undefined],
+    ]);
+    expect(config.brokerInstances.filter((instance) => "excludedAccounts" in instance).map((instance) => instance.id))
+      .toEqual(["chosen", "taken-back"]);
   });
 
   test("migrates legacy saved pane tab IDs and preserves focus metadata", async () => {

@@ -1,4 +1,5 @@
 import { logFailure } from "../../utils/log-failure";
+import { cloudDisplayScope } from "../../api-client/plan-access";
 import { createConcurrencyLimiter } from "../../utils/concurrency";
 import type { CachedAssetArgs, CachedAssetMethod, CachedAssetValue, DataProvider, SecFilingDocument, SecFilingItem } from "../../types/data-provider";
 import type { CorporateActionsData, OptionsChain, PricePoint, Quote, TickerFinancials } from "../../types/financials";
@@ -7,7 +8,7 @@ import type { ChartRequest, InstrumentRef, OptionsRequest, SecFilingsRequest } f
 import { QueryStore, type QueryStoreRetention } from "../query-store";
 import type { QueryEntry } from "../result-types";
 import { DATA_SERVICE_UNREACHABLE_MESSAGE, isNetworkFailure } from "../../utils/network-failure";
-import type { CachedQueryHandle } from "../../data/cached-query";
+import { cachedValueSavedAt, type CachedQueryHandle } from "../../data/cached-query";
 import {
   buildArticleSummaryKey,
   buildChartKey,
@@ -26,7 +27,7 @@ import { resolveTickerFinancialsQuoteState } from "../quotes/resolution";
 import { couldQuoteHavePrintedSince } from "../quotes/freshness";
 import { measurePerf } from "../../utils/perf-marks";
 import { startTickerChangeLookup, type TickerChangeLookup } from "../../tickers/ticker-changes";
-import { fateListing, loadListingFate, NO_FATE, type ListingFate } from "../../tickers/listing-fate";
+import { fateListing, loadListingFate, loadNoQuoteLastTraded, NO_FATE, type ListingFate, type NoQuoteLastTrade } from "../../tickers/listing-fate";
 import { hasLikelyQuoteUnitMismatch } from "../../utils/currency-units";
 import { hasUsablePriceHistory, normalizePriceHistory } from "../../utils/price-history";
 import { fxFreshUntil } from "../../utils/fx-market-hours";
@@ -87,62 +88,34 @@ import {
   type QuoteSubscriptionHandle,
   type QuoteSubscriptionRequest,
 } from "./quotes";
-import { withSavedCopyMarkOf } from "../../data/saved-copies";
+import { quoteServedFromSavedCopy, withSavedCopyMarkOf } from "../../data/saved-copies";
 import { readsInBatches } from "../batched-reads";
+import { mergeStreamTickRanges, streamTicksAsShown, type StreamTickRange } from "../quotes/tick-range";
 
 /** How long a streamed tick may reuse the quote fields read from the cache. */
 const STREAM_QUOTE_BASELINE_TTL_MS = 60_000;
-/**
- * A repeat of an unchanged quote, or one restamped within the same minute,
- * only moves its arrival time and stamp. Writing that would re-render every
- * reader per heartbeat, so it is recorded at most this often: often enough
- * that quote ages and the stream watchdog see a live feed.
- */
+/** A repeat of an unchanged quote, or one restamped within the same minute, only moves its arrival time and stamp. */
 const STREAM_RECEIPT_REFRESH_MS = 5_000;
 /** Keeps a long session of browsing from holding a baseline per visited symbol. */
 const STREAM_QUOTE_BASELINE_LIMIT = 256;
-/**
- * Per-store ceiling for entries nothing on screen is watching. Quotes and FX
- * rates stay uncapped: they are a few fields each, and a large portfolio
- * legitimately holds thousands. The capped stores are the heavy ones, where a
- * single entry is a full price history, statement set or filing document.
- *
- * A key a pane is watching is never evicted, so this only governs entries left
- * behind by navigation. 64 keeps a deep back-and-forth instant while bounding
- * what browsing can retain. For scale: the refresh plan in #452 asked for 17
- * financials on a 1934-ticker install, and a session there measured 2.33 MB of
- * resident memory per distinct ticker visited.
- *
- * One number for every capped store. Filing text is the heaviest
- * entry of the group by some margin, so give secContentStore its own smaller
- * cap if this ceiling turns out to be too generous for it.
- */
+/** Per-store ceiling for entries nothing on screen is watching. */
 const RETAINED_ENTRIES_PER_STORE = 64;
-/**
- * Past this many remembered reloads, those for keys no pane watches are
- * dropped. A session browses hundreds of symbols; only what is on screen is
- * asked again after an outage.
- */
+/** Past this many remembered reloads, those for keys no pane watches are dropped. */
 const REMEMBERED_RELOADS_PRUNE_AT = 512;
 const outageReloadFailed = logFailure("market-data.coordinator.index", "Loading again after an outage failed");
 /**
- * The least time between two sweeps of what an outage failed
- * (`reloadAfterOutage`): a link that keeps dropping and coming back is asked
- * again once in this window, at its end, not at every flip.
+ * The least time between two sweeps of what an outage failed (`reloadAfterOutage`): a link that keeps
+ * dropping and coming back is asked again once in this window, at its end, not at every flip.
  */
 const OUTAGE_RELOAD_MIN_INTERVAL_MS = 10_000;
 /**
- * How many loads a sweep after an outage runs at once, beside the one batch
- * for quotes and the one for snapshots: a layout of charts and tables must
- * not send its whole backlog in the same instant.
+ * How many loads a sweep after an outage runs at once, beside the one batch for quotes and the one for
+ * snapshots: a layout of charts and tables must not send its whole backlog in the same instant.
  */
 const OUTAGE_RELOAD_CONCURRENCY = 4;
 /**
- * A delayed quote's last print is already its feed's lag old (15 minutes on
- * the free feed) when it arrives, so a stream that drops leaves it current
- * until its market could have printed for this long since: then it is frozen
- * and reads stale. A real-time quote reads stale as soon as it could have
- * printed.
+ * A delayed quote's last print is already its feed's lag old (15 minutes on the free feed) when it
+ * arrives, so a stream that drops leaves it current until its market could have printed for this long since: then it is frozen and reads stale.
  */
 const DELAYED_STREAM_OUTAGE_GRACE_MS = 5 * 60_000;
 
@@ -165,6 +138,21 @@ export interface MarketDataCoordinatorOptions {
   frames?: DataFrameScheduler;
 }
 
+/** A reader of every streamed tick of some keys (`followStreamTicks`). */
+export interface StreamTickFollow {
+  /** The range of each key's ticks applied since the last take, for keys whose ticks priced other than their applied quote. */
+  take(): Map<string, StreamTickRange>;
+  /** Follows these keys instead. The ranges of keys it still follows wait for the next take; a key it lets go of loses its own. */
+  update(keys: readonly string[]): void;
+  dispose(): void;
+}
+
+/** A chain that is one slice of `expiration`: it holds contracts, every one of them expiring then. */
+function isOptionsSliceOf(chain: OptionsChain | null | undefined, expiration: number): boolean {
+  const contracts = chain ? [...chain.calls, ...chain.puts] : [];
+  return contracts.length > 0 && contracts.every((contract) => contract.expiration === expiration);
+}
+
 export class MarketDataCoordinator {
   private readonly events: MarketDataCoordinatorEvents;
   private readonly inFlight = new Map<string, Promise<unknown>>();
@@ -174,12 +162,15 @@ export class MarketDataCoordinator {
   private destroyed = false;
   private readonly cachedQueries = new Map<string, { query: CachedQueryHandle<unknown>; dispose: () => void }>();
   private readonly streamQuoteBaselines = new Map<string, { baseline: TickerFinancials | null; readAt: number }>();
+  /** Each followed key's readers, with the ranges they have not taken yet. */
+  private readonly streamTickFollowers = new Map<string, Set<{ ranges: Map<string, StreamTickRange> }>>();
   /**
-   * How to ask again for each key a load wrote, so what an outage failed is
-   * asked again for the panes still showing it once the data service answers
-   * (`reloadAfterOutage`).
+   * How to ask again for each key a load wrote, so what an outage failed is asked again for the panes
+   * still showing it once the data service answers (`reloadAfterOutage`).
    */
   private readonly reloads = new Map<string, RememberedReload>();
+  /** `loadNoQuoteEnding` answers, one per listing. */
+  private readonly noQuoteEndings = new Map<string, Promise<NoQuoteLastTrade | null>>();
   private reloadsPruneAt = REMEMBERED_RELOADS_PRUNE_AT;
   /** When the last sweep after an outage ran, and the one waiting out OUTAGE_RELOAD_MIN_INTERVAL_MS. */
   private lastOutageSweepAt = Number.NEGATIVE_INFINITY;
@@ -191,9 +182,8 @@ export class MarketDataCoordinator {
   /** When the data service last answered again after an outage: a failure before it no longer holds a load back. */
   private failuresBefore = 0;
   /**
-   * Since when the quote stream has been down, while it is down
-   * (`setQuoteStreamDown`): a streamed quote nothing refreshed since reads as
-   * stale. Null while the stream runs.
+   * Since when the quote stream has been down, while it is down (`setQuoteStreamDown`): a streamed quote
+   * nothing refreshed since reads as stale.
    */
   private quoteStreamDownSince: number | null = null;
   /** Tells streamed quotes' readers when a delayed quote's outage grace has run out. */
@@ -207,21 +197,15 @@ export class MarketDataCoordinator {
   };
 
   /**
-   * The merged financials view below is derived from a snapshot entry and keyed
-   * the same way, so it has to go when that entry does. Left behind it would
-   * hold its own normalized copy of the price history, which is the larger half
-   * of what the snapshot key costs.
+   * The merged financials view below is derived from a snapshot entry and keyed the same way, so it has
+   * to go when that entry does.
    */
   private readonly retainedSnapshots: QueryStoreRetention = {
     ...this.retained,
     onEvict: (key) => { this.financialsSnapshotCache.delete(key); },
   };
 
-  /**
-   * Options, filings and article summaries mirror a provider query that holds
-   * the same value. Evicting the entry only frees it once the subscription to
-   * that query goes too; the router then drops queries nothing holds.
-   */
+  /** Options, filings and article summaries mirror a provider query that holds the same value. */
   private readonly retainedCachedQueries: QueryStoreRetention = {
     ...this.retained,
     onEvict: (key) => {
@@ -230,23 +214,28 @@ export class MarketDataCoordinator {
     },
   };
 
-  private readonly quoteStore = new QueryStore<Quote>((key) => this.events.bump(key));
-  private readonly snapshotStore = new QueryStore<TickerFinancials>((key) => this.events.bump(key), this.retainedSnapshots);
-  private readonly chartStore = new QueryStore<PricePoint[]>((key) => this.events.bump(key), this.retained);
-  private readonly optionsStore = new QueryStore<OptionsChain>((key) => this.events.bump(key), this.retainedCachedQueries);
-  private readonly secFilingsStore = new QueryStore<SecFilingItem[]>((key) => this.events.bump(key), this.retainedCachedQueries);
+  // The answers panes open on after a restart are kept as saved copies: quotes,
+  // snapshots, price histories, option chains and filing lists.
+  private readonly displayScope = () => {
+    const access = cloudDisplayScope();
+    return access == null ? null : JSON.stringify([this.dataProvider.id, access]);
+  };
+  private readonly quoteStore = new QueryStore<Quote>((key) => this.events.bump(key), {
+    savedCopies: { name: "quote", scope: this.displayScope, writeIntervalMs: 30_000, mark: quoteServedFromSavedCopy },
+  });
+  private readonly snapshotStore = new QueryStore<TickerFinancials>((key) => this.events.bump(key), { ...this.retainedSnapshots, savedCopies: { name: "snapshot", scope: this.displayScope, observedOnly: true } });
+  private readonly chartStore = new QueryStore<PricePoint[]>((key) => this.events.bump(key), { ...this.retained, savedCopies: { name: "chart", scope: this.displayScope, observedOnly: true } });
+  private readonly optionsStore = new QueryStore<OptionsChain>((key) => this.events.bump(key), { ...this.retainedCachedQueries, savedCopies: { name: "options", scope: this.displayScope } });
+  private readonly secFilingsStore = new QueryStore<SecFilingItem[]>((key) => this.events.bump(key), { ...this.retainedCachedQueries, savedCopies: { name: "sec-filings", scope: this.displayScope } });
   private readonly secDocumentsStore = new QueryStore<SecFilingDocument[]>((key) => this.events.bump(key), this.retainedCachedQueries);
   private readonly secContentStore = new QueryStore<string | null>((key) => this.events.bump(key), this.retainedCachedQueries);
   private readonly articleSummaryStore = new QueryStore<string | null>((key) => this.events.bump(key), this.retainedCachedQueries);
   private readonly retainedStores: ReadonlyArray<Pick<QueryStore<unknown>, "watch" | "release">> = [
-    this.snapshotStore, this.chartStore, this.optionsStore, this.secFilingsStore,
+    this.quoteStore, this.snapshotStore, this.chartStore, this.optionsStore, this.secFilingsStore,
     this.secDocumentsStore, this.secContentStore, this.articleSummaryStore,
   ];
   private readonly liveFxRates = new Map<string, { rate: number; observedAt: number; receivedAt: number }>();
-  /**
-   * The last rate a request loaded per currency; a streamed rate must stay
-   * near it to be believed, and one observed before it does not replace it.
-   */
+  /** The last rate a request loaded per currency. */
   private readonly loadedFxRates = new Map<string, { rate: number; asOf: number | null }>();
   /** The last pair quote each currency's leg received, as the stream sent it. */
   private readonly fxLegFrames = new Map<string, Quote>();
@@ -273,9 +262,53 @@ export class MarketDataCoordinator {
     });
     this.quoteSubscriptionManager = new QuoteSubscriptionManager(
       dataProvider,
-      (instrument, quote) => this.applyStreamQuote(instrument, quote),
+      (instrument, quote, ticks) => this.applyStreamQuote(instrument, quote, ticks),
       options.frames,
+      (key) => this.streamTickFollowers.has(key),
     );
+  }
+
+  /** Follows every streamed tick of these quote keys, not only the newest one a frame applies. */
+  followStreamTicks(keys: readonly string[], listener: () => void): StreamTickFollow {
+    const follower = { ranges: new Map<string, StreamTickRange>() };
+    let followed = new Set<string>();
+    let unsubscribe = () => {};
+    let disposed = false;
+    const follow = (next: ReadonlySet<string>) => {
+      for (const key of followed) {
+        if (next.has(key)) continue;
+        follower.ranges.delete(key);
+        const followers = this.streamTickFollowers.get(key);
+        followers?.delete(follower);
+        if (followers?.size === 0) this.streamTickFollowers.delete(key);
+      }
+      for (const key of next) {
+        if (followed.has(key)) continue;
+        const followers = this.streamTickFollowers.get(key);
+        if (followers) followers.add(follower);
+        else this.streamTickFollowers.set(key, new Set([follower]));
+      }
+      followed = new Set(next);
+      // Off before on: a key it stays on keeps the one listener.
+      unsubscribe();
+      unsubscribe = followed.size > 0 ? this.events.subscribeTicks([...followed], listener) : () => {};
+    };
+    follow(new Set(keys));
+    return {
+      take: () => {
+        const taken = follower.ranges;
+        follower.ranges = new Map();
+        return taken;
+      },
+      update: (next) => {
+        if (!disposed) follow(new Set(next));
+      },
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        follow(new Set());
+      },
+    };
   }
 
   subscribe(listener: () => void): () => void {
@@ -312,16 +345,7 @@ export class MarketDataCoordinator {
     return interrupted;
   }
 
-  /**
-   * The quote stream went down at `since`, or runs again (null). While it is
-   * down, a quote a pane streams that nothing refreshed since reads as stale
-   * once its market could have printed since (couldQuoteHavePrintedSince), so
-   * a price that stopped moving says so instead of passing for live; a
-   * delayed quote only once it could have printed for
-   * DELAYED_STREAM_OUTAGE_GRACE_MS. A closed market's last price stays
-   * current: the stream had nothing to bring. The held quote itself is kept:
-   * the next tick, or a refresh, replaces it.
-   */
+  /** The quote stream went down at `since`, or runs again (null). */
   setQuoteStreamDown(since: number | null): void {
     if (this.destroyed || this.quoteStreamDownSince === since) return;
     this.quoteStreamDownSince = since;
@@ -339,9 +363,8 @@ export class MarketDataCoordinator {
   }
 
   /**
-   * A streamed quote shown from entries none of which was written since the
-   * stream went down, whose market could have printed since: for a delayed
-   * quote, for at least DELAYED_STREAM_OUTAGE_GRACE_MS of that time.
+   * A streamed quote shown from entries none of which was written since the stream went down, whose
+   * market could have printed since: for a delayed quote, for at least DELAYED_STREAM_OUTAGE_GRACE_MS of that time.
    */
   private isInterruptedQuote(key: string, quoteEntry: QueryEntry<Quote>, entries: ReadonlyArray<QueryEntry<unknown>>): boolean {
     const since = this.quoteStreamDownSince;
@@ -385,12 +408,7 @@ export class MarketDataCoordinator {
     return this.fxStore.get(buildFxKey(currency));
   }
 
-  /**
-   * Building the merged view re-normalizes the whole price history, and every
-   * consumer asks for it on every render. The result is kept per instrument
-   * until one of the three store entries is replaced, so callers also get a
-   * stable identity to memoize on.
-   */
+  /** Building the merged view re-normalizes the whole price history, and every consumer asks for it on every render. */
   private readonly financialsSnapshotCache = new Map<string, {
     snapshotEntry: QueryEntry<TickerFinancials>;
     quoteEntry: QueryEntry<Quote>;
@@ -431,9 +449,8 @@ export class MarketDataCoordinator {
   }
 
   /**
-   * The ticker change lookup for an instrument's symbol (`startTickerChangeLookup`), through
-   * this coordinator's source: what `listingFateGate` reads beside the quote. A broker's
-   * contract has none.
+   * The ticker change lookup for an instrument's symbol (`startTickerChangeLookup`), through this
+   * coordinator's source: what `listingFateGate` reads beside the quote.
    */
   lookupTickerChanges(instrument: InstrumentRef): TickerChangeLookup {
     const listing = fateListing(instrument);
@@ -441,15 +458,32 @@ export class MarketDataCoordinator {
   }
 
   /**
-   * What became of an instrument's listing (`loadListingFate`): its quote as this store
-   * has or loads it, its changes from `lookupTickerChanges`. A line that trades waits only
-   * a short grace for the lookup once its quote is in; a stopped one waits for it.
+   * What became of an instrument's listing (`loadListingFate`): its quote as this store has or loads it,
+   * its changes from `lookupTickerChanges`.
    */
   async loadListingFate(instrument: InstrumentRef): Promise<ListingFate> {
     const listing = fateListing(instrument);
     if (!listing) return NO_FATE;
     const quote = this.loadQuote(instrument).then(resolveEntryData, logFailure("market-data.coordinator.index", "Loading a listing fate quote failed", null));
     return loadListingFate(listing, this.dataProvider, { quote, changes: this.lookupTickerChanges(instrument) });
+  }
+
+  /**
+   * When a listing with no quote last traded (`loadNoQuoteLastTraded`), as `quote`, `ticker` and
+   * `history` say it ("STPP last traded 2020-07-16; no longer listed"): null for one that has a quote, traded within the month, or is a broker's contract.
+   */
+  loadNoQuoteEnding(instrument: InstrumentRef): Promise<NoQuoteLastTrade | null> {
+    const listing = fateListing(instrument);
+    if (!listing) return Promise.resolve(null);
+    const key = `${listing.symbol}\u001f${listing.exchange}`;
+    let pending = this.noQuoteEndings.get(key);
+    if (!pending) {
+      pending = this.loadQuote(instrument)
+        .then(resolveEntryData, logFailure("market-data.coordinator.index", "Loading a stopped listing's quote failed", null))
+        .then((quote) => quote ? null : loadNoQuoteLastTraded(listing, this.dataProvider));
+      this.noQuoteEndings.set(key, pending);
+    }
+    return pending;
   }
 
   /**
@@ -469,8 +503,15 @@ export class MarketDataCoordinator {
 
   prefetchTicker(instrument: InstrumentRef | null | undefined): void {
     if (!instrument) return;
-    void this.loadSnapshot(instrument).catch(logFailure("market-data.coordinator.index", "Loading a financial snapshot failed"));
-    void this.loadChart(createBaselineChartRequest(instrument)).catch(logFailure("market-data.coordinator.index", "Loading chart data failed"));
+    const snapshotKey = buildSnapshotKey(instrument);
+    if (this.events.hasKeyListeners(snapshotKey) || !this.snapshotStore.hasSaved(snapshotKey)) {
+      void this.loadSnapshot(instrument).catch(logFailure("market-data.coordinator.index", "Loading a financial snapshot failed"));
+    }
+    const chartRequest = createBaselineChartRequest(instrument);
+    const chartKey = buildChartKey(chartRequest);
+    if (this.events.hasKeyListeners(chartKey) || !this.chartStore.hasSaved(chartKey)) {
+      void this.loadChart(chartRequest).catch(logFailure("market-data.coordinator.index", "Loading chart data failed"));
+    }
   }
 
   /**
@@ -481,11 +522,11 @@ export class MarketDataCoordinator {
    */
   warmTickerGaps(instrument: InstrumentRef | null | undefined): void {
     if (!instrument) return;
-    if (resolveEntryData(this.getSnapshotEntry(instrument)) == null) {
+    if (!this.snapshotStore.hasSaved(buildSnapshotKey(instrument)) && resolveEntryData(this.getSnapshotEntry(instrument)) == null) {
       void this.loadSnapshot(instrument).catch(logFailure("market-data.coordinator.index", "Loading a financial snapshot failed"));
     }
     const chartRequest = createBaselineChartRequest(instrument);
-    if (resolveEntryData(this.getChartEntry(chartRequest)) == null) {
+    if (!this.chartStore.hasSaved(buildChartKey(chartRequest)) && resolveEntryData(this.getChartEntry(chartRequest)) == null) {
       void this.loadChart(chartRequest).catch(logFailure("market-data.coordinator.index", "Loading chart data failed"));
     }
   }
@@ -724,30 +765,39 @@ export class MarketDataCoordinator {
     return readsInBatches(this.dataProvider, "getOptionsChain");
   }
 
-  /** `batch`: one of many expiries asked at once, from a source that batches them (`batchesOptions`). */
+  /**
+   * `batch`: one of many expiries asked at once, from a source that batches them (`batchesOptions`).
+   * `current`: the caller ranks or values the chain, so a stored copy past its stale time waits for
+   * the refresh it starts (or joins the one already running) rather than standing in while the app
+   * reads it again in the background. One read either way; a refresh that fails leaves its error on
+   * the entry beside the stored copy.
+   */
   async loadOptions(
     request: OptionsRequest,
-    options: { forceRefresh?: boolean; batch?: boolean } = {},
+    options: { forceRefresh?: boolean; batch?: boolean; current?: boolean } = {},
   ): Promise<QueryEntry<OptionsChain>> {
     const key = buildOptionsKey(request);
     this.rememberReload(key, this.optionsStore, () => this.loadOptions(request, { batch: options.batch }));
-    const loadingKey = options.forceRefresh ? `${key}|refresh` : key;
+    const loadingKey = options.forceRefresh ? `${key}|refresh` : options.current ? `${key}|current` : key;
     const existing = this.optionsLoads.get(loadingKey);
     if (existing) return existing;
     const load = async (): Promise<QueryEntry<OptionsChain>> => {
       if (request.expirationDate != null && !options.forceRefresh) {
         const defaultKey = buildOptionsKey({ instrument: request.instrument });
         // A concurrent OMON catalogue request already contains one actual slice.
-        // Wait for its identity before requesting the same expiry again.
+        // Wait for its identity before requesting the same expiry again. A
+        // stored catalogue read again in the background is that request too:
+        // a long-lived app's OMON opens on its saved copy, and asking for the
+        // expiry beside it built the chain twice. Another expiry than the
+        // stored slice's is read beside that refresh, not after it.
         await (this.optionsLoads.get(`${defaultKey}|refresh`) ?? this.optionsLoads.get(defaultKey));
+        if (isOptionsSliceOf(this.optionsStore.get(defaultKey).data, request.expirationDate)) await this.backgroundRefresh(defaultKey);
         const catalogue = this.optionsStore.get(defaultKey);
-        const contracts = catalogue.data ? [...catalogue.data.calls, ...catalogue.data.puts] : [];
         const now = Date.now();
         const fresh = (entry: QueryEntry<OptionsChain>) => hasFreshReadyEntry(entry, OPTIONS_CACHE_TTL_MS, now)
           && !entry.error && (entry.staleAt == null || entry.staleAt > now);
-        if (fresh(catalogue) && contracts.length > 0
-          && catalogue.data!.expirationDates.includes(request.expirationDate)
-          && contracts.every((contract) => contract.expiration === request.expirationDate)) {
+        if (fresh(catalogue) && isOptionsSliceOf(catalogue.data, request.expirationDate)
+          && catalogue.data!.expirationDates.includes(request.expirationDate)) {
           const current = this.optionsStore.get(key);
           const currentNewer = current.fetchedAt != null && (current.fetchedAt > (catalogue.fetchedAt ?? 0)
             || (current.fetchedAt === catalogue.fetchedAt && (current.responseSequence ?? 0) >= (catalogue.responseSequence ?? 0)));
@@ -759,7 +809,7 @@ export class MarketDataCoordinator {
         }
       }
       const context = { ...toMarketDataContext(request.instrument), ...(options.batch ? { batch: true } : {}) };
-      return this.loadCachedQuery("getOptionsChain", [request.instrument.symbol, request.instrument.exchange, request.expirationDate, context], key, this.optionsStore, options.forceRefresh, (value) => value.expirationDates.length === 0) ?? loadOptionsEntry({
+      return this.loadCachedQuery("getOptionsChain", [request.instrument.symbol, request.instrument.exchange, request.expirationDate, context], key, this.optionsStore, options.forceRefresh, (value) => value.expirationDates.length === 0, options.current) ?? loadOptionsEntry({
         dataProvider: this.dataProvider,
         forceRefresh: options.forceRefresh,
         batch: options.batch,
@@ -774,58 +824,74 @@ export class MarketDataCoordinator {
     finally { if (this.optionsLoads.get(loadingKey) === loading) this.optionsLoads.delete(loadingKey); }
   }
 
-  async loadSecFilings(request: SecFilingsRequest, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<SecFilingItem[]>> {
-    this.rememberReload(buildSecFilingsKey(request), this.secFilingsStore, () => this.loadSecFilings(request));
-    return this.loadCachedQuery("getSecFilings", [request.instrument.symbol, request.count ?? 50, request.instrument.exchange, toMarketDataContext(request.instrument)], buildSecFilingsKey(request), this.secFilingsStore, options.forceRefresh, (value) => value.length === 0) ?? loadSecFilingsEntry({
-      forceRefresh: options.forceRefresh,
-      dataProvider: this.dataProvider,
-      request,
-      store: this.secFilingsStore,
-      runSingleFlight: (key, task) => this.runSingleFlight(key, task),
-    });
+  private loadAuxiliary<K extends CachedAssetMethod>(
+    key: string,
+    store: QueryStore<CachedAssetValue<K>>,
+    method: K,
+    args: CachedAssetArgs<K>,
+    reload: () => Promise<unknown>,
+    fallback: () => Promise<QueryEntry<CachedAssetValue<K>>>,
+    forceRefresh?: boolean,
+    isEmpty?: (value: CachedAssetValue<K>) => boolean,
+  ): Promise<QueryEntry<CachedAssetValue<K>>> {
+    this.rememberReload(key, store, reload);
+    return this.loadCachedQuery(method, args, key, store, forceRefresh, isEmpty) ?? fallback();
   }
 
-  async loadSecFilingContent(filing: SecFilingItem, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<string | null>> {
-    this.rememberReload(buildSecContentKey(filing.accessionNumber), this.secContentStore, () => this.loadSecFilingContent(filing));
-    return this.loadCachedQuery("getSecFilingContent", [filing], buildSecContentKey(filing.accessionNumber), this.secContentStore, options.forceRefresh) ?? loadSecFilingContentEntry({
-      forceRefresh: options.forceRefresh,
-      dataProvider: this.dataProvider,
-      filing,
-      store: this.secContentStore,
-      runSingleFlight: (key, task) => this.runSingleFlight(key, task),
-    });
+  loadSecFilings(request: SecFilingsRequest, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<SecFilingItem[]>> {
+    return this.loadAuxiliary(
+      buildSecFilingsKey(request), this.secFilingsStore, "getSecFilings",
+      [request.instrument.symbol, request.count ?? 50, request.instrument.exchange, toMarketDataContext(request.instrument)],
+      () => this.loadSecFilings(request),
+      () => loadSecFilingsEntry({ forceRefresh: options.forceRefresh, dataProvider: this.dataProvider, request, store: this.secFilingsStore, runSingleFlight: (key, task) => this.runSingleFlight(key, task) }),
+      options.forceRefresh, (value) => value.length === 0,
+    );
   }
 
-  async loadSecFilingDocuments(filing: SecFilingItem, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<SecFilingDocument[]>> {
-    this.rememberReload(buildSecDocumentsKey(filing.accessionNumber), this.secDocumentsStore, () => this.loadSecFilingDocuments(filing));
-    return this.loadCachedQuery("getSecFilingDocuments", [filing], buildSecDocumentsKey(filing.accessionNumber), this.secDocumentsStore, options.forceRefresh, (value) => value.length === 0) ?? loadSecFilingDocumentsEntry({
-      forceRefresh: options.forceRefresh,
-      dataProvider: this.dataProvider,
-      filing,
-      store: this.secDocumentsStore,
-      runSingleFlight: (key, task) => this.runSingleFlight(key, task),
-    });
+  loadSecFilingContent(filing: SecFilingItem, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<string | null>> {
+    return this.loadAuxiliary(
+      buildSecContentKey(filing.accessionNumber), this.secContentStore, "getSecFilingContent", [filing],
+      () => this.loadSecFilingContent(filing),
+      () => loadSecFilingContentEntry({ forceRefresh: options.forceRefresh, dataProvider: this.dataProvider, filing, store: this.secContentStore, runSingleFlight: (key, task) => this.runSingleFlight(key, task) }),
+      options.forceRefresh,
+    );
   }
 
-  async loadArticleSummary(url: string): Promise<QueryEntry<string | null>> {
-    this.rememberReload(buildArticleSummaryKey(url), this.articleSummaryStore, () => this.loadArticleSummary(url));
-    return this.loadCachedQuery("getArticleSummary", [url], buildArticleSummaryKey(url), this.articleSummaryStore) ?? loadArticleSummaryEntry({
-      dataProvider: this.dataProvider,
-      url,
-      store: this.articleSummaryStore,
-      runSingleFlight: (key, task) => this.runSingleFlight(key, task),
-    });
+  loadSecFilingDocuments(filing: SecFilingItem, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<SecFilingDocument[]>> {
+    return this.loadAuxiliary(
+      buildSecDocumentsKey(filing.accessionNumber), this.secDocumentsStore, "getSecFilingDocuments", [filing],
+      () => this.loadSecFilingDocuments(filing),
+      () => loadSecFilingDocumentsEntry({ forceRefresh: options.forceRefresh, dataProvider: this.dataProvider, filing, store: this.secDocumentsStore, runSingleFlight: (key, task) => this.runSingleFlight(key, task) }),
+      options.forceRefresh, (value) => value.length === 0,
+    );
   }
 
-  async loadFxRate(currency: string, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<number>> {
-    this.rememberReload(buildFxKey(currency), this.fxStore, () => this.loadFxRate(currency));
-    return this.loadCachedQuery("getExchangeRate", [currency], buildFxKey(currency), this.fxStore, options.forceRefresh) ?? loadFxRateEntry({
-      dataProvider: this.dataProvider,
-      currency,
-      forceRefresh: options.forceRefresh,
-      store: this.fxStore,
-      runSingleFlight: (key, task) => this.runSingleFlight(key, task),
-    });
+  loadArticleSummary(url: string): Promise<QueryEntry<string | null>> {
+    return this.loadAuxiliary(
+      buildArticleSummaryKey(url), this.articleSummaryStore, "getArticleSummary", [url],
+      () => this.loadArticleSummary(url),
+      () => loadArticleSummaryEntry({ dataProvider: this.dataProvider, url, store: this.articleSummaryStore, runSingleFlight: (key, task) => this.runSingleFlight(key, task) }),
+    );
+  }
+
+  loadFxRate(currency: string, options: { forceRefresh?: boolean } = {}): Promise<QueryEntry<number>> {
+    return this.loadAuxiliary(
+      buildFxKey(currency), this.fxStore, "getExchangeRate", [currency],
+      () => this.loadFxRate(currency),
+      () => loadFxRateEntry({ dataProvider: this.dataProvider, currency, forceRefresh: options.forceRefresh, store: this.fxStore, runSingleFlight: (key, task) => this.runSingleFlight(key, task) }),
+      options.forceRefresh,
+    );
+  }
+
+  /** Settles with the background refresh of the stored copy under `key`, when one is running; whatever it answers. */
+  private async backgroundRefresh(key: string): Promise<void> {
+    const query = this.cachedQueries.get(key)?.query;
+    // A load while one runs joins it: no request of its own.
+    if (query?.getSnapshot().loading) {
+      await query.load().catch(() => {
+        // Intentional ignore: a refresh that failed leaves its error on the entry, which the caller reads.
+      });
+    }
   }
 
   /** QueryStore is only a renderer projection here; the provider owns age and refreshes. */
@@ -836,6 +902,8 @@ export class MarketDataCoordinator {
     store: QueryStore<CachedAssetValue<K>>,
     force = false,
     isEmpty: (value: CachedAssetValue<K>) => boolean = (value) => value == null,
+    /** Wait for a stale copy's refresh even where the provider revalidates in the background (`loadOptions`' `current`). */
+    current = false,
   ): Promise<QueryEntry<CachedAssetValue<K>>> | undefined {
     if (this.destroyed) return Promise.resolve(store.get(key));
     const query = this.dataProvider.getCachedQuery?.(method, args);
@@ -848,6 +916,10 @@ export class MarketDataCoordinator {
       // it through errors so old expirations cannot return via lastGoodData.
       const value = result && (!empty || method === "getOptionsChain") ? result.value : null;
       const classified = error ? classifyError(error) : null;
+      if (!result && current.savedCopyAt != null) {
+        store.set(key, { ...current, phase: loading ? "refreshing" : "ready", error: classified });
+        return;
+      }
       store.set(key, {
         phase: loading ? (result ? "refreshing" : "loading") : result ? "ready" : "error",
         data: value,
@@ -856,6 +928,7 @@ export class MarketDataCoordinator {
         lastGoodData: value ?? (method === "getExchangeRate" ? null : current.lastGoodData),
         source: result?.source ?? null,
         fetchedAt: result?.fetchedAt ?? null,
+        savedCopyAt: cachedValueSavedAt(result) ?? undefined,
         responseSequence: result?.responseSequence,
         asOf: result?.asOf,
         delayMinutes: result?.delayMinutes,
@@ -881,7 +954,7 @@ export class MarketDataCoordinator {
     };
     // A CLI report exits before a background refresh lands, so it would
     // print a stale entry (options chains stay stored for two days).
-    return query.load({ force, background: this.dataProvider.revalidatesInBackground ?? true }).then(
+    return query.load({ force, background: !current && (this.dataProvider.revalidatesInBackground ?? true) }).then(
       () => settle(true),
       () => settle(false),
     );
@@ -894,6 +967,7 @@ export class MarketDataCoordinator {
     for (const { dispose } of this.cachedQueries.values()) dispose();
     this.cachedQueries.clear();
     this.streamQuoteBaselines.clear();
+    this.streamTickFollowers.clear();
     this.reloads.clear();
     if (this.outageSweepTimer) clearTimeout(this.outageSweepTimer);
     if (this.outageRetryTimer) clearTimeout(this.outageRetryTimer);
@@ -1006,16 +1080,17 @@ export class MarketDataCoordinator {
     };
   }
 
-  private applyStreamQuote(instrument: InstrumentRef, quote: Quote): void {
+  private applyStreamQuote(instrument: InstrumentRef, quote: Quote, ticks: StreamTickRange | null = null): void {
     const key = buildQuoteKey(instrument);
     const current = this.quoteStore.get(key);
     const resolvedQuote = quote.stale === true ? quote : this.resolveIncomingQuote(instrument, quote);
+    if (ticks) this.passStreamTicks(key, ticks, resolvedQuote);
     const startedAt = Date.now();
     const receivedAt = resolvedQuote.stale === true ? resolvedQuote.receivedAt : startedAt;
     // A tick merged onto a saved copy is the stream's answer, not the saved copy.
     const storedQuote = withSavedCopyMarkOf(receivedAt == null ? resolvedQuote : { ...resolvedQuote, receivedAt }, quote);
     const currentQuote = current.data ?? current.lastGoodData;
-    if (areStreamQuotesEquivalent(currentQuote, storedQuote)) {
+    if (current.savedCopyAt == null && areStreamQuotesEquivalent(currentQuote, storedQuote)) {
       const previousReceipt = currentQuote?.receivedAt;
       if (receivedAt == null || (previousReceipt != null && receivedAt - previousReceipt < STREAM_RECEIPT_REFRESH_MS)) return;
     }
@@ -1027,6 +1102,24 @@ export class MarketDataCoordinator {
       this.fxLegFrames.set(fxLeg.currency, quote);
       this.applyLiveFxLeg(fxLeg, quote);
     }
+  }
+
+  /**
+   * Hands a frame's ticks of a key to its followers, before the store skips
+   * a quote equal to the one it holds: ticks that crossed and came back leave
+   * the stored quote as it was. They are the stream's own prints, read as the
+   * applied quote shows its price (an after-hours tick that names no session
+   * at its after-hours print), so ones it does not show at its newest (a unit
+   * the listing's other quotes refuse, an older print than its snapshot) go
+   * unread.
+   */
+  private passStreamTicks(key: string, ticks: StreamTickRange, applied: Quote): void {
+    const followers = this.streamTickFollowers.get(key);
+    if (!followers?.size) return;
+    const shown = streamTicksAsShown(ticks, applied);
+    if (!shown) return;
+    for (const follower of followers) follower.ranges.set(key, mergeStreamTickRanges(follower.ranges.get(key), shown));
+    this.events.markTicks(key);
   }
 
   private resolveIncomingQuote(instrument: InstrumentRef, quote: Quote): Quote {
@@ -1126,8 +1219,8 @@ export function resolveEntryValue<T>(entry: QueryEntry<T>): T | null {
  * stays the error it is.
  */
 export function savedCopyEntryAt<T>(entry: QueryEntry<T> | null | undefined): number | null {
-  if (!entry?.error || entry.fetchedAt == null || !resolveEntryData(entry)) return null;
-  return entryFailedTransiently(entry) ? entry.fetchedAt : null;
+  if (!entry || resolveEntryData(entry) == null) return null;
+  return entry.savedCopyAt ?? (entryFailedTransiently(entry) ? entry.fetchedAt : null);
 }
 
 /**

@@ -1,19 +1,28 @@
 import { useCallback, useContext, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { AppState } from "../../core/state/app/state";
 import { findPaneInstance, type SavedLayout } from "../../types/config";
+import { createListenerSet } from "../../utils/listeners";
 import { AppContext, useOptionalAppSelector, useOptionalPaneInstanceId, type AppContextStoreValue } from "./context";
 
 /**
- * The time the pointer or keyboard cursor is at on one chart of a layout tab,
- * which the tab's other charts show at the same moment: the last instant the
- * cursor covers, so a chart reads its data as of then. It is held per tab, in
- * memory only: a cursor moves on every pointer event, and the app store would
- * re-run every pane's selectors on each one.
+ * The time the pointer or keyboard cursor is at on one chart of a layout tab, which the tab's other
+ * charts show at the same moment: the last instant the cursor covers, so a chart reads its data as of then.
  */
 interface TabCursor {
   time: number;
   /** The chart the cursor is on; it never follows its own time back. */
   sourceId: string;
+  /** A pinned cursor's number, new each time the pin is set or moved; see `PinnedMoment`. */
+  serial?: number;
+}
+
+/**
+ * The moment a tab's crosshair is pinned at, as a list that follows it reads it: `serial` is new each
+ * time the pin is set or moved, so a list mounted again under the same pin (a tab switch) can tell it already followed it, and one pinned again at the same time follows again.
+ */
+export interface PinnedMoment {
+  at: number;
+  serial: number;
 }
 
 const cursors = new Map<string, TabCursor>();
@@ -24,7 +33,8 @@ const cursors = new Map<string, TabCursor>();
 const PINNED = "\u0000pinned";
 /** How many charts in each tab are mounted to show its pin; see `useTabCursorLink`. */
 const pinViewers = new Map<string, number>();
-const listeners = new Set<() => void>();
+const listeners = createListenerSet();
+let pinSerial = 0;
 
 /** A time a Date can hold. A pin is never NaN, infinite or past the Date range, whatever asks for it. */
 function isMoment(time: number): boolean {
@@ -34,22 +44,17 @@ function isMoment(time: number): boolean {
 function setTabCursorTime(tabKey: string, sourceId: string | null, time: number | null): void {
   const current = cursors.get(tabKey);
   if (time === null) {
-    // Only the chart the cursor is on can take it away: a chart clearing a
-    // cursor it no longer holds must not clear another chart's. A null source
-    // clears whichever chart holds it.
+    // Only the chart the cursor is on can take it away: a chart clearing a cursor it no longer holds must not clear another chart's.
     if (!current || (sourceId !== null && current.sourceId !== sourceId)) return;
     cursors.delete(tabKey);
   } else {
     if (sourceId === null || (current?.sourceId === sourceId && current.time === time)) return;
-    cursors.set(tabKey, { time, sourceId });
+    cursors.set(tabKey, sourceId === PINNED ? { time, sourceId, serial: ++pinSerial } : { time, sourceId });
   }
-  for (const listener of listeners) listener();
+  listeners.notify();
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+const subscribe = listeners.subscribe;
 
 /** A chart's handle on the cursor its layout tab shares. */
 export interface TabCursorLink {
@@ -67,6 +72,8 @@ export interface TabCursorLink {
   pinned?(): boolean;
   /** Pins the tab's cursor at `time`, which no chart's pointer moves, or unpins it with null. */
   pin?(time: number | null): void;
+  /** The tab's pinned moment, the same object until the pin moves; null while nothing is pinned. */
+  pinnedMoment?(): PinnedMoment | null;
 }
 
 /** A layout tab is named by its id; older saved tabs have none, and go by position. */
@@ -103,7 +110,7 @@ function retargetTabCursors(before: readonly SavedLayout[], after: readonly Save
     if (target !== null) moved.set(target, cursor);
   });
   for (const [key, cursor] of moved) cursors.set(key, cursor);
-  if (changed) for (const listener of listeners) listener();
+  if (changed) listeners.notify();
 }
 
 const watchedStores = new WeakSet<AppContextStoreValue>();
@@ -135,25 +142,10 @@ export function useTabCursorLink(sourceId: string | null, { viewer = true }: { v
   const tabKey = useOptionalAppSelector<string | null>(selectTabKey, null);
   const app = useContext(AppContext);
   const paneId = useOptionalPaneInstanceId();
-  const link = useMemo<TabCursorLink | undefined>(() => tabKey === null || sourceId === null ? undefined : {
-    subscribe,
-    time: () => {
-      const cursor = cursors.get(tabKey);
-      return cursor && cursor.sourceId !== sourceId ? cursor.time : null;
-    },
-    held: () => cursors.get(tabKey)?.sourceId === sourceId,
-    publish: (time) => {
-      // A pinned cursor stays until it is unpinned: hovering a chart, or leaving it, does not move it.
-      if (cursors.get(tabKey)?.sourceId === PINNED) return;
-      setTabCursorTime(tabKey, sourceId, time !== null && Number.isFinite(time) ? time : null);
-    },
-    clear: () => setTabCursorTime(tabKey, null, null),
-    pinned: () => cursors.get(tabKey)?.sourceId === PINNED,
-    // Null unpins; a time no Date can hold changes nothing.
-    pin: (time) => {
-      if (time === null || isMoment(time)) setTabCursorTime(tabKey, PINNED, time);
-    },
-  }, [sourceId, tabKey]);
+  const link = useMemo<TabCursorLink | undefined>(
+    () => tabKey === null || sourceId === null ? undefined : createTabCursorLink(tabKey, sourceId),
+    [sourceId, tabKey],
+  );
   useEffect(() => {
     if (app && "subscribe" in app) watchTabs(app);
   }, [app]);
@@ -193,18 +185,65 @@ export function useTabCursorLink(sourceId: string | null, { viewer = true }: { v
 }
 
 /**
- * The moment the layout tab's crosshair is pinned at, for a pane that is not a
- * chart (news, the tape): null while nothing is pinned. It follows the pin, not
- * a pointer passing over a chart, so a list re-renders when the pin moves and
- * never on a pointer move.
+ * Chart `sourceId`'s handle on the cursor of layout tab `tabKey`, as
+ * `useTabCursorLink` makes it once per chart. A cursor another chart left
+ * resting before this one opened (where the arrows put it, on a pane the
+ * focus has since left) is not taken up: this chart shows the tab's cursor
+ * from its next move on, and a pin at once. So a pane opened later reads its
+ * latest values, not a moment it never showed.
  */
-export function usePinnedTabTime(): number | null {
+export function createTabCursorLink(tabKey: string, sourceId: string): TabCursorLink {
+  const found = cursors.get(tabKey);
+  const resting = found?.sourceId === PINNED ? undefined : found;
+  return {
+    subscribe,
+    time: () => {
+      const cursor = cursors.get(tabKey);
+      return cursor && cursor !== resting && cursor.sourceId !== sourceId ? cursor.time : null;
+    },
+    held: () => cursors.get(tabKey)?.sourceId === sourceId,
+    publish: (time) => {
+      // A pinned cursor stays until it is unpinned: hovering a chart, or leaving it, does not move it.
+      if (cursors.get(tabKey)?.sourceId === PINNED) return;
+      setTabCursorTime(tabKey, sourceId, time !== null && Number.isFinite(time) ? time : null);
+    },
+    clear: () => setTabCursorTime(tabKey, null, null),
+    pinned: () => cursors.get(tabKey)?.sourceId === PINNED,
+    // Null unpins; a time no Date can hold changes nothing.
+    pin: (time) => {
+      if (time === null || isMoment(time)) setTabCursorTime(tabKey, PINNED, time);
+    },
+    pinnedMoment: () => pinnedMomentOf(cursors.get(tabKey)),
+  };
+}
+
+/** A pinned cursor as the moment a list follows, the same object until the pin moves. */
+const pinnedMoments = new WeakMap<TabCursor, PinnedMoment>();
+function pinnedMomentOf(cursor: TabCursor | undefined): PinnedMoment | null {
+  if (cursor?.sourceId !== PINNED) return null;
+  let moment = pinnedMoments.get(cursor);
+  if (!moment) {
+    moment = { at: cursor.time, serial: cursor.serial ?? 0 };
+    pinnedMoments.set(cursor, moment);
+  }
+  return moment;
+}
+
+/** `usePinnedTabTime` with the pin's serial, for a list that follows the pin once each time it moves. */
+export function usePinnedTabMoment(): PinnedMoment | null {
   const tabKey = useOptionalAppSelector<string | null>(selectTabKey, null);
-  const pinnedTime = useCallback(() => {
-    const cursor = tabKey === null ? undefined : cursors.get(tabKey);
-    return cursor?.sourceId === PINNED ? cursor.time : null;
-  }, [tabKey]);
-  return useSyncExternalStore(subscribe, pinnedTime);
+  const pinned = useCallback(() => tabKey === null ? null : pinnedMomentOf(cursors.get(tabKey)), [tabKey]);
+  return useSyncExternalStore(subscribe, pinned);
+}
+
+/**
+ * Reads the pin of the layout tab the caller is in when called, not when it
+ * rendered: for a cleanup that runs after the caller has gone, whatever the
+ * caller showed of the pin then. Null outside an app.
+ */
+export function usePinnedTabMomentReader(): () => PinnedMoment | null {
+  const tabKey = useOptionalAppSelector<string | null>(selectTabKey, null);
+  return useCallback(() => tabKey === null ? null : pinnedMomentOf(cursors.get(tabKey)), [tabKey]);
 }
 
 /** The moment the active layout tab has its crosshair pinned at, outside React: a shared link opens there. */

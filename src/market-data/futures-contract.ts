@@ -11,14 +11,12 @@ import { formatMarketPrice, formatMarketPriceWithCurrency, quoteFormatOptions, w
 import { previousPublishedSession } from "./market/freshness";
 import { globexPrintSession } from "./market/globex-day";
 import { minorUnitSign } from "../utils/currency-units";
-import { contractPriceUnit } from "../time-series/price-units";
+import { contractPriceUnit, currencyRateUnitText } from "../time-series/price-units";
 import { deliveryMonthLabel } from "../utils/contract-month";
 
 /**
- * What a futures symbol trades, as `ticker`, `quote` and the Overview tab read
- * it: one Settle value dated by its session and one list of contract lines, so
- * the three cannot word the same contract differently. Margins are not part of
- * the terms: nothing here shows or estimates one.
+ * What a futures symbol trades, as `ticker`, `quote` and the Overview tab read it: one Settle value
+ * dated by its session and one list of contract lines, so the three cannot word the same contract differently.
  */
 
 /** A settlement the exchange has not confirmed reads as CTM writes a missing price. */
@@ -36,9 +34,8 @@ export interface FuturesContractLine {
 }
 
 /**
- * Which lines a short or narrow block keeps, best first: the month the symbol
- * prices, what one contract and one tick are worth, and when delivery starts.
- * The unit, last trade, settlement type and point value follow from those.
+ * Which lines a short or narrow block keeps, best first: the month the symbol prices, what one
+ * contract and one tick are worth, and when delivery starts.
  */
 const LINE_RANK: Readonly<Record<FuturesContractLineKey, number>> = {
   contract: 0, size: 1, tick: 2, firstNotice: 3, unit: 4, lastTrade: 5, settlement: 6, pointValue: 7,
@@ -52,7 +49,7 @@ const SETTLEMENT_TYPE: Readonly<Record<FuturesContractSpec["settlement"], string
 
 /** Whether a symbol is a futures contract, an alias (GC=F) or a generic (CL1), whose contract terms are worth asking for. */
 export function isFuturesInstrument(symbol: string, instrumentType: string | null | undefined): boolean {
-  return classifyInstrumentType(instrumentType) === "future" || /=F$/i.test(symbol.trim());
+  return classifyInstrumentType(instrumentType) === "future" || /=F$/i.test(parsePublicTickerKey(symbol).symbol.trim());
 }
 
 function decimals(value: number): number {
@@ -101,11 +98,12 @@ export function futuresContractLines(terms: FuturesContractTermsPayload, symbol:
   const lines: FuturesContractLine[] = [];
   const code = terms.contract ? futuresContractCode(terms) : null;
   if (code && code !== contractCode(symbol)) lines.push({ key: "contract", label: "Contract", value: code });
-  if (terms.spec) lines.push(...futuresSpecLines(terms.spec));
+  const contract = futuresContractByCode(terms.root);
+  const unit = futuresPriceUnitLabel(contract, terms);
+  if (terms.spec) lines.push(...futuresSpecLines({ ...terms.spec, unit: unit ?? terms.spec.unit }));
   else {
     // A root the server sends no terms for still says what its price counts: Dutch TTF gas is EUR / MWh.
-    const unit = futuresContractByCode(terms.root)?.unit;
-    if (unit) lines.push({ key: "unit", label: "Unit", value: unit });
+    if (contract?.unit && unit) lines.push({ key: "unit", label: "Unit", value: unit });
   }
   if (terms.firstNotice) {
     lines.push(terms.inDelivery
@@ -516,10 +514,19 @@ export async function loadFuturesContractTerms(
  * else null. FUT's Unit column and the chart composer read it the same way.
  */
 export function futuresPriceUnit(
-  contract: Pick<FuturesContract, "unit"> | null | undefined,
+  contract: Pick<FuturesContract, "unit" | "sector"> | null | undefined,
   terms?: Pick<FuturesContractTermsPayload, "spec"> | null,
 ): string | null {
-  return terms?.spec?.unit ?? contract?.unit ?? null;
+  return terms?.spec?.unit ?? contract?.unit
+    ?? (contract?.sector === "equity-index" || contract?.sector === "equity-sectors" ? "index points" : null);
+}
+
+export function futuresPriceUnitLabel(
+  contract: Pick<FuturesContract, "unit" | "sector"> | null | undefined,
+  terms?: Pick<FuturesContractTermsPayload, "spec"> | null,
+): string | null {
+  const unit = futuresPriceUnit(contract, terms);
+  return unit && contract?.sector === "currencies" ? currencyRateUnitText(unit) : unit;
 }
 
 /** The terms change with a roll, and a roll is decided once a day. */
@@ -554,12 +561,6 @@ export function loadFuturesPriceUnit(
     .finally(() => { priceUnitsInFlight.delete(key); });
   priceUnitsInFlight.set(key, request);
   return request;
-}
-
-/** Forgets every remembered price unit (tests). */
-export function resetFuturesPriceUnits(): void {
-  priceUnits.clear();
-  priceUnitsInFlight.clear();
 }
 
 /** A day's settlement lands the morning after its session; the terms change only with a roll. */

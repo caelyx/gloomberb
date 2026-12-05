@@ -34,12 +34,7 @@ export interface ToggleListProps {
   remoteLabel?: string;
   remoteScope?: string;
   remoteMetadata?: Record<string, unknown>;
-  /**
-   * The terminal row's width in cells. With it, a label and detail that do
-   * not both fit are cut with an ellipsis, the detail first, and a
-   * two-cell gap always parts them; without it they are
-   * drawn whole.
-   */
+  /** The terminal row's width in cells. */
   width?: number;
 }
 
@@ -64,7 +59,7 @@ function clipWords(text: string, width: number): string {
  * A terminal toggle row's label and detail, cut to fit `width` with an
  * ellipsis: the detail gives way first, at a word. Whole when they fit.
  */
-export function fitToggleRow(label: string, detail: string | undefined, width: number): { label: string; detail: string | undefined } {
+function terminalToggleRow(label: string, detail: string | undefined, width: number): { label: string; detail: string | undefined } {
   const room = Math.max(0, width - CHECKBOX_PREFIX);
   if (!detail) return { label: clipToDisplayWidth(label, room), detail };
   const available = Math.max(0, room - DETAIL_GAP);
@@ -205,7 +200,7 @@ export function ToggleList({
           );
         }
 
-        const fitted = width != null && !showDescriptions ? fitToggleRow(item.label, item.detail, width) : null;
+        const fitted = width != null && !showDescriptions ? terminalToggleRow(item.label, item.detail, width) : null;
         return (
           <Box
             id={rowIdPrefix ? `${rowIdPrefix}:${item.id}` : undefined}

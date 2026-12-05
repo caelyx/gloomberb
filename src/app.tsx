@@ -35,7 +35,7 @@ import type { AppConfig } from "./types/config";
 import type { DesktopDeepLinkBridge } from "./types/desktop-deeplink";
 import type { AppNotificationRequest, CliLaunchRequest, GloomPlugin } from "./types/plugin";
 import type { DataProvider } from "./types/data-provider";
-import type { DesktopDockPreviewState, DesktopSharedStateSnapshot, DesktopThemePreviewState, DesktopWindowBridge } from "./types/desktop-window";
+import type { DesktopDockPreviewState, DesktopSharedStateSnapshot, DesktopThemePreviewState, DesktopWindowBridge, OtherWindowTab } from "./types/desktop-window";
 import type { DesktopApplicationMenuBridge } from "./types/desktop-menu";
 import { isPaneInLayout, type LayoutBounds } from "./layout/pane-manager";
 import type { AppSessionSnapshot } from "./core/state/session-persistence";
@@ -48,6 +48,7 @@ import { useBrokerImportRuntime } from "./app/runtime/broker-import";
 import { useDesktopDeepLinkRuntime } from "./app/runtime/desktop-deeplink";
 import { useDesktopApplicationMenuRuntime } from "./app/runtime/desktop-menu";
 import { useAppGlobalShortcuts } from "./app/global-shortcuts";
+import { bindFullViewHost } from "./full-views/registry";
 import { AppDialogBridge } from "./app/dialog-bridge";
 import { KeybindingsProvider, useResolvedKeybindings } from "./app/keybindings";
 import { useAppPaneRuntime } from "./app/pane-runtime";
@@ -61,7 +62,6 @@ import { createCoreSyncContributors } from "./sync/core-contributors";
 import { useCloudSyncRuntime } from "./sync/react";
 import { createSyncConfigDispatch, withOtherWindowTabs } from "./sync/other-window-tabs";
 import { getDesktopWindows } from "./state/desktop-windows";
-import type { OtherWindowTab } from "./types/desktop-window";
 import { RemoteControlHost, type RemoteControlAdapter } from "./remote/app-host";
 import { RemoteUiRegistryProvider } from "./remote/semantic-tree";
 import {
@@ -75,11 +75,10 @@ import { savedLayoutsDifferOnlyInMirror } from "./core/state/app/layout";
 import { measurePerf } from "./utils/perf-marks";
 import { t } from "./i18n";
 import { useAppLanguage } from "./i18n/react";
-import { AppLanguageConfigObserver } from "./app/language-observer";
+import { AppLocaleConfigObserver } from "./app/language-observer";
 import { isPaneShareHandoff } from "./shares/location";
 import { apiClient } from "./api-client";
 import { reportTelemetryConfig } from "./telemetry/live-config";
-import { AttentionCountsNotice } from "./app/attention-notice";
 import { useSinceLastVisit } from "./app/since-last-visit/use-since-last-visit";
 import { SinceLastVisitStrip } from "./app/since-last-visit/strip";
 import { useProWelcome } from "./app/pro-welcome/use-pro-welcome";
@@ -202,9 +201,7 @@ function AppInner({
     updateCheckInProgress,
     updateProgress,
   ]);
-  // Cloud sync in the desktop app's main window pushes and pulls every
-  // window's tabs, not only its own (sync/other-window-tabs.ts). The same
-  // state, getter and dispatch with one window and everywhere else.
+  // Cloud sync in the desktop app's main window pushes and pulls every window's tabs, not only its own (sync/other-window-tabs.ts).
   const desktopWindows = getDesktopWindows();
   const otherWindowTabs = useSyncExternalStore(
     desktopWindows?.subscribe ?? noSubscription,
@@ -227,15 +224,11 @@ function AppInner({
   const dialog = useDialog();
   const toast = useToastHost();
   const isDetachedWindow = desktopWindowBridge?.kind === "detached";
-  // The main desktop window does the app-wide work (account sync, update
-  // checks, launch notices, background alerts); a popped-out pane's window
-  // and every other full window leave it to it.
+  // The main desktop window does the app-wide work (account sync, update checks, launch notices, background alerts).
   const appWideWorkElsewhere = isDetachedWindow || desktopWindowBridge?.primary === false;
   // Not while setup is already showing.
   const runSetupAgain = useRunSetupAgain(onboardingActive ? undefined : onRunSetupAgain);
-  // A setup card holds the keyboard over the whole window; the workspace coach
-  // after the cards floats over a live workspace, whose "Ctrl+P adds more"
-  // needs the command bar's prompt (and Help) where they always are.
+  // A setup card holds the keyboard over the whole window.
   const setupCardShown = onboardingActive && getOnboardingProgress(config).stage !== "research";
   const detachedPaneId = isDetachedWindow ? desktopWindowBridge.paneId ?? null : null;
   const focusDetachedPane = useMemo(() => {
@@ -414,19 +407,18 @@ function AppInner({
     tickerRepository,
   });
 
-  useCloudSyncRuntime({
+  // Keep a first-run workspace stable while the local guide is active. Once
+  // onboarding finishes, the normal pull-before-push sync starts immediately.
+  const syncsHere = !appWideWorkElsewhere && !onboardingActive && !signInGateActive;
+  const syncedWorkspaceArriving = useCloudSyncRuntime({
     state: syncState,
     getState: getSyncState,
     dispatch: syncDispatch,
     tickerRepository,
     pluginRegistry,
     appActive,
-    // Keep a first-run workspace stable while the local guide is active. Once
-    // onboarding finishes, the normal pull-before-push sync starts immediately.
-    initialized: state.initialized
-      && !appWideWorkElsewhere
-      && !onboardingActive
-      && !signInGateActive,
+    initialized: state.initialized && syncsHere,
+    launching: !state.initialized && syncsHere,
   });
 
   const persistConfig = useCallback((nextConfig: AppState["config"]) => {
@@ -460,6 +452,16 @@ function AppInner({
     tickerRepository,
   });
 
+  // Full views (Ask) take the main window only: a popped-out pane or a second
+  // window has none, and a question asked from one opens what it opened before.
+  useEffect(() => (appWideWorkElsewhere ? undefined : bindFullViewHost({
+    getConfig: () => stateRef.current.config,
+    open: (id) => {
+      if (stateRef.current.commandBarOpen) dispatch({ type: "SET_COMMAND_BAR", open: false });
+      dispatch({ type: "OPEN_FULL_VIEW", id });
+    },
+  })), [appWideWorkElsewhere, dispatch, stateRef]);
+
   // Wire up app-level notifications.
   pluginRegistry.bindHost({ notify: appNotifier.notify });
   // Missed alerts live in this device's state store. Any other desktop window
@@ -471,9 +473,7 @@ function AppInner({
   useEffect(() => (
     appWideWorkElsewhere ? undefined : attachSeenPaneNotices(pluginRegistry.persistence.pluginState)
   ), [appWideWorkElsewhere, pluginRegistry]);
-  // The listings a typed symbol names before search answers. Every window reads
-  // them; the main window keeps what search answers and, while it can be seen,
-  // refreshes the shipped ones.
+  // The listings a typed symbol names before search answers.
   useEffect(() => attachListingIndex({
     pluginState: pluginRegistry.persistence.pluginState,
     writable: !appWideWorkElsewhere,
@@ -482,9 +482,6 @@ function AppInner({
   }), [appWideWorkElsewhere, dataProvider, pluginRegistry]);
 
   // Persist layout changes (switching, saving, deleting, renaming layouts).
-  // The saved layouts also mirror live pane state and focus, so they change on
-  // every cursor move; those updates are written on the low-priority delay
-  // rather than paying a full config serialization per keystroke.
   const prevLayouts = useRef(state.config.layouts);
   useEffect(() => {
     if (state.config.layouts === prevLayouts.current) return;
@@ -508,18 +505,19 @@ function AppInner({
     }
   }, [focusedTickerSymbol]);
 
-  // What moved in the user's tickers since their last visit: the main window
-  // only, never over setup or the sign-in gate, never in presentation mode.
+  // What happened in the user's tickers since their last visit (moves, alerts
+  // that went off, reports out): the main window only, never over setup or
+  // the sign-in gate, never in presentation mode.
   const sinceLastVisit = useSinceLastVisit({
     active: !appWideWorkElsewhere && !onboardingActive && !signInGateActive,
     marketData,
     pluginState: pluginRegistry.persistence.pluginState,
     pluginsReady,
+    pluginRegistry,
     notify: notifyRequest,
   });
   const showSinceLastVisit = !!sinceLastVisit.recap && state.config.presentationMode !== true;
-  // A new Pro payer's first two weeks: Pro functions they have not opened, on
-  // their own tickers. Its own row under the strip, never part of it.
+  // Someone new to Pro, through the trial and the first two paid weeks: Pro functions they have not opened, on their own tickers.
   const proWelcome = useProWelcome({
     active: !appWideWorkElsewhere && !onboardingActive && !signInGateActive,
     pluginState: pluginRegistry.persistence.pluginState,
@@ -593,7 +591,9 @@ function AppInner({
           {showSinceLastVisit ? <SinceLastVisitStrip strip={sinceLastVisit} /> : null}
           {showProWelcome ? <ProWelcomeRow welcome={proWelcome} /> : null}
           <TransientLayoutProvider>
-            <Shell
+            {/* With a saved session the panes wait for it, and for a synced
+                workspace that is already here, so they are drawn once. */}
+            {(!sessionSnapshot || (initialized && !syncedWorkspaceArriving)) && <Shell
               pluginRegistry={pluginRegistry}
               dataProvider={dataProvider}
               tickerRepository={tickerRepository}
@@ -601,11 +601,10 @@ function AppInner({
               desktopDockPreview={desktopDockPreview}
               commandBarNativeOccluder={commandBarNativeOccluder}
               topBandRows={(showSinceLastVisit ? 1 : 0) + (showProWelcome ? 1 : 0)}
-            />
+            />}
             <StatusBar />
           </TransientLayoutProvider>
           {!onboardingActive ? <CompanyPickerHost pluginRegistry={pluginRegistry} /> : null}
-          {initialized && !onboardingActive && !signInGateActive ? <AttentionCountsNotice notify={notifyRequest} /> : null}
           {initialized && !onboardingActive && !signInGateActive ? <HeardFromQuestionHost /> : null}
           <TerminalRelayHost device={remoteControlAdapter?.terminalDevice} />
           {onboardingActive && onOnboardingComplete ? (
@@ -648,15 +647,9 @@ interface AppProps {
   desktopThemePreview?: DesktopThemePreviewState | null;
   remoteControlAdapter?: RemoteControlAdapter;
   updatesEnabled?: boolean;
-  /**
-   * Requires a Gloom Cloud session before the app is usable. The hosted browser
-   * terminal sets this; desktop and the TUI keep sign-in optional.
-   */
+  /** Requires a Gloom Cloud session before the app is usable. */
   requireSignIn?: boolean;
-  /**
-   * Settings can open setup again (Run Setup Again). The browser keeps no
-   * setup progress, so it turns this off.
-   */
+  /** Settings can open setup again (Run Setup Again). */
   setupEnabled?: boolean;
   /** Fires once the startup state is in place and the first real layout can paint. */
   onInitialized?: () => void;
@@ -767,7 +760,7 @@ export function App({
         desktopSnapshot={desktopSnapshot}
         initialThemePreview={desktopThemePreview}
       >
-        <AppLanguageConfigObserver />
+        <AppLocaleConfigObserver />
         <AppInner
           externalPlugins={externalPlugins}
           pluginRegistry={services.pluginRegistry}

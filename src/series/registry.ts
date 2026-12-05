@@ -1,3 +1,4 @@
+import { createListenerSet } from "../utils/listeners";
 import {
   TICKER_PLACEHOLDER,
   hostLabelWords,
@@ -24,10 +25,8 @@ export function seriesExpression(definition: SeriesDefinition): string {
 }
 
 /**
- * The one catalog series a bare word is an alias of (`hashrate` is
- * `bitcoin:hashrate`), for a chart typed with the word where a ticker goes.
- * Only the words a series lists as its `aliases`, never any other id or
- * name, and none that two series claim.
+ * The one catalog series a bare word is an alias of (`hashrate` is `bitcoin:hashrate`), for a chart
+ * typed with the word where a ticker goes.
  */
 export function seriesNamedBy(definitions: Iterable<SeriesDefinition>, word: string): SeriesDefinition | undefined {
   const wanted = word.trim().toLowerCase();
@@ -39,16 +38,6 @@ export function seriesNamedBy(definitions: Iterable<SeriesDefinition>, word: str
     found = definition;
   }
   return found;
-}
-
-/**
- * The capability series id a loaded series charts under: its name, one of its
- * lines after a tilde, and for a series with an input, the symbol after a
- * slash (`days-to-cover/AAPL`, `bands~upper/AAPL`).
- */
-export function capabilitySeriesId(definition: Pick<SeriesDefinition, "id">, ticker?: string, lineId?: string): string {
-  const name = `${splitSeriesId(definition.id)?.name ?? definition.id}${lineId ? `${LINE_SEPARATOR}${lineId}` : ""}`;
-  return ticker ? `${name}/${encodeURIComponent(ticker.trim().toUpperCase())}` : name;
 }
 
 /** The registered id, the line and the typed symbol a capability series id names. */
@@ -115,7 +104,7 @@ interface SeriesRegistryOptions {
 export class SeriesRegistry {
   private readonly entries = new Map<string, RegisteredSeries>();
   private readonly namespaces = new Map<string, { pluginId: string; loaded: number }>();
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = createListenerSet();
   private readonly refreshers = new Set<() => Promise<void> | void>();
   private snapshot: readonly RegisteredSeries[] | null = null;
   private expressions: Map<string, RegisteredSeries> | null = null;
@@ -216,8 +205,7 @@ export class SeriesRegistry {
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
+    return this.listeners.subscribe(listener);
   }
 
   /**
@@ -239,6 +227,6 @@ export class SeriesRegistry {
     this.catalogSnapshot = null;
     this.expressions = null;
     this.version += 1;
-    for (const listener of [...this.listeners]) listener();
+    this.listeners.notify();
   }
 }

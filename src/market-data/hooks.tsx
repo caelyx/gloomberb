@@ -1,6 +1,7 @@
 import { logFailure } from "../utils/log-failure";
+import { useSavedCopyFooter } from "../components/layout/pane/footer/registration";
 import { fxRateCurrencies } from "../utils/currency-units";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { SecFilingDocument, SecFilingItem } from "../types/data-provider";
 import type { OptionsChain, PricePoint, Quote, TickerFinancials } from "../types/financials";
 import type { TickerRecord } from "../types/ticker";
@@ -11,26 +12,19 @@ import {
   getSharedMarketDataCoordinator,
   resolveEntryValue,
 } from "./coordinator";
-import { resolveEntryData } from "./selectors";
+import { resolveEntryData, buildArticleSummaryKey, buildChartKey, buildFxKey, buildOptionsKey, buildQuoteKey, buildSecContentKey, buildSecDocumentsKey, buildSecFilingsKey, buildSnapshotKey } from "./selectors";
 import type { QueryEntry } from "./result-types";
-import {
-  buildArticleSummaryKey,
-  buildChartKey,
-  buildFxKey,
-  buildOptionsKey,
-  buildQuoteKey,
-  buildSecContentKey,
-  buildSecDocumentsKey,
-  buildSecFilingsKey,
-  buildSnapshotKey,
-} from "./selectors";
 import { instrumentIdentityKey } from "../utils/instrument-identity";
 import { createBaselineChartRequest } from "./coordinator/chart";
-import { fateListing, LATE_CHANGE_WAIT_MS, listingChangeLine, listingFateGate, tradingListing, type ListingFateGate } from "../tickers/listing-fate";
+import { optionsChainAnswer } from "./options-alternatives";
+import type { OptionsChainAnswer } from "../utils/options";
+import { fateListing, LATE_CHANGE_WAIT_MS, listingChangeLine, listingFateGate, tradingListing, type ListingFateGate, type NoQuoteLastTrade } from "../tickers/listing-fate";
 import { describeFormerIssuer, describeTickerChange, type TickerChangeLookup } from "../tickers/ticker-changes";
 import type { TickerChanges } from "../types/ticker-changes";
 
 const TICKER_FINANCIALS_LOAD_DELAY_MS = 250;
+/** Lets a pane capture wait for a snapshot even before its debounce starts the request. */
+export const TickerSnapshotLoadTracker = createContext<(() => () => void) | null>(null);
 export const DEFAULT_LIVE_CHART_REFRESH_INTERVAL_MS = 60_000;
 
 interface ChartQueryOptions {
@@ -92,6 +86,7 @@ function useTickerInstrument(symbol: string | null | undefined, ticker: TickerRe
 }
 
 export function useTickerFinancials(symbol: string | null | undefined, ticker: TickerRecord | null | undefined): TickerFinancials | null {
+  const trackLoad = useContext(TickerSnapshotLoadTracker);
   const instrument = useTickerInstrument(symbol, ticker);
   const instrumentKey = instrument ? instrumentIdentityKey(instrument) : null;
   const keys = useMemo(() => (
@@ -108,15 +103,22 @@ export function useTickerFinancials(symbol: string | null | undefined, ticker: T
   const financials = coordinator && instrument
     ? coordinator.getTickerFinancialsSync(instrument)
     : null;
+  const snapshot = coordinator && instrument ? coordinator.getSnapshotEntry(instrument) : null;
+  useSavedCopyFooter(snapshot?.savedCopyAt, snapshot?.error == null);
 
   useEffect(() => {
     const coordinator = getSharedMarketDataCoordinator();
     if (!coordinator || !instrument) return;
+    const finish = trackLoad?.();
     const timeoutId = setTimeout(() => {
-      void coordinator.loadSnapshot(instrument).catch(logFailure("market-data.hooks", "Loading a financial snapshot failed"));
+      void coordinator.loadSnapshot(instrument).catch(logFailure("market-data.hooks", "Loading a financial snapshot failed"))
+        .finally(() => finish?.());
     }, TICKER_FINANCIALS_LOAD_DELAY_MS);
-    return () => clearTimeout(timeoutId);
-  }, [instrumentKey]);
+    return () => {
+      clearTimeout(timeoutId);
+      finish?.();
+    };
+  }, [instrumentKey, trackLoad]);
 
   return financials;
 }
@@ -146,7 +148,7 @@ export function useTickerSnapshotState(symbol: string | null | undefined, ticker
   const failed = !!entry && (entry.phase === "error" || entry.phase === "ready") && entry.error != null;
   return {
     // Idle is a load the hook is about to start.
-    loading: !!entry && (entry.phase === "idle" || entry.phase === "loading" || entry.phase === "refreshing"),
+    loading: !!entry && entry.savedCopyAt == null && (entry.phase === "idle" || entry.phase === "loading" || entry.phase === "refreshing"),
     error: failed ? entry.error!.message : null,
     retry,
   };
@@ -382,17 +384,7 @@ function fateQuote(entry: QueryEntry<Quote> | null): Quote | null | undefined {
   return entry && (entry.phase === "error" || entry.phase === "ready") ? null : undefined;
 }
 
-/**
- * Whether a pane shows a symbol's own data (`listingFateGate`): a symbol
- * whose company moved, with nothing new listed under it, has none. It reads
- * the symbol's quote and change lookup as `quote` does. A symbol is served
- * at once, whatever is still loading, unless what is known says nothing
- * trades under it (a line that ended, a company that left); only then does
- * the pane wait for the rest, never longer than LATE_CHANGE_WAIT_MS. The
- * quote is watched only while the answer can turn on it, so a symbol with no
- * change on record costs no re-render per tick.
- */
-export function useListingFateGate(symbol: string | null | undefined, ticker: TickerRecord | null | undefined): ListingFateGate {
+function useTickerChangesLookup(symbol: string | null | undefined, ticker: TickerRecord | null | undefined) {
   const coordinator = getSharedMarketDataCoordinator();
   const instrument = useTickerInstrument(symbol, ticker);
   const instrumentKey = instrument ? instrumentIdentityKey(instrument) : null;
@@ -406,11 +398,26 @@ export function useListingFateGate(symbol: string | null | undefined, ticker: Ti
   useEffect(() => {
     if (!lookup || lookup.peek() !== undefined) return;
     let current = true;
-    void lookup.settle(LATE_CHANGE_WAIT_MS).then((value) => {
+    lookup.settle(LATE_CHANGE_WAIT_MS).then((value) => {
       if (current) setAnswer({ lookup, changes: value });
-    });
+    }, logFailure("market-data.hooks", "Read a symbol's ticker changes failed"));
     return () => { current = false; };
   }, [lookup]);
+  return { instrumentKey, listing, changes };
+}
+
+/**
+ * Whether a pane shows a symbol's own data (`listingFateGate`): a symbol
+ * whose company moved, with nothing new listed under it, has none. It reads
+ * the symbol's quote and change lookup as `quote` does. A symbol is served
+ * at once, whatever is still loading, unless what is known says nothing
+ * trades under it (a line that ended, a company that left); only then does
+ * the pane wait for the rest, never longer than LATE_CHANGE_WAIT_MS. The
+ * quote is watched only while the answer can turn on it, so a symbol with no
+ * change on record costs no re-render per tick.
+ */
+export function useListingFateGate(symbol: string | null | undefined, ticker: TickerRecord | null | undefined): ListingFateGate {
+  const { instrumentKey, listing, changes } = useTickerChangesLookup(symbol, ticker);
   const watchQuote = !!listing && (changes === undefined || !!changes?.moved);
   const quoteEntry = useQuoteEntry(watchQuote ? symbol : null, watchQuote ? ticker : null);
   const gate = listing && watchQuote ? listingFateGate(listing, { quote: fateQuote(quoteEntry), changes }) : SERVE_GATE;
@@ -433,27 +440,34 @@ export function useListingFateGate(symbol: string | null | undefined, ticker: Ti
  * Null for a symbol nothing became of, and until its changes are read.
  */
 export function useTickerChangeNote(symbol: string | null | undefined, ticker: TickerRecord | null | undefined, quote: Quote | null | undefined): string | null {
-  const coordinator = getSharedMarketDataCoordinator();
-  const instrument = useTickerInstrument(symbol, ticker);
-  const instrumentKey = instrument ? instrumentIdentityKey(instrument) : null;
-  const listing = useMemo(() => (instrument ? fateListing(instrument) : null), [instrumentKey]);
-  const lookup = useMemo(
-    () => (coordinator && instrument && listing ? coordinator.lookupTickerChanges(instrument) : null),
-    [coordinator, instrumentKey],
-  );
-  const [answer, setAnswer] = useState<{ lookup: TickerChangeLookup; changes: TickerChanges | null } | null>(null);
-  const changes = !lookup ? null : answer?.lookup === lookup ? answer.changes : lookup.peek();
-  useEffect(() => {
-    if (!lookup || lookup.peek() !== undefined) return;
-    let current = true;
-    lookup.settle(LATE_CHANGE_WAIT_MS).then((value) => {
-      if (current) setAnswer({ lookup, changes: value });
-    }, logFailure("market-data.hooks", "Read a symbol's ticker changes failed"));
-    return () => { current = false; };
-  }, [lookup]);
+  const { listing, changes } = useTickerChangesLookup(symbol, ticker);
   if (!listing || !changes) return null;
   const now = tradingListing(quote);
   return listingChangeLine({ change: describeTickerChange(listing.symbol, changes, now), formerIssuer: describeFormerIssuer(listing.symbol, changes, now) });
+}
+
+/**
+ * When a listing a pane has no quote for last traded (`loadNoQuoteEnding`),
+ * read once `enabled` says the pane found no quote: `ended` is null for one
+ * that trades or cannot be told, and `pending` while the read is out, so a
+ * pane can hold its empty or failed state until it knows why.
+ */
+export function useNoQuoteEnding(ticker: TickerRecord | null | undefined, enabled: boolean): { ended: NoQuoteLastTrade | null; pending: boolean } {
+  const coordinator = getSharedMarketDataCoordinator();
+  const instrument = useTickerInstrument(ticker?.metadata.ticker, ticker);
+  const instrumentKey = instrument ? instrumentIdentityKey(instrument) : null;
+  const active = enabled && !!coordinator && !!instrument;
+  const [answer, setAnswer] = useState<{ key: string; ended: NoQuoteLastTrade | null } | null>(null);
+  useEffect(() => {
+    if (!active || !instrumentKey) return;
+    let current = true;
+    coordinator!.loadNoQuoteEnding(instrument!).then((ended) => {
+      if (current) setAnswer({ key: instrumentKey, ended });
+    }, logFailure("market-data.hooks", "Read a stopped listing's last trade failed"));
+    return () => { current = false; };
+  }, [active, instrumentKey]);
+  const settled = answer?.key === instrumentKey;
+  return { ended: active && settled ? answer.ended : null, pending: active && !settled };
 }
 
 /**
@@ -510,6 +524,10 @@ export function useChartQueries(
       ? requests.map((request) => [buildChartKey(request), coordinator.getChartEntry(request)] as const)
       : [] as Array<readonly [string, QueryEntry<PricePoint[]>]>
   ), [coordinator, keys, keysVersion, requestKey]);
+  const saved = entries.reduce<QueryEntry<PricePoint[]> | null>((oldest, [, entry]) => (
+    entry.savedCopyAt != null && (oldest?.savedCopyAt == null || entry.savedCopyAt < oldest.savedCopyAt) ? entry : oldest
+  ), null);
+  useSavedCopyFooter(saved?.savedCopyAt, saved?.error == null);
 
   useEffect(() => {
     const coordinator = getSharedMarketDataCoordinator();
@@ -555,6 +573,7 @@ export function useOptionsQuery(
   useCoordinatorKeysVersion(requestKey ? [requestKey] : []);
   const coordinator = getSharedMarketDataCoordinator();
   const entry = coordinator && request ? coordinator.getOptionsEntry(request) : null;
+  useSavedCopyFooter(entry?.savedCopyAt, entry?.error == null);
   // The refresh feeds a display: it rests while the pane is covered or the app
   // is hidden, and catches up at once if a refresh came due meanwhile.
   const visible = usePaneVisible();
@@ -583,80 +602,92 @@ export function useOptionsQuery(
   return entry;
 }
 
-export function useSecFilingsQuery(request: SecFilingsRequest | null | undefined): QueryEntry<SecFilingItem[]> | null {
-  const requestKey = request ? buildSecFilingsKey(request) : null;
-  const version = useCoordinatorKeysVersion(requestKey ? [requestKey] : []);
+/**
+ * The options path's answer for a chain (`optionsChainAnswer`), from the read
+ * OMON opens on (`defaultOptionsChainRequest`): asked once a session and
+ * never refreshed, with no footer of its own. A view reads it before it
+ * offers an index's Options tab; the tab, once opened, reads the same entry.
+ */
+export function useOptionsChainAnswer(request: OptionsRequest | null | undefined): OptionsChainAnswer {
+  const requestKey = request ? buildOptionsKey(request) : null;
+  useCoordinatorKeysVersion(requestKey ? [requestKey] : []);
   const coordinator = getSharedMarketDataCoordinator();
-  // Read at the version React holds, as useSecFilingContent does. A pane
-  // opened from another (INS from its ranking) can render between the store
-  // write and its announcement; read early, the list is thrown away with that
-  // render, and the filing queue after it stays on "loading".
-  // The key stands for the request: a new object for the same filings reads the same entry.
-  const entry = useMemo(
-    () => coordinator && request ? coordinator.getSecFilingsEntry(request) : null,
-    [coordinator, requestKey, version],
-  );
+  const entry = coordinator && request ? coordinator.getOptionsEntry(request) : null;
 
   useEffect(() => {
     const coordinator = getSharedMarketDataCoordinator();
     if (!coordinator || !request) return;
-    void coordinator.loadSecFilings(request).catch(logFailure("market-data.hooks", "Loading filings failed"));
+    // A chain, or the answer that there is none, is not asked for again; a read that could not answer is.
+    const answer = optionsChainAnswer(coordinator.getOptionsEntry(request));
+    if (answer === "listed" || answer === "none") return;
+    void coordinator.loadOptions(request).catch(logFailure("market-data.hooks", "Asking whether a chain is listed failed"));
   }, [requestKey]);
 
+  return optionsChainAnswer(entry);
+}
+
+function useCoordinatorSingleEntry<T>(
+  key: string | null,
+  read: (coordinator: SharedCoordinator) => QueryEntry<T>,
+  load: (coordinator: SharedCoordinator) => Promise<unknown>,
+  failureLabel: string,
+  options: { memoizeByVersion?: boolean; reportSavedCopy?: boolean } = {},
+): QueryEntry<T> | null {
+  const version = useCoordinatorKeysVersion(key ? [key] : []);
+  const coordinator = getSharedMarketDataCoordinator();
+  const memoized = useMemo(
+    () => (options.memoizeByVersion && coordinator && key ? read(coordinator) : null),
+    [coordinator, key, options.memoizeByVersion, version],
+  );
+  const entry = options.memoizeByVersion ? memoized : coordinator && key ? read(coordinator) : null;
+  useSavedCopyFooter(options.reportSavedCopy ? entry?.savedCopyAt : undefined, options.reportSavedCopy ? entry?.error == null : false);
+
+  useEffect(() => {
+    const active = getSharedMarketDataCoordinator();
+    if (!active || !key) return;
+    void load(active).catch(logFailure("market-data.hooks", failureLabel));
+  }, [key]);
+
   return entry;
+}
+
+export function useSecFilingsQuery(request: SecFilingsRequest | null | undefined): QueryEntry<SecFilingItem[]> | null {
+  // Read at the version React holds, as useSecFilingContent does: a pane opened from another can render between a store write and its announcement.
+  return useCoordinatorSingleEntry(
+    request ? buildSecFilingsKey(request) : null,
+    (coordinator) => coordinator.getSecFilingsEntry(request!),
+    (coordinator) => coordinator.loadSecFilings(request!),
+    "Loading filings failed",
+    { memoizeByVersion: true, reportSavedCopy: true },
+  );
 }
 
 export function useSecFilingContent(filing: SecFilingItem | null | undefined): QueryEntry<string | null> | null {
-  const key = filing ? buildSecContentKey(filing.accessionNumber) : null;
-  const version = useCoordinatorKeysVersion(key ? [key] : []);
-  const coordinator = getSharedMarketDataCoordinator();
-  // Read at the version React holds. A store write is announced a frame
-  // later; a render in between that changes no state is thrown away, and with
-  // it the effects of a reader that saw the new entry early, which then never
-  // see it change (a filing queue stalled on "loading").
-  const accession = filing?.accessionNumber ?? null;
-  const entry = useMemo(
-    () => coordinator && accession ? coordinator.getSecContentEntry(accession) : null,
-    [accession, coordinator, version],
+  return useCoordinatorSingleEntry(
+    filing ? buildSecContentKey(filing.accessionNumber) : null,
+    (coordinator) => coordinator.getSecContentEntry(filing!.accessionNumber),
+    (coordinator) => coordinator.loadSecFilingContent(filing!),
+    "Loading filing content failed",
+    { memoizeByVersion: true },
   );
-
-  useEffect(() => {
-    const coordinator = getSharedMarketDataCoordinator();
-    if (!coordinator || !filing) return;
-    void coordinator.loadSecFilingContent(filing).catch(logFailure("market-data.hooks", "Loading filing content failed"));
-  }, [key]);
-
-  return entry;
 }
 
 export function useSecFilingDocuments(filing: SecFilingItem | null | undefined): QueryEntry<SecFilingDocument[]> | null {
-  const key = filing ? buildSecDocumentsKey(filing.accessionNumber) : null;
-  useCoordinatorKeysVersion(key ? [key] : []);
-  const coordinator = getSharedMarketDataCoordinator();
-  const entry = coordinator && filing ? coordinator.getSecDocumentsEntry(filing.accessionNumber) : null;
-
-  useEffect(() => {
-    const coordinator = getSharedMarketDataCoordinator();
-    if (!coordinator || !filing) return;
-    void coordinator.loadSecFilingDocuments(filing).catch(logFailure("market-data.hooks", "Loading filing documents failed"));
-  }, [key]);
-
-  return entry;
+  return useCoordinatorSingleEntry(
+    filing ? buildSecDocumentsKey(filing.accessionNumber) : null,
+    (coordinator) => coordinator.getSecDocumentsEntry(filing!.accessionNumber),
+    (coordinator) => coordinator.loadSecFilingDocuments(filing!),
+    "Loading filing documents failed",
+  );
 }
 
 export function useArticleSummary(url: string | null | undefined): QueryEntry<string | null> | null {
-  const key = url ? buildArticleSummaryKey(url) : null;
-  useCoordinatorKeysVersion(key ? [key] : []);
-  const coordinator = getSharedMarketDataCoordinator();
-  const entry = coordinator && url ? coordinator.getArticleSummaryEntry(url) : null;
-
-  useEffect(() => {
-    const coordinator = getSharedMarketDataCoordinator();
-    if (!coordinator || !url) return;
-    void coordinator.loadArticleSummary(url).catch(logFailure("market-data.hooks", "Loading an article summary failed"));
-  }, [url]);
-
-  return entry;
+  return useCoordinatorSingleEntry(
+    url ? buildArticleSummaryKey(url) : null,
+    (coordinator) => coordinator.getArticleSummaryEntry(url!),
+    (coordinator) => coordinator.loadArticleSummary(url!),
+    "Loading an article summary failed",
+  );
 }
 
 /** A currency's US dollar rate as the app holds it, and when its source observed it (epoch ms; null when undated, and for USD). */

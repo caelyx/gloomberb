@@ -1,47 +1,11 @@
 import { logFailure } from "../utils/log-failure";
 import type { StallEvent } from "../utils/main-thread-stall";
+import { formatProcessActivity, formatProcessActivitySummary, type ProcessActivityDelta } from "../utils/stall-process-activity";
 import { VERSION } from "../version";
 import { reportCrash } from "./crash-reports";
+import { reportArch, reportPlatform } from "./update-failures";
 
-/**
- * Freezes, made visible outside the app's own Debug Log.
- *
- * The stall monitor (utils/main-thread-stall.ts) notices when a process could
- * not answer the user for a while and names the measured section that held
- * it (or the last one before it), and
- * hands the stall to its sink. The terminal app and the desktop app's Bun
- * process record their own stalls here; the desktop window sends the stalls
- * it had in front of the user (stall-reports-dom.ts) to the Bun process,
- * which records them too. Where a host is installed, each
- * stall:
- *
- * - goes to a plain-text stall log in the profile folder, one line each, so a
- *   user or support can read what froze and when;
- * - from a second up, counts toward a report sent through the crash reporter
- *   (and so behind the same off switch), the way update failures are: the
- *   duration bucket, the section's fixed name, the process, the longest
- *   stall and how many there were. No free text: a section name keeps only
- *   its fixed leading part, so a ticker in a queue key never leaves.
- *
- * A report also says when in the process's life the stall came (still
- * starting or up, and an uptime bucket), how long before it the named section
- * ended (or that it ended inside it), what share of the stall that section
- * itself ran (all of it: it froze the thread; little: it ran after a wait
- * nothing measured), and,
- * for the desktop app's own process, whether the app was in front and had a
- * window on screen: a hidden app's slowed timers read like a freeze. A stall
- * after a SQLite statement names the statement (a fixed name), its tries and
- * whether it waited on another program's lock. Where the platform's clocks
- * can be read, it says how much of the stall the thread spent on the CPU
- * and how busy the process's other threads were, which tells script or a
- * collection (busy) from a wait on the disk, a lock or another thread
- * (idle); the time the computer slept never counts as a stall (see
- * utils/main-thread-stall.ts). All of it is buckets and flags.
- *
- * One report per process, bucket, section and app version a day; stalls of
- * the same kind after that are counted and carried in the next report, and
- * every report says how many stalls the process had in the last day.
- */
+/** Freezes, made visible outside the app's own Debug Log. */
 
 /** Which process stalled. */
 export type StallProcess = "window" | "app" | "terminal";
@@ -82,6 +46,7 @@ export interface StallReport {
   cpuPercent?: number;
   /** Where the platform says: the CPU the process's other threads used meanwhile, in percent of one core, by tens. */
   otherCpuPercent?: number;
+  processActivity?: ProcessActivityDelta;
 }
 
 type StallBucket = "1-2s" | "2-5s" | "5-15s" | "15s+";
@@ -268,19 +233,9 @@ function formatStallLogLine(process: StallProcess, event: StallEvent, context: S
     ...(context.attention ? [`fg=${flag(context.attention.active)}`, `vis=${flag(context.attention.visible)}`] : []),
     ...(context.cpuPercent === undefined ? [] : [`cpu=${context.cpuPercent}`]),
     ...(context.otherCpuPercent === undefined ? [] : [`oth=${context.otherCpuPercent}`]),
+    ...(event.processActivity ? formatProcessActivity(event.processActivity) : []),
   ].join(" ");
   return `${time}  ${process.padEnd(8)}  froze ${formatSeconds(event.blockedMs).padStart(6)}  ${last}${sqlite}  [${facts}]`;
-}
-
-function reportPlatform(platform: string): StallReport["platform"] {
-  if (platform === "darwin") return "macos";
-  if (platform === "win32") return "windows";
-  if (platform === "linux") return "linux";
-  return "other";
-}
-
-function reportArch(arch: string): StallReport["arch"] {
-  return arch === "arm64" || arch === "x64" ? arch : "other";
 }
 
 /**
@@ -289,20 +244,25 @@ function reportArch(arch: string): StallReport["arch"] {
  * One that would not fit is left out.
  */
 export function formatStallReportDetails(report: StallReport): string {
+  const activity = report.processActivity;
+  const deferSummaries = activity !== undefined || report.lockWait !== undefined || report.attempts !== undefined;
   const fields = [
     `process=${report.process}`,
-    `count=${report.count}`,
+    ...(!deferSummaries ? [`count=${report.count}`] : []),
     `longest=${report.longestMs}ms`,
     `phase=${report.phase}`,
     `up=${report.uptime}`,
     `gap=${report.gap}`,
-    ...(report.heldPercent === undefined ? [] : [`held=${report.heldPercent}`]),
+    ...(!deferSummaries && report.heldPercent !== undefined ? [`held=${report.heldPercent}`] : []),
     ...(report.active === undefined ? [] : [`fg=${flag(report.active)}`]),
     ...(report.visible === undefined ? [] : [`vis=${flag(report.visible)}`]),
     ...(report.cpuPercent === undefined ? [] : [`cpu=${report.cpuPercent}`]),
-    ...(report.otherCpuPercent === undefined ? [] : [`oth=${report.otherCpuPercent}`]),
     ...(report.lockWait === undefined ? [] : [`lock=${flag(report.lockWait)}`]),
     ...(report.attempts === undefined ? [] : [`try=${report.attempts}`]),
+    ...(activity ? formatProcessActivitySummary(activity) : []),
+    ...(deferSummaries ? [`count=${report.count}`] : []),
+    ...(deferSummaries && report.heldPercent !== undefined ? [`held=${report.heldPercent}`] : []),
+    ...(report.otherCpuPercent === undefined ? [] : [`oth=${report.otherCpuPercent}`]),
     `day=${report.day}`,
     `platform=${report.platform}-${report.arch}`,
   ];
@@ -403,6 +363,7 @@ export function recordStall(process: StallProcess, event: StallEvent): void {
         ...(context.attention ? { active: context.attention.active, visible: context.attention.visible } : {}),
         ...(context.cpuPercent === undefined ? {} : { cpuPercent: context.cpuPercent }),
         ...(context.otherCpuPercent === undefined ? {} : { otherCpuPercent: context.otherCpuPercent }),
+        ...(event.processActivity ? { processActivity: event.processActivity } : {}),
         ...(event.sqlite && section.startsWith("sqlite.blocked")
           ? { attempts: Math.max(1, Math.min(99, Math.round(event.sqlite.attempts))), lockWait: event.sqlite.lockWait }
           : {}),

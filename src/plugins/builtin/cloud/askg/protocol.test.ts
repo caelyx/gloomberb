@@ -1,6 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import type { PaneFunctionCatalog } from "../../../../cli/pane-functions/catalog";
+import type { NextEarnings, Quote } from "../../../../types/financials";
 import type { HeadlessPaneDefinition } from "../../../../types/headless";
-import { marketValuationHeadless } from "../../market-valuation/headless";
+import type { PaneDef, PaneTemplateDef } from "../../../../types/plugin";
+import type { TickerRecord } from "../../../../types/ticker";
+import { marketValuationHeadless } from "../../macro/market-valuation/headless";
+import { artifactUrlDestination } from "./artifacts";
+import { askgReducer, EMPTY_ASKG_CONVERSATION } from "./model";
+import { createAnswerPaneReader, placeablePanes } from "./answer-panes";
+import { answerSegments, withoutBlockTags } from "./placed-blocks";
+import { askgSignals } from "./signals";
 import {
   ASKG_PROTOCOL_VERSION,
   TOOL_NAME_PATTERN,
@@ -10,6 +19,157 @@ import {
   type ClientToolManifest,
   type ToolResultPayload,
 } from "./protocol";
+
+test("optional artifacts are bounded and do not interrupt a turn when some content is unusable", () => {
+  let state = askgReducer(EMPTY_ASKG_CONVERSATION, { type: "prompt", turnId: "sample", prompt: "Summarize", at: 0 });
+  const artifact = { type: "artifact", turnId: "sample", toolCallId: "summary", name: "Summary" } as const;
+  state = askgReducer(state, { type: "event", event: {
+    ...artifact,
+    seq: 1,
+    charts: [{ id: "chart", title: "Sample", kind: "line", series: [null, { label: "Revenue", points: [null, { x: "2026-01-01", y: 1 }] }] }],
+    excerpts: { items: [] },
+    tables: [null, { id: "table", title: "Summary", columns: [{ key: "amount", label: "Amount" }], rows: [{ amount: { value: 10 } }] }],
+    citation: { index: 1, title: "Report", source: "Sample publisher", url: "https://DATA.example:8443/report" },
+  } as unknown as ASKGSseEvent });
+  for (let seq = 2; seq <= 40; seq++) {
+    state = askgReducer(state, { type: "event", event: { ...artifact, seq, kpis: [{ id: `item-${seq}`, label: "Revenue", value: "1".repeat(500) }] } });
+  }
+  state = askgReducer(state, { type: "event", event: { type: "text-delta", turnId: "sample", seq: 41, delta: "Summary ready." } });
+  const turn = state.turns[0]!;
+  expect(turn.answer).toBe("Summary ready.");
+  expect(turn.artifacts?.charts[0]?.series[0]?.points).toEqual([{ x: "2026-01-01", y: 1 }]);
+  expect(turn.artifacts?.tables[0]?.rows).toEqual([{ amount: null }]);
+  expect(turn.artifacts?.excerpts).toEqual([]);
+  expect(turn.artifacts?.kpis).toHaveLength(32);
+  expect(turn.artifacts?.kpis[0]?.value).toHaveLength(256);
+  expect(artifactUrlDestination(turn.artifacts?.citations[0]?.url)?.hostname).toBe("data.example");
+});
+
+test("an answer that places its blocks reads as text and blocks in the order written", () => {
+  const send = (state: typeof EMPTY_ASKG_CONVERSATION, event: unknown) => (
+    askgReducer(state, { type: "event", event: event as ASKGSseEvent })
+  );
+  let state = askgReducer(EMPTY_ASKG_CONVERSATION, { type: "prompt", turnId: "sample", prompt: "Revenue?", at: 0 });
+  state = send(state, { type: "session", seq: 1, sessionId: "s", turnId: "sample", model: "m", promptVersion: "askg-v18-scripts+progress1+blocks1+sources" });
+  state = send(state, { type: "progress", seq: 2, turnId: "sample", id: "t1", stage: "thinking", body: "Weighing the segments", elapsedMs: 1 });
+  state = send(state, { type: "progress", seq: 3, turnId: "sample", id: "t2", stage: "thinking", body: "Reading the filing", elapsedMs: 2 });
+  state = send(state, { type: "progress", seq: 4, turnId: "sample", id: "p1", stage: "opening", headline: "Revenue by segment", body: "Checking the last eight quarters.", elapsedMs: 3 });
+  state = send(state, { type: "progress", seq: 5, turnId: "sample", id: "p1", stage: "opening", body: "Sent twice.", elapsedMs: 4 });
+  state = send(state, {
+    type: "artifact",
+    seq: 6,
+    turnId: "sample",
+    toolCallId: "read",
+    name: "Revenue",
+    // The server names a chart's drawing `chartType`.
+    charts: [{ id: "chart_1", title: "Revenue", chartType: "multi_line", series: [{ label: "Revenue", points: [{ x: "2026-01-01", y: 1 }] }] }],
+    tables: [{ id: "table_1", title: "Segments", columns: [{ key: "segment", label: "Segment" }], rows: [{ segment: "Cloud" }] }],
+  });
+  expect(state.turns[0]).toMatchObject({ numbered: true, placed: true });
+  expect(state.turns[0]?.progress).toEqual({
+    thinking: "Reading the filing",
+    notes: [{ id: "p1", stage: "opening", headline: "Revenue by segment", body: "Checking the last eight quarters." }],
+  });
+
+  const answer = "Revenue grew [1].\n[[chart:chart_1]]\n\nBy segment:\n[[table:table_1, table_9]]\nAgain [[chart:chart_1]] and [[kpi:kpi_1]] done.";
+  state = send(state, { type: "text-delta", seq: 7, turnId: "sample", delta: `${answer}\n[[chart:cha` });
+  // Once the answer is being written, a late note is dropped.
+  state = send(state, { type: "progress", seq: 8, turnId: "sample", id: "p2", stage: "finding", body: "Late.", elapsedMs: 5 });
+  const turn = state.turns[0]!;
+  expect(turn.progress?.notes).toHaveLength(1);
+  expect(turn.artifacts?.charts[0]?.kind).toBe("line");
+
+  // A ref no read returned, a block placed twice and a tag still arriving draw nothing.
+  expect(answerSegments(turn.answer, turn.artifacts, true).map((segment) => (
+    segment.kind === "text" ? segment.text : segment.kind
+  ))).toEqual(["Revenue grew [1].", "charts", "By segment:", "table", "Again and done."]);
+  expect(withoutBlockTags(answer)).toBe("Revenue grew [1].\n\nBy segment:\nAgain and done.");
+});
+
+test("a pane an answer names is drawn only as a listed function, on an argument, with options that function declares", () => {
+  const chart: HeadlessPaneDefinition<"rows"> = {
+    shape: "rows",
+    argument: { kind: "ticker" },
+    options: [{ key: "range", description: "Range", type: "enum", values: [{ value: "1M" }, { value: "1Y", aliases: ["year"] }] }],
+    load: () => ({ rows: [] }),
+  };
+  const none: HeadlessPaneDefinition<"rows"> = { shape: "rows", argument: { kind: "none" }, options: [], load: () => ({ rows: [] }) };
+  const pane = (id: string): PaneDef => ({ id, name: id, component: () => null, defaultPosition: "left" });
+  const template = (prefix: string, paneId: string, headless: HeadlessPaneDefinition): PaneTemplateDef => (
+    { id: `${paneId}-pane`, paneId, label: prefix, description: prefix, shortcut: { prefix }, headless }
+  );
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map([["chart", pane("chart")], ["calendar", pane("calendar")], ["notes", pane("notes")]]),
+    // NOTE is a function of the app that no answer may place.
+    paneTemplates: new Map([template("GP", "chart", chart), template("ECO", "calendar", none), template("NOTE", "notes", chart)].map((entry) => [entry.id, entry])),
+    destroy() {},
+  };
+
+  // What the server is told this app draws: the listed functions it has, with the values their options take.
+  expect(placeablePanes(catalog)).toEqual([
+    { code: "GP", arg: "ticker", shows: "price chart", options: { range: ["1M", "1Y"] } },
+    { code: "ECO", arg: "none", shows: "economic calendar" },
+  ]);
+
+  const read = createAnswerPaneReader(catalog);
+  expect(read("GP NVDA --range 1Y")).toEqual({ command: { code: "GP", arg: "NVDA", options: { range: "1Y" } }, rows: 18 });
+  expect(read("gp NVDA AMD --range=year")?.command).toEqual({ code: "GP", arg: "NVDA,AMD", options: { range: "year" } });
+  expect(read("ECO")?.command).toEqual({ code: "ECO", arg: "", options: {} });
+  for (const words of ["GP", "GP NVDA --range 10Y", "GP NVDA --theme dark", "GP NVDA --range", "ECO NVDA", "NOTE NVDA", "XX NVDA", ""]) {
+    expect(read(words)).toBeNull();
+  }
+  expect(createAnswerPaneReader(null)("GP NVDA")).toBeNull();
+
+  // In the answer a pane's tag is a block of its own: once, never while it is still arriving, and gone from a copy of the text.
+  const answer = "Down on the week [1].\n[[pane:GP NVDA --range 1Y]]\nAgain [[pane:GP NVDA --range 1Y]] and [[chart:chart_9]] done.";
+  expect(answerSegments(`${answer}\n[[pane:GP AM`, undefined, true)).toEqual([
+    { kind: "text", text: "Down on the week [1]." },
+    { kind: "pane", words: "GP NVDA --range 1Y" },
+    { kind: "text", text: "Again and done." },
+  ]);
+  expect(withoutBlockTags(answer)).toBe("Down on the week [1].\nAgain and done.");
+});
+
+test("a signal in the person's names is one a ticker, from a price of the session it names, holdings first", () => {
+  const now = Date.parse("2026-12-05T10:00:00Z");
+  const friday = Date.parse("2026-12-04T21:00:00Z");
+  const ticker = (symbol: string, held: boolean, assetCategory = "STK") => ({
+    metadata: {
+      ticker: symbol, exchange: "NASDAQ", currency: "USD", name: `${symbol} Holdings, Inc.`, assetCategory,
+      portfolios: held ? ["main"] : [], watchlists: held ? [] : ["tech"], positions: held ? [{ portfolio: "main", shares: 10, broker: "manual" }] : [],
+      broker_contracts: [], custom: {}, tags: [],
+    },
+  }) as unknown as TickerRecord;
+  const quote = (changePercent: number, more: Partial<Quote> = {}): Quote => ({
+    symbol: "X", price: 100, currency: "USD", change: changePercent, changePercent, lastUpdated: friday, marketState: "CLOSED",
+    exchangeName: "NASDAQ", high52w: 200, low52w: 50, ...more,
+  }) as Quote;
+  const quotes: Record<string, Quote | null> = {
+    HELD: quote(-4.2),
+    QUIET: quote(0.4),
+    LOW: quote(-6, { price: 50.1 }),
+    // Prices that are no ground for a signal: one of no session in particular, one too old to be this session's.
+    NOMINAL: quote(-9, { nominalPrice: { session: "2026-12-04", lastTraded: null } }),
+    OLD: quote(-9, { lastUpdated: Date.parse("2026-11-20T21:00:00Z") }),
+    OPTION: quote(-30),
+    SOON: quote(0.1),
+  };
+  const signals = askgSignals({
+    config: { watchlists: [{ id: "tech", name: "Tech" }] } as never,
+    tickers: [ticker("LOW", false), ticker("QUIET", true), ticker("HELD", true), ticker("NOMINAL", true), ticker("OLD", true), ticker("OPTION", true, "OPT"), ticker("SOON", false)],
+    quoteOf: (entry) => quotes[entry.metadata.ticker] ?? null,
+    nextEarningsOf: (entry) => (entry.metadata.ticker === "SOON" || entry.metadata.ticker === "LOW" ? { date: "2026-12-09", timing: "amc" } as NextEarnings : null),
+    now,
+  });
+  expect(signals.map((signal) => [signal.symbol, signal.kind, signal.place, signal.line])).toEqual([
+    // Friday's move read on a Saturday is said to be Friday's, and the holding comes first.
+    ["HELD", "move", "Portfolio", "Down 4.2% on Friday, at $100.00"],
+    // At its low and reporting on Wednesday: one card, for the stronger of the two.
+    ["LOW", "low", "Tech", "At $50.10, down 6% on Friday"],
+    ["SOON", "earnings", "Tech", "Reports on Wednesday after the close"],
+  ]);
+  expect(signals[0]).toMatchObject({ name: "HELD Holdings", direction: "down", question: "Why did HELD fall 4.2% on Friday?" });
+});
 
 function jsonRoundTrip<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;

@@ -1,5 +1,6 @@
 import { hasUsablePriceHistory } from "../../utils/price-history";
-import { isTransientFailure } from "../../api-client/errors";
+import { ApiRequestError, isTransientFailure } from "../../api-client/errors";
+import { savedCopyAt } from "../../data/saved-copies";
 import { isTransientSourceFailure } from "../../sources/provider-errors";
 import type { PricePoint, Quote, TickerFinancials } from "../../types/financials";
 import { hasFreshQuoteForCurrentSession, isQuoteStaleForCurrentSession } from "../quotes/freshness";
@@ -19,47 +20,43 @@ export const SEC_CONTENT_CACHE_TTL_MS = 24 * 60 * 60_000;
 export const ARTICLE_SUMMARY_CACHE_TTL_MS = 24 * 60 * 60_000;
 export const FX_CACHE_TTL_MS = 30 * 60_000;
 
-export function classifyError(error: unknown): { reasonCode: ProviderReasonCode; message: string } {
+export function classifyError(error: unknown): { reasonCode: ProviderReasonCode; message: string; httpStatus?: number } {
   const message = error instanceof Error ? error.message : String(error ?? "");
-  if (/timeout|timed out/i.test(message)) return { reasonCode: "TIMEOUT", message };
-  if (/unsupported/i.test(message)) return { reasonCode: "UNSUPPORTED_RANGE", message };
-  if (/mapping|symbol/i.test(message)) return { reasonCode: "BAD_MAPPING", message };
-  if (/not found|no data|unavailable|delisted/i.test(message)) return { reasonCode: "NOT_FOUND", message };
-  return { reasonCode: "UPSTREAM_ERROR", message };
+  const reasonCode = reasonCodeOf(message);
+  // The service's own HTTP answer rides along, so a reader can tell its 404 (nothing under the key asked) from a
+  // failure to answer whose message reads alike ("Service unavailable" is a 503).
+  const httpStatus = error instanceof ApiRequestError ? error.status : undefined;
+  return httpStatus == null ? { reasonCode, message } : { reasonCode, message, httpStatus };
+}
+
+function reasonCodeOf(message: string): ProviderReasonCode {
+  if (/timeout|timed out/i.test(message)) return "TIMEOUT";
+  if (/unsupported/i.test(message)) return "UNSUPPORTED_RANGE";
+  if (/mapping|symbol/i.test(message)) return "BAD_MAPPING";
+  if (/not found|no data|unavailable|delisted/i.test(message)) return "NOT_FOUND";
+  return "UPSTREAM_ERROR";
 }
 
 /**
- * How a load that threw is recorded: `retryable_error` for a failure asking
- * again may get past (no connection, a timeout, 429, a 5xx:
- * `isTransientFailure`), including the router's answer that no source served
- * it because one timed out (`isTransientSourceFailure`), whose kept data is
- * then a saved copy (`savedCopyEntryAt`), and `fatal_error` for any other.
+ * How a load that threw is recorded: `retryable_error` for a failure asking again may get past (no
+ * connection, a timeout, 429, a 5xx: `isTransientFailure`), including the router's answer that no source served it because one timed out (`isTransientSourceFailure`), whose kept data is then a saved copy (`savedCopyEntryAt`), and `fatal_error` for any other.
  */
 export function errorStatus(error: unknown): "retryable_error" | "fatal_error" {
   return isTransientFailure(error) || isTransientSourceFailure(error) ? "retryable_error" : "fatal_error";
 }
 
-/**
- * As `errorStatus`, with an answer that there is nothing (no data, not found)
- * recorded as `empty`. A transient failure stays one whatever it says: a 503
- * "Service unavailable" is an outage, not an empty answer.
- */
+/** As `errorStatus`, with an answer that there is nothing (no data, not found) recorded as `empty`. */
 export function failureStatus(error: unknown, classified: { message: string }): ProviderAttempt["status"] {
   const status = errorStatus(error);
   return status === "fatal_error" && EXPECTED_EMPTY.test(classified.message) ? "empty" : status;
 }
 
 export function hasFreshEntryData<T>(entry: QueryEntry<T>, ttlMs: number, now = Date.now()): boolean {
-  if (resolveEntryData(entry) == null) return false;
+  if (entry.savedCopyAt != null || resolveEntryData(entry) == null) return false;
   return entry.fetchedAt != null && now - entry.fetchedAt < ttlMs;
 }
 
-/**
- * The last request for this entry failed or came back empty a moment ago.
- * A symbol with no financials (an index, a crypto pair) fails every time;
- * without this, each pane, cursor move or warm-up asks again. One that
- * finished by `since` does not count.
- */
+/** The last request for this entry failed or came back empty a moment ago. */
 export function hasRecentFailedAttempt<T>(entry: QueryEntry<T>, retryAfterMs: number, now = Date.now(), since = 0): boolean {
   const attempt = entry.attempts.at(-1);
   return !!attempt && attempt.status !== "success" && attempt.status !== "partial"
@@ -67,9 +64,8 @@ export function hasRecentFailedAttempt<T>(entry: QueryEntry<T>, retryAfterMs: nu
 }
 
 /**
- * A load of this entry failed (its last request errored), rather than
- * answering, empty or not: what an outage leaves behind, and what is asked
- * again once the service answers.
+ * A load of this entry failed (its last request errored), rather than answering, empty or not: what an
+ * outage leaves behind, and what is asked again once the service answers.
  */
 export function hasFailedLoad<T>(entry: QueryEntry<T>): boolean {
   const status = entry.attempts.at(-1)?.status;
@@ -78,7 +74,7 @@ export function hasFailedLoad<T>(entry: QueryEntry<T>): boolean {
 }
 
 export function hasFreshReadyEntry<T>(entry: QueryEntry<T>, ttlMs: number, now = Date.now()): boolean {
-  return entry.phase === "ready" && entry.fetchedAt != null && now - entry.fetchedAt < ttlMs;
+  return entry.savedCopyAt == null && entry.phase === "ready" && entry.fetchedAt != null && now - entry.fetchedAt < ttlMs;
 }
 
 export function hasFreshQuoteEntry(
@@ -88,7 +84,7 @@ export function hasFreshQuoteEntry(
   now = Date.now(),
 ): boolean {
   const quote = resolveEntryData(entry);
-  if (!quote || entry.fetchedAt == null || now - entry.fetchedAt >= ttlMs) return false;
+  if (entry.savedCopyAt != null || !quote || entry.fetchedAt == null || now - entry.fetchedAt >= ttlMs) return false;
   const quoteForFreshness = instrument.exchange && !quote.listingExchangeName && !quote.exchangeName
     ? { ...quote, listingExchangeName: instrument.exchange }
     : quote;
@@ -150,21 +146,17 @@ export function readyChartEntry(
 ): QueryEntry<PricePoint[]> {
   const entry = readyEntry(current, data, source, attempts, { keepLastGoodOnEmpty: true });
   if (data == null && current.lastGoodData != null) {
-    return { ...entry, source: current.source, fetchedAt: current.fetchedAt, staleAt: current.staleAt,
+    return { ...entry, source: current.source, fetchedAt: current.fetchedAt, savedCopyAt: current.savedCopyAt, staleAt: current.staleAt,
       history: current.history };
   }
   return { ...entry, ...(history ? { history } : {}),
     ...(data && !hasUsablePriceHistory(data) ? { error: { reasonCode: "NO_DATA", message: EMPTY_MESSAGE } } : {}) };
 }
 
-/**
- * A request can resolve after the stream has already delivered a later tick
- * for the same key. The held quote stays when it is current for the session
- * and observed after the incoming one; the request still counts as a refresh.
- */
+/** A request can resolve after the stream has already delivered a later tick for the same key. */
 export function heldQuoteSupersedes(current: QueryEntry<Quote>, incoming: Quote, now = Date.now()): Quote | null {
   const held = current.data ?? current.lastGoodData;
-  if (!held || held === incoming) return null;
+  if (current.savedCopyAt != null || !held || held === incoming) return null;
   if (!Number.isFinite(held.lastUpdated) || !Number.isFinite(incoming.lastUpdated)) return null;
   if (held.lastUpdated <= incoming.lastUpdated) return null;
   return isQuoteStaleForCurrentSession(held, now) ? null : held;
@@ -181,11 +173,13 @@ export function readyQuoteEntry(
   if (held) {
     return readyEntry(current, held, current.source ?? source, attempts, { keepLastGoodOnEmpty: true });
   }
+  const savedAt = savedCopyAt(quote);
+  if (savedAt != null) {
+    return { ...readyEntry(current, quote, source, attempts), fetchedAt: savedAt, savedCopyAt: savedAt, staleAt: 0 };
+  }
   if (isQuoteStaleForCurrentSession(quote)) {
     const keepFreshQuote = hasFreshQuoteForCurrentSession([current.data, current.lastGoodData]);
-    // A request answers with a stale quote only when no source has a current
-    // one (`acceptLastKnown`). With nothing current held, that last known
-    // price, flagged stale, beats no price. Stream ticks never bring one in.
+    // A request answers with a stale quote only when no source has a current one (`acceptLastKnown`).
     if (options.acceptLastKnown && !keepFreshQuote) {
       return readyEntry(current, { ...quote, stale: true }, source, attempts, { keepLastGoodOnEmpty: true });
     }
@@ -194,14 +188,19 @@ export function readyQuoteEntry(
   return readyEntry(current, quote, source, attempts, { keepLastGoodOnEmpty: true });
 }
 
-export function errorEntry<T>(current: QueryEntry<T>, attempt: ProviderAttempt): QueryEntry<T> {
+export function errorEntry<T>(current: QueryEntry<T>, attempt: ProviderAttempt, httpStatus?: number): QueryEntry<T> {
+  const discard = current.savedCopyAt != null && (attempt.status === "fatal_error" || attempt.status === "empty");
+  const data = discard ? null : current.lastGoodData;
   return {
     ...current,
-    phase: current.lastGoodData ? "ready" : "error",
-    data: current.lastGoodData,
+    phase: data ? "ready" : "error",
+    data,
+    lastGoodData: data,
+    ...(discard ? { savedCopyAt: undefined, fetchedAt: null, staleAt: null } : {}),
     error: {
       reasonCode: attempt.reasonCode ?? "UPSTREAM_ERROR",
       message: attempt.message ?? EMPTY_MESSAGE,
+      ...(httpStatus != null ? { httpStatus } : {}),
     },
     attempts: [attempt],
   };

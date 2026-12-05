@@ -56,14 +56,8 @@ function currentProcess(): RelaunchContext {
   };
 }
 
-/**
- * What opens the app again once `context.pid` has exited, on a Mac or Linux.
- * The script runs in `/` with the shell and `open` named by their full paths:
- * the launcher starts the app inside its bundle's `Contents/MacOS`, which a
- * rename to the app's new name takes away, and a spawn into a folder that is
- * gone fails as if the shell were missing (`ENOENT, posix_spawn 'sh'`).
- */
-export function desktopRelaunchCommand(context: RelaunchContext, bundle?: string): RelaunchCommand {
+/** What opens the app again once `context.pid` has exited, on a Mac or Linux. */
+function desktopRelaunchCommand(context: RelaunchContext, bundle?: string): RelaunchCommand {
   const pathEnv = context.pathEnv ? `${context.pathEnv}:${SYSTEM_PATH}` : SYSTEM_PATH;
   const waitForExit = `while kill -0 ${context.pid} 2>/dev/null; do sleep 0.25; done`;
   const macAppBundle = context.platform === "darwin" ? bundle ?? findMacAppBundle(context.execPath) : null;
@@ -84,7 +78,7 @@ export function desktopRelaunchCommand(context: RelaunchContext, bundle?: string
   };
 }
 
-export interface WindowsRelaunch {
+interface WindowsRelaunch {
   /** The app's process, which the script waits out. */
   pid: number;
   /** `bin\launcher.exe` beside the runtime: what the Start menu opens. */
@@ -96,14 +90,8 @@ export interface WindowsRelaunch {
   home?: string;
 }
 
-/**
- * The PowerShell 5.1 script that opens the Windows app again. It answers
- * `started` in its log, waits for the app's process to be gone (Chromium's
- * profile stays held until then, and an app opened before hands itself to the
- * closing one and crashes), then opens the launcher. An app that stopped
- * waiting for it writes `cancel` and stays open, so the script opens nothing.
- */
-export function windowsRelaunchScript({ pid, launcher, log, cancel, taskName, home }: WindowsRelaunch): string {
+/** The PowerShell 5.1 script that opens the Windows app again. */
+function windowsRelaunchScript({ pid, launcher, log, cancel, taskName, home }: WindowsRelaunch): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     `$OldPid = ${pid}`,

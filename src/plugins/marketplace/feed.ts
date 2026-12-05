@@ -1,14 +1,10 @@
 import { httpFetch } from "../../utils/http-transport";
 import { createThrottledFetch } from "../../utils/throttled-fetch";
-import { isOfficialPluginRepo } from "../auto-update";
+import { isOfficialPluginRepo } from "../reviewed-pins";
 import type { RegistryFeed, RegistryPlugin } from "./model";
+import { errorMessage } from "../../utils/errors";
 
-/**
- * Exported so the hosted build's CSP can be checked against it. The browser
- * renderer can only reach origins listed in `connect-src`, and a blocked fetch
- * shows up as an empty catalog rather than an error, so the two are pinned
- * together by a test.
- */
+/** Exported so the hosted build's CSP can be checked against it. */
 export const REGISTRY_ORIGIN = "https://plugins.gloom.sh";
 const REGISTRY_URL = `${REGISTRY_ORIGIN}/registry.json`;
 const FRESH_MS = 15 * 60_000;
@@ -69,7 +65,7 @@ export async function loadRegistry(options: { force?: boolean } = {}): Promise<F
     cache = { plugins, fetchedAt: Date.now() };
     return { plugins, fetchedAt: cache.fetchedAt, stale: false, error: null };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     // A stale catalog is far more useful than an empty pane, and the footer
     // says which one the user is looking at.
     if (cache) return { plugins: cache.plugins, fetchedAt: cache.fetchedAt, stale: true, error: message };
@@ -84,8 +80,9 @@ export async function loadRegistry(options: { force?: boolean } = {}): Promise<F
  * nothing is left running once it gives up. It shares nothing with
  * `loadRegistry`; its caller keeps what it read.
  */
-export async function readRegistryOnce(timeoutMs: number): Promise<RegistryPlugin[]> {
-  const response = await httpFetch(REGISTRY_URL, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
+export async function readRegistryOnce(timeoutMs: number, signal?: AbortSignal): Promise<RegistryPlugin[]> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const response = await httpFetch(REGISTRY_URL, { headers: { Accept: "application/json" }, signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
   if (!response.ok) throw new Error(`Registry request failed (${response.status})`);
   return parseFeed(await response.json());
 }

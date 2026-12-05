@@ -1,20 +1,16 @@
-import { Box, Span, Text, useUiHost } from "../../ui";
-import { TextAttributes } from "../../ui";
+import { Box, Span, Text, useUiHost, TextAttributes } from "../../ui";
 import { Children, cloneElement, isValidElement, type ComponentType, type ReactNode } from "react";
 import type { ThemeColors } from "../../theme/colors";
 import { useThemeColors } from "../../theme/theme-context";
 import { t } from "../../i18n";
 import { displayWidth } from "../../utils/format";
 import { useRemoteUiNode, useRemoteUiScope } from "../../remote/semantic-tree";
+import { useFocusOwningPane } from "../../state/app/context";
 import { useScopedButtonAction } from "./action-scope";
 
 /**
- * `ghost` is the quiet button in a row of buttons: it keeps the border so it
- * still reads as a control next to a primary one. `plain` is text that happens
- * to be clickable: no border, no fill. Anything shaped like a row, a table
- * cell, a status bar chip or a link is `plain` — a box drawn around it reads as
- * a control nested in the surface instead of part of it. Use `quiet` for text
- * actions that also need a filled selection/focus state without a frame.
+ * `ghost` is the quiet button in a row of buttons: it keeps the border so it still reads as a control
+ * next to a primary one.
  */
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "plain" | "quiet";
 
@@ -29,15 +25,13 @@ export interface ButtonProps {
   /** Semantic fill for a primary action, retained while keyboard focused. */
   tone?: "positive" | "negative" | "neutral" | "warning";
   disabled?: boolean;
-  /**
-   * The action it started is still running (a retry waiting for its answer).
-   * It reads as disabled and ignores presses, but keeps its key, so it does not
-   * change size and the key does not fall through to something else.
-   */
+  /** The action it started is still running (a retry waiting for its answer). */
   pending?: boolean;
   /** What it says while pending, such as "Retrying...". Without it the label stays. */
   pendingLabel?: string;
   active?: boolean;
+  /** One of a row of buttons that offers a choice, and whether it is the one chosen. */
+  selected?: boolean;
   shortcut?: string;
   /**
    * The key that presses it, as a keycap on the desktop and the web only: for
@@ -49,22 +43,17 @@ export interface ButtonProps {
   width?: number;
   height?: number | string;
   compact?: boolean;
-  /**
-   * Drop the control inset so the label starts flush with the plain text
-   * around it. For `plain` buttons that stand in for a row or a line of copy,
-   * where a few pixels of button padding would break the column they sit in.
-   */
+  /** Drop the control inset so the label starts flush with the plain text around it. */
   flush?: boolean;
   /** Keep an action inside a row from also activating that row. */
   stopPropagation?: boolean;
 }
 
 /**
- * The colour of a button's key: its label's on a filled button, whose fill the
- * page's dim text does not read on (Alt+Enter on Connect was 2.07:1 in
- * colorblind-light), and the quieter dim or muted text beside an unfilled one.
+ * The colour of a button's key: its label's on a filled button, whose fill the page's dim text does
+ * not read on (Alt+Enter on Connect was 2.07:1 in colorblind-light), and the quieter dim or muted text beside an unfilled one.
  */
-export function buttonShortcutColor(palette: { bg?: string; fg: string }, inert: boolean, colors: ThemeColors): string {
+function buttonShortcutColor(palette: { bg?: string; fg: string }, inert: boolean, colors: ThemeColors): string {
   const filled = palette.bg !== undefined && palette.bg !== colors.bg && palette.bg !== colors.panel;
   if (filled) return palette.fg;
   return inert ? colors.textMuted : colors.textDim;
@@ -75,14 +64,8 @@ function isFilledVariant(variant: ButtonVariant): boolean {
   return variant === "primary" || variant === "danger";
 }
 
-/**
- * A terminal button's colours. Focus (`active`) fills a secondary or ghost
- * button with the selection; a filled one keeps its fill, which is already
- * stronger than the selection, and marks focus on its label instead
- * (`buttonLabelAttributes`), so a focused primary never reads weaker than an
- * unfocused one.
- */
-export function resolveButtonColors(variant: ButtonVariant, active: boolean, disabled: boolean, colors: ThemeColors, tone?: ButtonProps["tone"]): { bg?: string; fg: string } {
+/** A terminal button's colours. */
+function resolveButtonColors(variant: ButtonVariant, active: boolean, disabled: boolean, colors: ThemeColors, tone?: ButtonProps["tone"]): { bg?: string; fg: string } {
   if (variant === "quiet") return { bg: active ? colors.selected : undefined, fg: disabled ? colors.textMuted : active ? colors.textBright : colors.textDim };
   if (variant === "plain") {
     return { fg: disabled ? colors.textMuted : active ? colors.textBright : colors.textDim };
@@ -108,11 +91,17 @@ export function resolveButtonColors(variant: ButtonVariant, active: boolean, dis
   }
 }
 
+/** A terminal button's text: its label, between blanks unless compact. */
+function terminalButtonText(label: string, compact: boolean, selected: boolean | undefined): string {
+  if (selected) return `[${label}]`;
+  return compact && selected === undefined ? label : ` ${label} `;
+}
+
 /**
  * A terminal button's label: bold when focused, and underlined too on a
  * filled button, whose fill does not change with focus.
  */
-export function buttonLabelAttributes(variant: ButtonVariant, active: boolean, inert: boolean): number {
+function buttonLabelAttributes(variant: ButtonVariant, active: boolean, inert: boolean): number {
   if (!active) return 0;
   return TextAttributes.BOLD | (isFilledVariant(variant) && !inert ? TextAttributes.UNDERLINE : 0);
 }
@@ -123,7 +112,7 @@ export function buttonLabelAttributes(variant: ButtonVariant, active: boolean, i
  * button drawn from children reads stronger than an unfocused one too. Text
  * a component of the caller's draws is its own to mark.
  */
-export function markButtonContent(children: ReactNode, attributes: number): ReactNode {
+function markButtonContent(children: ReactNode, attributes: number): ReactNode {
   if (!attributes) return children;
   return Children.map(children, (child): ReactNode => {
     if (!isValidElement<{ attributes?: number; children?: ReactNode }>(child)) return child;
@@ -158,6 +147,7 @@ export function Button({
   pending = false,
   pendingLabel,
   active = false,
+  selected,
   shortcut,
   desktopShortcut,
   width,
@@ -168,6 +158,7 @@ export function Button({
   title,
 }: ButtonProps) {
   const colors = useThemeColors();
+  const focusOwningPane = useFocusOwningPane();
   const label = t(pending && pendingLabel ? pendingLabel : rawLabel);
   if (pending && pendingLabel) displayLabel = undefined;
   // A pending press is ignored, but the button stays its scope's primary action.
@@ -185,7 +176,7 @@ export function Button({
         if (!inert) onPress?.();
       },
     },
-    metadata: { variant, active, shortcut, expanded, ...(remoteScope ? { scope: remoteScope } : {}) },
+    metadata: { variant, active, shortcut, expanded, ...(selected !== undefined ? { selected } : {}), ...(remoteScope ? { scope: remoteScope } : {}) },
   });
   const HostButton = useUiHost().Button as ComponentType<ButtonProps> | undefined;
   if (HostButton) {
@@ -200,6 +191,7 @@ export function Button({
         disabled={inert}
         pending={pending}
         active={active}
+        selected={selected}
         shortcut={shortcut ?? desktopShortcut}
         title={title}
         width={width}
@@ -226,6 +218,7 @@ export function Button({
         if (stopPropagation) {
           event.preventDefault?.();
           event.stopPropagation?.();
+          focusOwningPane();
         }
         if (!inert) onPress?.();
       }}
@@ -234,7 +227,7 @@ export function Button({
         // A filled button's fill does not change with focus: its content carries the mark a label would.
         ? isFilledVariant(variant) ? markButtonContent(children, buttonLabelAttributes(variant, active, inert)) : children
         : <Text fg={palette.fg} attributes={buttonLabelAttributes(variant, active, inert)}>
-        {compact ? displayLabel ?? label : ` ${displayLabel ?? label} `}
+        {terminalButtonText(displayLabel ?? label, compact, selected)}
       </Text>}
       {shortcut && (
         <Text fg={buttonShortcutColor(palette, inert, colors)}>
