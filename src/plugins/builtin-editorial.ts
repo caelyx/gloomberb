@@ -12,17 +12,13 @@ export interface BuiltinEditorial {
   tagline?: string;
   /** The codes a row or card shows, at most three; the first three otherwise. */
   highlights?: readonly string[];
-  /**
-   * Codes whose capture the directory shows, at most three, best first. Each
-   * names a reviewed image at gloom.sh/screenshots/fn/<CODE>.png.
-   */
+  /** Codes whose capture the directory shows, at most three, best first. */
   screenshots?: readonly string[];
 }
 
 /**
- * Anything missing here is reported by `generate-plugin-manifest.ts` rather
- * than silently defaulted, so a new built-in cannot slip into the directory
- * uncategorised.
+ * Anything missing here is reported by `generate-plugin-manifest.ts` rather than silently defaulted,
+ * so a new built-in cannot slip into the directory uncategorised.
  */
 export const BUILTIN_EDITORIAL: Readonly<Record<string, BuiltinEditorial>> = {
   "gloomberb-cloud": {
@@ -34,13 +30,12 @@ export const BUILTIN_EDITORIAL: Readonly<Record<string, BuiltinEditorial>> = {
   alerts: { categories: ["alerts"], tagline: "Price, earnings, filing, news and flow alerts." },
   "alt-data": {
     categories: ["research", "data"],
-    tagline: "Supply chains, hiring, apps, GPUs and power.",
+    tagline: "Supply chains, exposure, jobs and GPUs.",
     highlights: ["SPLC", "GPU", "JOBS"],
     screenshots: ["SPLC", "GPU", "JOBS"],
   },
   application: { categories: ["core"] },
   broker: { categories: ["broker"], tagline: "Broker accounts, sync and connections." },
-  "clinical-trials": { categories: ["research"], tagline: "Clinical trials by drug, condition, sponsor." },
   "comment-letters": { categories: ["research"], tagline: "SEC comment letters and company replies." },
   credit: {
     categories: ["macro", "markets"],
@@ -74,9 +69,9 @@ export const BUILTIN_EDITORIAL: Readonly<Record<string, BuiltinEditorial>> = {
   },
   "global-markets": {
     categories: ["markets"],
-    tagline: "World indices, map, sectors, FX, rotation.",
-    highlights: ["WEI", "MAP", "RRG"],
-    screenshots: ["MAP", "RRG", "WEI"],
+    tagline: "World indices, chokepoints, sectors, FX, rotation.",
+    highlights: ["WEI", "CHOKE", "RRG"],
+    screenshots: ["RRG", "WEI"],
   },
   "ipo-calendar": { categories: ["macro", "markets"], icon: "plugin-icons/ipo-calendar.webp", tagline: "Upcoming and recent IPOs worldwide." },
   "market-halts": { categories: ["markets"], icon: "plugin-icons/market-halts.webp", tagline: "US trading halts, current and recent." },
@@ -84,7 +79,6 @@ export const BUILTIN_EDITORIAL: Readonly<Record<string, BuiltinEditorial>> = {
   members: { categories: ["markets", "research"], tagline: "ETF holdings and index changes." },
   news: { categories: ["news"], tagline: "Market news wire and company news." },
   notes: { categories: ["productivity"], tagline: "Notes on tickers, personal or shared." },
-  openfda: { categories: ["research"], tagline: "FDA adverse events and drug recalls." },
   "options-volatility": {
     categories: ["research", "markets"],
     tagline: "Option chains, positioning and volatility.",

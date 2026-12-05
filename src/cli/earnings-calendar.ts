@@ -6,6 +6,7 @@ import { listingChoiceNote, loadListingQuote, usLineOfListing, type CliListing, 
 import { sameCompany } from "../tickers/company-name";
 import { lastReportOnRecord, listingDay, noNextReportText } from "../plugins/builtin/shared/earnings-calendar";
 import { commandWord } from "../utils/shell-word";
+import { wasAskedTwice } from "../api-client/errors";
 
 const DAY_MS = 86_400_000;
 
@@ -21,16 +22,7 @@ function isListingAbroad(listing: Pick<CliListing, "exchange">): boolean {
 
 const isoDate = (date: Date) => date.toISOString().slice(0, 10);
 
-/**
- * What a listing the calendar has no date for says, once, under the table:
- * "VOW3:XETRA: no next report date on record; last reported 2026-10-29
- * (quarter ended 2026-09-30). Headlines: gloom news VOW3:XETRA". A listing
- * abroad whose company's US line, under the same symbol, has a date borrows it
- * as an estimate ("BHP:ASX: no next report date on record; ADR date 2026-11-04
- * (estimate)"); a US line that is another company (SAN:EPA is Sanofi, SAN in
- * New York is Banco Santander) lends nothing. With `lookup` false (a long
- * list) nothing is read and the line is the lead alone.
- */
+/** What a listing the calendar has no date for says, once, under the table: "VOW3:XETRA: no next report date on record. */
 export async function undatedListingNote(
   listing: Pick<CliListing, "symbol" | "exchange" | "key" | "request" | "saved">,
   deps: ListingDeps,
@@ -85,7 +77,7 @@ const REASON_CODE = /^[A-Z][A-Z_]+$/;
  */
 export function earningsCalendarFailure(error: unknown, keys: readonly string[]): string | null {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  if (!REASON_CODE.test(message.trim())) return null;
+  if (!wasAskedTwice(error) && !REASON_CODE.test(message.trim())) return null;
   const what = `Earnings dates for ${keys.join(", ")}`;
   if (message === "TIMEOUT") return `${what} did not load: the calendar source timed out. Try again in a few minutes.`;
   return `${what} did not load: the calendar source failed. Try again in a few minutes.`;

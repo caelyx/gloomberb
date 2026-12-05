@@ -1,13 +1,15 @@
 import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Box, Text } from "../../ui";
-import { TextAttributes } from "../../ui";
+import { Box, Text, TextAttributes, linkContextMenuItems, useContextMenu, useRendererHost, useUiCapabilities } from "../../ui";
 import { tf } from "../../i18n";
+import { hoverBg } from "../../theme/colors";
 import { useThemeColors } from "../../theme/theme-context";
 import { safeExternalUrl, systemOpenCommand } from "../../utils/external-url";
-import { linkContextMenuItems, useContextMenu, useRendererHost, useUiCapabilities } from "../../ui";
 import type { ContextMenuItem } from "../../types/context-menu";
 import { usePaneMenuItems } from "../layout/pane/footer/registration";
 import { logFailure } from "../../utils/log-failure";
+import { truncateToDisplayWidth } from "../../utils/format";
+import { NATIVE_CLIP_STYLE } from "./clip-style";
+import { useFocusOwningPane } from "../../state/app/context";
 
 export function openUrl(rawUrl: string) {
   const url = safeExternalUrl(rawUrl);
@@ -43,10 +45,8 @@ interface PaneLinkEntry {
 const PaneLinkMenuContext = createContext<((entry: PaneLinkEntry) => () => void) | null>(null);
 
 /**
- * Lists the links, $TICKER badges and @mentions drawn inside it in the pane
- * menu, once each and in reading order, so the keyboard can open what a
- * pointer clicks. Wrap the body of one item (a detail page, a filing, a
- * post), not a list whose every row carries links.
+ * Lists the links, $TICKER badges and @mentions drawn inside it in the pane menu, once each and in
+ * reading order, so the keyboard can open what a pointer clicks.
  */
 export function PaneLinkMenu({ children }: { children: ReactNode }) {
   const registrationId = `pane-links:${useId()}`;
@@ -82,6 +82,22 @@ export function usePaneLinkMenuEntry(key: string | null, label: string, open: ()
   }, [key, label, register]);
 }
 
+/** Pointer target props and pane-menu registration for a clickable link row/cell; empty when `link` is absent. */
+export function usePaneLinkTarget(
+  key: string | null,
+  link: { label: string; onOpen: () => void } | undefined,
+) {
+  const colors = useThemeColors();
+  usePaneLinkMenuEntry(link ? key : null, link?.label ?? "", () => link?.onOpen());
+  return link ? {
+    cursor: "pointer" as const,
+    hoverBackgroundColor: hoverBg(colors),
+    onMouseDown: (event?: { button?: number }) => { if ((event?.button ?? 0) === 0) link.onOpen(); },
+    "data-gloom-interactive": "true",
+    "data-gloom-label": link.label,
+  } : {};
+}
+
 /** A bare URL reads shorter without its scheme. */
 function menuLinkLabel(url: string, label: string | undefined): string {
   const text = label?.trim() || url;
@@ -100,9 +116,11 @@ function handleOpen(
 
 /** Desktop and web: a link inside a line of text runs and wraps with the line, rather than standing as a box of its own. */
 const INLINE_LINK_STYLE = { display: "inline", whiteSpace: "pre-wrap", overflowWrap: "anywhere" } as const;
+/** Desktop and web: a link given a width keeps one line and gives way to what stands beside it. */
+const ONE_LINE_LINK_STYLE = { ...NATIVE_CLIP_STYLE, flex: "0 1 auto" } as const;
 
 export function ExternalLinkText(
-  { url, label, color, attributes = 0, inline = false, onOpen = openUrl }: {
+  { url, label, color, attributes = 0, inline = false, width, onOpen = openUrl }: {
     url: string;
     label?: string;
     color?: string;
@@ -110,10 +128,16 @@ export function ExternalLinkText(
     attributes?: number;
     /** Flows inside a line of text on the desktop and the web. */
     inline?: boolean;
+    /**
+     * One line, cut where its room ends: in the terminal at this many cells,
+     * on the desktop and the web by CSS where its box ends.
+     */
+    width?: number;
     onOpen?: (url: string) => void;
   },
 ) {
   const colors = useThemeColors();
+  const focusOwningPane = useFocusOwningPane();
   const rendererHost = useRendererHost();
   const { showContextMenu } = useContextMenu();
   const { nativeContextMenu, nativePaneChrome } = useUiCapabilities();
@@ -138,16 +162,17 @@ export function ExternalLinkText(
       fg={color ?? (nativePaneChrome ? "inherit" : colors.textBright)}
       attributes={TextAttributes.UNDERLINE | attributes}
       cursor="pointer"
-      style={inline ? INLINE_LINK_STYLE : undefined}
+      style={inline ? INLINE_LINK_STYLE : width !== undefined && nativePaneChrome ? ONE_LINE_LINK_STYLE : undefined}
       role="link"
       data-gloom-link="true"
       tabIndex={0}
-      wrapText
+      wrapText={width === undefined || !nativePaneChrome}
       onKeyDown={(event: any) => {
         if (event.key === "Enter" || event.name === "return") handleOpen(url, resolvedOpen, event);
       }}
       data-gloom-context-menu-surface="true"
       onMouseDown={(event: any) => {
+        focusOwningPane();
         if (event.button === 2) {
           if (nativeContextMenu !== true) {
             void openLinkContextMenu(event);
@@ -160,7 +185,7 @@ export function ExternalLinkText(
         void openLinkContextMenu(event);
       }}
     >
-      {label ?? url}
+      {width === undefined || nativePaneChrome ? label ?? url : truncateToDisplayWidth(label ?? url, width)}
     </Text>
   );
 }

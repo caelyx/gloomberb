@@ -5,6 +5,7 @@ import type {
 } from "../../shared/protocol";
 import { encodeBase64, readRequestInit, toResponseHead } from "../../../../utils/http-proxy-response";
 import { reportCloudRequest, requireProxyableUrl } from "./http-fetch";
+import { errorMessage } from "../../../../utils/errors";
 
 interface DesktopHttpStreamRpc {
   send: {
@@ -20,11 +21,7 @@ interface DesktopHttpStreamRpc {
 
 type StreamChunkPayload = { chunk?: string; chunkBase64?: string; done?: boolean; error?: string };
 
-/**
- * Whether a streamed body is forwarded as text. A slice of it cannot be checked
- * for valid UTF-8 the way a whole body can, so the content type decides. One
- * that is missing is text, as every stream was before binary ones were carried.
- */
+/** Whether a streamed body is forwarded as text. */
 function streamsAsText(contentType: string | null): boolean {
   const type = contentType?.split(";")[0]?.trim().toLowerCase();
   return !type || type.startsWith("text/") || /(json|xml|javascript|x-www-form-urlencoded)$/.test(type);
@@ -36,16 +33,7 @@ interface DesktopHttpStreamBridgeOptions<Rpc extends DesktopHttpStreamRpc> {
   fetch?: typeof globalThis.fetch;
 }
 
-/**
- * Keeps a proxied response body open and forwards it to the view as it
- * arrives.
- *
- * The desktop cannot fetch Gloom Cloud from the webview: cookies and `Origin`
- * are headers a browser owns, so every call goes through the Bun process. The
- * buffered `http.fetch` path is fine for JSON, but a server-sent event stream
- * never ends on its own, which is why Ask Gloom reported that this window
- * could not stream. This is the streaming half of that bridge.
- */
+/** Keeps a proxied response body open and forwards it to the view as it arrives. */
 export class DesktopHttpStreamBridge<Rpc extends DesktopHttpStreamRpc> {
   private readonly streams = new Map<string, AbortController>();
   private readonly fetch: typeof globalThis.fetch;
@@ -174,7 +162,7 @@ export class DesktopHttpStreamBridge<Rpc extends DesktopHttpStreamRpc> {
       send({ done: true });
     } catch (error) {
       if (controller.signal.aborted) return;
-      send({ error: error instanceof Error ? error.message : String(error) });
+      send({ error: errorMessage(error) });
     } finally {
       if (this.streams.get(scopedId) === controller) this.streams.delete(scopedId);
       try {

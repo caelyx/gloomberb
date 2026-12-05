@@ -1,33 +1,20 @@
 import type { AppPluginStateStorePort } from "../../core/app-service-ports";
 import type { InstrumentSearchResult } from "../../types/instrument";
 import { parsePublicTickerKey } from "../../utils/exchanges";
+import { createListenerSet } from "../../utils/listeners";
 import { logFailure } from "../../utils/log-failure";
 import { buildTickerSearchCandidates } from "./index";
 import { classifyInstrumentKind, getIssuerGroupKey, normalizeTickerSymbol } from "./ranking";
 import { getSearchResultSymbol } from "./result";
 
 /**
- * The listings a symbol is known to name before search answers, so the
- * command bar shows a typed symbol's exact match on the keystroke instead of
- * after a round trip. Two layers, looked up by symbol:
- *
- * - The major listings of the US, Hong Kong, China, Singapore, Japan and
- *   Europe, shipped with the app (`major-listings.json`, made by
- *   `bun run listings:snapshot` from the same search the bar asks) and
- *   re-read from search a slice a day.
- * - The exact listings each search answered since, newest kept.
- *
- * Both are kept as search answered them, every field the ranking reads
- * (popularity, the home line, a delisting), so a row built from one is the
- * row the answer brings and ranks where it does. Search still runs and has
- * the last word; this only says what it will most likely say. A remembered
- * answer stands for two weeks after a search last confirmed it.
+ * The listings a symbol is known to name before search answers, so the command bar shows a typed
+ * symbol's exact match on the keystroke instead of after a round trip.
  */
 
 /**
- * A listing as shipped and stored: symbol, name, exchange, type, currency,
- * primary exchange, home listing, popularity, and the rest of the row as
- * search sent it (its source when not Gloom Cloud, a delisting).
+ * A listing as shipped and stored: symbol, name, exchange, type, currency, primary exchange, home
+ * listing, popularity, and the rest of the row as search sent it (its source when not Gloom Cloud, a delisting).
  */
 export type KeptListing = [
   symbol: string,
@@ -110,14 +97,9 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let version = 0;
 /** Bumped by a reset, so a load still on its way from before it installs nothing. */
 let generation = 0;
-const listeners = new Set<() => void>();
+const listeners = createListenerSet();
 
-/**
- * The key a symbol and every spelling of it is kept under: BRK.B, BRK-B and
- * BRK B, NOVO.B and NOVO-B, SAP:XETR and SAP. A class is kept apart from the
- * letters it follows, since those are often another company's symbol: BT.A is
- * BT Group, BTA a fund; HM.B is H&M, HMB a bank.
- */
+/** The key a symbol and every spelling of it is kept under: BRK.B, BRK-B and BRK B, NOVO.B and NOVO-B, SAP:XETR and SAP. */
 export function listingIndexKey(symbol: string): string {
   const normalized = normalizeTickerSymbol(symbol);
   return (parsePublicTickerKey(normalized).symbol || normalized).trim().replace(/[\s\-/]+/g, ".");
@@ -175,9 +157,8 @@ function isKeptListing(value: unknown): value is KeptListing {
 }
 
 /**
- * A search's rows as the index reads them: one without a symbol is left out,
- * and a missing name, venue or type reads as none (search sends some lines
- * with no name), so one odd row cannot stop a refresh or a search.
+ * A search's rows as the index reads them: one without a symbol is left out, and a missing name, venue
+ * or type reads as none (search sends some lines with no name), so one odd row cannot stop a refresh or a search.
  */
 function wellFormedRows(rows: readonly InstrumentSearchResult[]): InstrumentSearchResult[] {
   return rows.flatMap((row) => {
@@ -254,11 +235,11 @@ export function directoryRows(symbol: string, answer: readonly InstrumentSearchR
 
 function changed(): void {
   version += 1;
-  for (const listener of listeners) listener();
+  listeners.notify();
 }
 
 /** Installs the shipped listings, grouped by symbol in the order given. */
-export function installListingDirectory(rows: readonly KeptListing[]): void {
+function installListingDirectory(rows: readonly KeptListing[]): void {
   const next = new Map<string, InstrumentSearchResult[]>();
   const symbols: string[] = [];
   for (const row of rows) {
@@ -398,7 +379,7 @@ type RefreshOutcome = "refreshed" | "not-due" | "failed";
  * failed, a query was left out, a source cannot batch) is asked again the
  * next time: the day and the slice move on only once it has.
  */
-export async function refreshListingDirectory(searchBatch: SearchBatch, now = Date.now()): Promise<RefreshOutcome> {
+async function refreshListingDirectory(searchBatch: SearchBatch, now = Date.now()): Promise<RefreshOutcome> {
   if (directorySymbols.length === 0) return "failed";
   if (now - refreshedAt < REFRESH_INTERVAL_MS) return "not-due";
   const start = cursor % directorySymbols.length;
@@ -531,12 +512,7 @@ export function attachListingIndex(options: {
   };
 }
 
-export function subscribeListingIndex(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
+export const subscribeListingIndex = listeners.subscribe;
 
 /** Changes when listings arrive that the bar may already be waiting on: the shipped ones, and those kept on this device. */
 export function getListingIndexVersion(): number {

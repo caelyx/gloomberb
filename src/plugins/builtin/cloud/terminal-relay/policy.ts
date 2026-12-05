@@ -1,7 +1,9 @@
 import { commandBarResultsFromNodes } from "../../../../remote/command-bar";
 import { findCommandBarResult, findMatchingUiNode } from "../../../../remote/matching";
+import { namesSecret } from "../../../../remote/secrets";
 import { remoteMenuItemId, resolveRemoteListIndex, resolveRemoteRowIndex } from "../../../../remote/semantic-helpers";
 import type { RemoteSideEffectLevel, RemoteUiNodeSnapshot } from "../../../../remote/types";
+import { isRecord } from "../../../../utils/guards";
 import { logFailure } from "../../../../utils/log-failure";
 import { keyArgumentLines, shortValue, type CallSummary } from "./summary";
 
@@ -39,7 +41,7 @@ export interface TerminalRelayPolicyEntry {
 const ARRANGE = "Rearranges the person's own layout; layout.undo reverts it.";
 const OPEN = "Opens, focuses or navigates panes in this app only.";
 
-export const TERMINAL_RELAY_OPERATION_POLICY: Readonly<Record<string, TerminalRelayPolicyEntry>> = {
+const TERMINAL_RELAY_OPERATION_POLICY: Readonly<Record<string, TerminalRelayPolicyEntry>> = {
   "app.openCommandBar": { policy: "allow", reason: "Opens the command bar; running a row is commandBar.activateResult." },
   "app.closeCommandBar": { policy: "allow", reason: "Closes the command bar." },
   "app.closeDialog": { policy: "allow", reason: "Closes the dialog on top as Esc would; a relay prompt answers Deny when closed." },
@@ -157,12 +159,7 @@ const NAVIGATION_RESULT_KINDS: ReadonlySet<string> = new Set([
 export const RELAY_PROMPT_SCOPE = "terminal-relay-prompt";
 /** `metadata.scope` of Ask Gloom's approval row, its keys and the pane-consent prompt. */
 export const ASKG_PROMPT_SCOPE = "askg-prompt";
-/**
- * The prompts that ask the person about an assistant's calls. No UI call acts
- * on one, whichever assistant sent it: it could otherwise approve itself.
- * Every control drawn inside one carries its scope (RemoteUiScope), labelled
- * or not.
- */
+/** The prompts that ask the person about an assistant's calls. */
 const PROMPT_SCOPES: ReadonlySet<string> = new Set([RELAY_PROMPT_SCOPE, ASKG_PROMPT_SCOPE]);
 
 function isPromptNode(node: RemoteUiNodeSnapshot | undefined): boolean {
@@ -172,6 +169,9 @@ function isPromptNode(node: RemoteUiNodeSnapshot | undefined): boolean {
 
 const PROMPT_OPEN = "A Gloom confirmation is open; the assistant cannot act on it.";
 const TARGET_CHANGED = "What the call pointed at changed while the person decided, so it did not run. Read the state again and retry.";
+/** A node id `ui://tree` does not list: unknown, gone, or in a tab behind the one shown. */
+const NOT_ON_SCREEN = "That control is not on screen.";
+const NO_MATCH_ON_SCREEN = "No control on screen matches.";
 
 /** A UI call the policy refuses outright, before anything is asked. */
 export class UiCallRefusal extends Error {
@@ -185,9 +185,8 @@ export interface UiCallPlan {
   /** What the person is asked before it runs; null runs it without asking. */
   confirm: CallSummary | null;
   /**
-   * Right before the call runs, after any answer: why it may no longer run (a
-   * confirmation is open, the call now aims at a prompt, or what the person
-   * allowed is not what is there now), or null.
+   * Right before the call runs, after any answer: why it may no longer run (a confirmation is open, the
+   * call now aims at a prompt, or what the person allowed is not what is there now), or null.
    */
   recheck(promptOpen: boolean): Promise<string | null>;
 }
@@ -197,27 +196,59 @@ export interface UiCallContext {
   read(resource: string): Promise<unknown>;
   /** One of the caller's own confirmations waits for the person. */
   promptOpen: boolean;
+  /** The fields this assistant set in its turn: a setValue call adds to them, a press lists them. */
+  edits?: FieldEdits;
+}
+
+/** Roles of the nodes that hold what was typed or picked: what a press can send. */
+const EDITABLE_FIELD_ROLES: ReadonlySet<string> = new Set([
+  "form-field",
+  "text-field",
+  "input",
+  "textarea",
+  "select",
+  "checkbox",
+  "message-composer",
+]);
+/** Past this many, the rest of the fields set are named in one line. */
+const MAX_FIELD_LINES = 6;
+const MAX_FIELD_NAME = 32;
+/** How many fields one turn remembers; the oldest go first. */
+const MAX_FIELD_EDITS = 32;
+
+/**
+ * The fields an assistant set with setValue, which run without asking (they
+ * only type inside the app). A later press or submit in the same pane (or the
+ * same dialog) may send them, so its confirmation lists each with what it
+ * holds then: "Press Save" says what it saves. Ask Gloom keeps one per turn,
+ * the relay one per assistant while it is connected.
+ */
+export class FieldEdits {
+  /** Node id to the value the call set, oldest first. */
+  private readonly set = new Map<string, unknown>();
+
+  note(nodeId: string, value: unknown): void {
+    this.set.delete(nodeId);
+    this.set.set(nodeId, value);
+    if (this.set.size > MAX_FIELD_EDITS) this.set.delete(this.set.keys().next().value!);
+  }
+
+  entries(): Array<[nodeId: string, value: unknown]> {
+    return [...this.set];
+  }
 }
 
 type ReadResource = UiCallContext["read"];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 async function readUiTree(read: ReadResource): Promise<RemoteUiNodeSnapshot[]> {
   const nodes = await read("ui://tree");
   return Array.isArray(nodes) ? nodes as RemoteUiNodeSnapshot[] : [];
 }
 
-/**
- * Whether a UI action runs something rather than only moving, selecting or
- * typing. A plain menu's `select` runs the item it picks (a pane's action
- * menu); a select field's menu only picks a value.
- */
+/** Whether a UI action runs something rather than only moving, selecting or typing. */
 function actionRunsSomething(node: RemoteUiNodeSnapshot | undefined, action: string): boolean {
-  if (!LOCAL_UI_ACTIONS.has(action)) return true;
-  return action === "select" && node?.role === "menu" && (node.metadata?.selection ?? "none") === "none";
+  if (!node || !LOCAL_UI_ACTIONS.has(action)) return true;
+  return action === "select" && node.role === "menu" && (node.metadata?.selection ?? "none") === "none";
 }
 
 /** A control by what the person sees: `"Place order" (button)`. */
@@ -233,9 +264,8 @@ function textOf(value: unknown): string | undefined {
 }
 
 /**
- * The label of the item an action's input picks, found the way the control
- * itself finds it (semantic-helpers.ts): a Menu by id alone, a DataTable's
- * row by index or key, a ListView's entry by index, id or label.
+ * The label of the item an action's input picks, found the way the control itself finds it
+ * (semantic-helpers.ts): a Menu by id alone, a DataTable's row by index or key, a ListView's entry by index, id or label.
  */
 function pickedItemLabel(role: string, metadata: Record<string, unknown> | undefined, input: unknown): string | undefined {
   if (role === "menu") {
@@ -251,6 +281,59 @@ function pickedItemLabel(role: string, metadata: Record<string, unknown> | undef
   }
   const items = Array.isArray(metadata?.items) ? metadata.items.map((item) => (isRecord(item) ? item : {})) : [];
   return textOf(items[resolveRemoteListIndex(input, items)]?.label);
+}
+
+function isSecretField(node: RemoteUiNodeSnapshot): boolean {
+  const metadata = node.metadata ?? {};
+  const password = [metadata.fieldType, metadata.inputType, metadata.type].includes("password");
+  return password || namesSecret(node.label, metadata.fieldId, metadata.placeholder);
+}
+
+/** What a field holds now, as it reads on screen; what the call set when the node does not say. */
+function fieldValue(node: RemoteUiNodeSnapshot, set: unknown): unknown {
+  const metadata = node.metadata ?? {};
+  if (typeof metadata.summary === "string" && metadata.summary) return metadata.summary;
+  if ("value" in metadata) return metadata.value;
+  if ("checked" in metadata) return metadata.checked;
+  return set;
+}
+
+function fieldName(node: RemoteUiNodeSnapshot): string {
+  const metadata = node.metadata ?? {};
+  const name = [node.label, metadata.fieldId, metadata.placeholder].find((text) => typeof text === "string" && text.trim());
+  const single = shortValue(name ?? node.role);
+  return single.length > MAX_FIELD_NAME ? `${single.slice(0, MAX_FIELD_NAME - 1)}…` : single;
+}
+
+interface FieldsSet {
+  lines: CallSummary["lines"];
+  /** Changes when any of them holds something else, a hidden one included. */
+  fingerprint: string;
+}
+
+/**
+ * The fields the assistant set that are still on screen beside the control,
+ * each with its value now. A password, or a field named for a credential
+ * (relay redaction's rule), reads "hidden". A value is never hidden for how
+ * it looks: the assistant chose it, and could make one look like a key.
+ */
+function fieldsSet(target: RemoteUiNodeSnapshot, nodes: RemoteUiNodeSnapshot[], edits: FieldEdits | undefined): FieldsSet {
+  if (!edits) return { lines: [], fingerprint: "" };
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const fields = edits.entries().flatMap(([nodeId, set]) => {
+    const node = byId.get(nodeId);
+    return node && (node.paneId ?? null) === (target.paneId ?? null) ? [{ node, value: fieldValue(node, set) }] : [];
+  });
+  const shown = fields.length > MAX_FIELD_LINES ? fields.slice(0, MAX_FIELD_LINES - 1) : fields;
+  const lines = shown.map(({ node, value }) => ({
+    label: fieldName(node),
+    value: value === undefined || value === null || value === ""
+      ? "empty"
+      : isSecretField(node) ? "hidden" : shortValue(value),
+  }));
+  const rest = fields.slice(shown.length);
+  if (rest.length > 0) lines.push({ label: "Other fields", value: shortValue(rest.map(({ node }) => fieldName(node)).join(", ")) });
+  return { lines, fingerprint: fields.map(({ node, value }) => `${node.id}=${JSON.stringify(value) ?? ""}`).join("|") };
 }
 
 /** One node with its pane's title and its detail (a table's rows); null when unreadable. */
@@ -272,23 +355,16 @@ interface TargetDescription {
 }
 
 /**
- * What a UI action that runs something is asked as: the control by label and
- * role, the pane it is in, and for a row or item the label it shows.
+ * What a UI action that runs something is asked as: the control by label and role, the pane it is in,
+ * for a row or item the label it shows, and the fields the assistant set beside it (fieldsSet).
  */
 async function describeTarget(
-  node: RemoteUiNodeSnapshot | undefined,
+  node: RemoteUiNodeSnapshot,
   action: string,
   input: unknown,
-  read: ReadResource,
+  { read, nodes, edits }: { read: ReadResource; nodes: RemoteUiNodeSnapshot[]; edits?: FieldEdits },
 ): Promise<TargetDescription> {
   const inputLine = input !== undefined ? [{ label: "Input", value: shortValue(input) }] : [];
-  if (!node) {
-    return {
-      title: action === "press" ? "Press a control" : `Run "${shortValue(action)}" on a control`,
-      lines: [{ label: "Control", value: "none visible yet" }, ...inputLine],
-      fingerprint: "",
-    };
-  }
   const detail = await readNodeDetail(node.id, read);
   const paneTitle = typeof detail?.paneTitle === "string" && detail.paneTitle.trim() ? shortValue(detail.paneTitle) : null;
   const metadata = isRecord(detail?.metadata) ? detail.metadata : node.metadata;
@@ -297,13 +373,15 @@ async function describeTarget(
   const title = item
     ? `Choose "${shortValue(item)}" ${node.role === "menu" ? "from" : "in"} ${control}`
     : action === "press" ? `Press ${control}` : `Run "${shortValue(action)}" on ${control}`;
+  const fields = fieldsSet(node, nodes, edits);
   return {
     title,
     lines: [
       ...(paneTitle ? [{ label: "Pane", value: paneTitle }] : []),
+      ...fields.lines,
       ...(item ? [] : inputLine),
     ],
-    fingerprint: [node.id, node.role, node.label ?? "", paneTitle ?? "", item ?? ""].join("|"),
+    fingerprint: [node.id, node.role, node.label ?? "", paneTitle ?? "", item ?? "", fields.fingerprint].join("|"),
   };
 }
 
@@ -312,7 +390,8 @@ async function describeTarget(
  * (`local-ui`, `navigation`), for every assistant that drives the app: the
  * terminal relay and Ask Gloom. Null for any other policy, which the caller
  * applies as the table says. Throws UiCallRefusal for a call that may not run
- * at all: one aimed at a confirmation prompt, or any while one is open.
+ * at all: one aimed at a confirmation prompt or at a control not on screen, or
+ * any while a prompt is open.
  */
 export async function planUiCall(
   operation: string,
@@ -328,23 +407,28 @@ export async function planUiCall(
 async function planLocalUiCall(
   operation: string,
   input: Record<string, unknown>,
-  { read, promptOpen }: UiCallContext,
+  { read, promptOpen, edits }: UiCallContext,
 ): Promise<UiCallPlan> {
   const action = typeof input.action === "string" && input.action ? input.action : "press";
-  const find = async () => {
+  const look = async () => {
     const nodes = await readUiTree(read);
-    return operation === "ui.invoke"
+    const target = operation === "ui.invoke"
       ? nodes.find((node) => node.id === input.nodeId)
       : findMatchingUiNode(nodes, input);
+    return { nodes, target };
   };
-  const target = await find();
+  const find = async () => (await look()).target;
+  const { nodes, target } = await look();
   if (promptOpen || isPromptNode(target)) throw new UiCallRefusal("not_allowed", PROMPT_OPEN);
+  // Only what is on screen can be described to the person, or set for a press to send.
+  if (!target) throw new UiCallRefusal("invalid_input", operation === "ui.invoke" ? NOT_ON_SCREEN : NO_MATCH_ON_SCREEN);
+  if (action === "setValue" && EDITABLE_FIELD_ROLES.has(target.role)) edits?.note(target.id, input.input);
   if (!actionRunsSomething(target, action)) {
     return {
       confirm: null,
       // Nothing was asked, so it runs only if it still runs nothing: the
-      // control may have appeared, or a select field's menu given way to a
-      // plain one, since the screen was read.
+      // control may have gone, or a select field's menu given way to a plain
+      // one, since the screen was read.
       recheck: async (open) => {
         const now = await find();
         if (open || isPromptNode(now)) return PROMPT_OPEN;
@@ -352,13 +436,14 @@ async function planLocalUiCall(
       },
     };
   }
-  const asked = await describeTarget(target, action, input.input, read);
+  const asked = await describeTarget(target, action, input.input, { read, nodes, edits });
   return {
     confirm: { title: asked.title, lines: asked.lines },
     recheck: async (open) => {
-      const now = await find();
-      if (open || isPromptNode(now)) return PROMPT_OPEN;
-      const current = await describeTarget(now, action, input.input, read);
+      const screen = await look();
+      if (open || isPromptNode(screen.target)) return PROMPT_OPEN;
+      if (!screen.target) return TARGET_CHANGED;
+      const current = await describeTarget(screen.target, action, input.input, { read, nodes: screen.nodes, edits });
       return current.fingerprint === asked.fingerprint ? null : TARGET_CHANGED;
     },
   };

@@ -169,6 +169,16 @@ test("words written as a code with a market code no venue answers to are one ref
   expect(parseSymbolText("MC FP\nAIR FP\nAAPL GP\n").symbols).toEqual(["MC FP", "AIR FP", "AAPL GP"]);
 });
 
+test("a stray figure on one line of a long pasted list is a cell named as no symbol, while a price beside every symbol stays a table", () => {
+  // One `1,234.50` closing a 300-symbol paste read it all as a table by its first column and dropped 200 symbols.
+  const lines = Array.from({ length: 30 }, (_, index) => `S${index}A, S${index}B, S${index}C`);
+  const list = parseSymbolText([...lines, "  META  ", "--  , BADTICKER999, 1,234.50"].join("\n"));
+  expect([list.symbols.length, list.ignored, list.tokens]).toEqual([94, [], true]);
+  expect(list.symbols.slice(-3)).toEqual(["--", "BADTICKER999", "1,234.50"]);
+  const table = parseSymbolText("AAPL, 189.50\nMSFT, 420.10\nGOOG, MSFT\nNVDA, 140.25\n");
+  expect([table.symbols, table.ignored.length]).toEqual([["AAPL", "MSFT", "GOOG", "NVDA"], 4]);
+});
+
 test.each([
   ["700.HK", "0700.HK"],
   // HKEXnews and the Product Key Facts print five digits.
@@ -181,6 +191,9 @@ test.each([
   ["6758.JP", "6758.T"],
   ["BRK/B", "BRK-B"],
   ["MC.FP", "MC.PA"],
+  // No venue's suffix is .US, which data sites put after a US listing.
+  ["shy.us", "SHY"],
+  ["BRK-B.US", "BRK-B"],
 ])("%s, written nearly as a listing, reads as %s", (typed, symbol) => {
   expect(readNearMissListing(typed)?.symbol).toBe(symbol);
   expect(parseListingArg(typed)).toMatchObject({ key: symbol, readAs: `Read ${typed} as ${symbol}.` });
@@ -356,4 +369,48 @@ test("a Bloomberg code nothing here reads is one entry, refused with what has it
     "VXJ Index is a Bloomberg index code no symbol here is read from. Try gloom search VXJ.",
   ]);
   expect(searched).toEqual([]);
+});
+
+test("spaced and dashed exchange suffixes inside one argument or line stay one listing across CLI commands", async () => {
+  expect(readNearMissListing("vow3 de")).toMatchObject({ symbol: "VOW3.DE" });
+  expect(readNearMissListing("VOW3 DE")).toMatchObject({ symbol: "VOW3.DE" });
+  expect(readNearMissListing("mbg-de")).toMatchObject({ symbol: "MBG.DE" });
+  expect(readNearMissListing("700 hk")).toMatchObject({ symbol: "0700.HK" });
+  expect(readNearMissListing("700-hk")).toMatchObject({ symbol: "0700.HK" });
+  expect(readNearMissListing("air pa")).toMatchObject({ symbol: "AIR.PA" });
+  expect(parseListingArg("vow3 de")).toMatchObject({ key: "VOW3.DE" });
+  expect(parseListingArg("mbg-de")).toMatchObject({ key: "MBG.DE" });
+  // Legal forms, English words, lowercase company-name queries, share-class dashes and US preferred syntax stay untouched.
+  for (const input of ["SAP SE", "SIEMENS AG", "Mercedes-Benz", "BRK-B", "USB-PA", "MS-PA", "BAC-PL", "BAC-PR", "BAC-PS", "USD-EUR", "bmw at", "nestle sw", "apple us", "siemens de", "AAPL MSFT"]) {
+    expect(readNearMissListing(input), input).toBeNull();
+  }
+  // One quoted argument or file line never splits into a second US ticker ("DE").
+  expect(splitSymbolArgs(["vow3 de", "BMW.de ", "mbg-de"])).toEqual(["vow3 de", "BMW.de", "mbg-de"]);
+  expect(parseSymbolText("sie.de, bmw.de \n vow3 de \nBMW.de \nmbg-de\n  DTG.de \n").symbols)
+    .toEqual(["sie.de", "bmw.de", "vow3 de", "BMW.de", "mbg-de", "DTG.de"]);
+  const cmpArgs = parsePaneFunctionArgs(["CMP", "vow3 de", "BMW.de ", "mbg-de"]);
+  const cmpRegistry: PaneFunctionCatalog = {
+    panes: new Map([["chart", { id: "chart", name: "Chart", component: () => null, defaultPosition: "right" } as PaneDef]]),
+    paneTemplates: new Map([["chart-cmp", {
+      id: "chart-cmp", paneId: "chart", label: "Compare", description: "Compare",
+      shortcut: { prefix: "CMP", argPlaceholder: "tickers", argKind: "ticker" },
+      headless: { shape: "series", argument: { kind: "tickers" }, options: [], load: () => ({ series: [] }) } as HeadlessPaneDefinition,
+    } as PaneTemplateDef]]),
+    destroy: () => {},
+  };
+  const provider = createTestDataProvider({
+    search: async (query) => {
+      const code = query.split(/[.:]/)[0]!.toUpperCase();
+      return ["VOW3", "BMW", "MBG"].includes(code)
+        ? [{ providerId: "test", symbol: code, name: code, exchange: "XETRA", currency: "EUR", type: "Common Stock" }]
+        : [];
+    },
+  });
+  const applied = await applyListingArgument(cmpRegistry, {
+    config: { watchlists: [], portfolios: [] },
+    store: { loadTicker: async () => null, loadAllTickers: async () => [] },
+    dataProvider: provider,
+  } as unknown as MarketContext, cmpArgs);
+  expect(applied.arg).toBe("VOW3.DE, BMW.DE, MBG.DE");
+  expect(await readNameEntries(["vow3 de", "mbg-de"], provider)).toEqual(["vow3 de", "mbg-de"]);
 });

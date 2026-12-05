@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { resetServerClockForTests, setForwardedServerClockOffset } from "../market-data/quotes/clock";
-import { appendLiveQuotePoint } from "./chart-data";
+import { appendLiveQuotePoint, keepsMultiSessionVolume, startsCalendarPeriod } from "./chart-data";
 import type { PricePoint, Quote } from "../types/financials";
 
 function quoteFixture(overrides: Partial<Quote> = {}): Quote {
@@ -28,7 +28,7 @@ describe("appendLiveQuotePoint", () => {
     try {
       expect(appendLiveQuotePoint(history, quote, { now })).toBe(history);
       setForwardedServerClockOffset(6 * 60_000);
-      expect(appendLiveQuotePoint(history, quote, { now }).at(-1)).toEqual({ date: new Date("2026-05-15T19:36:00Z"), close: 129 });
+      expect(appendLiveQuotePoint(history, quote, { now }).at(-1)).toEqual({ date: new Date("2026-05-15T19:36:00Z"), close: 129, quoteOnly: true });
     } finally {
       resetServerClockForTests();
     }
@@ -116,11 +116,53 @@ describe("appendLiveQuotePoint", () => {
       .toMatchObject({ open: 345, high: 345, low: 345, close: 345 });
   });
 
-  test("a weekly bar already holding days of its week keeps its open and widens to the session's range", () => {
-    const weekly: PricePoint[] = [{ date: new Date("2026-10-12T00:00:00Z"), open: 340, high: 348, low: 338, close: 342 }];
-    const quote = quoteFixture({ symbol: "AAPL", price: 349, open: 345, high: 350, low: 344, lastUpdated: Date.parse("2026-10-16T17:00:00Z") });
-    expect(appendLiveQuotePoint(weekly, quote, { now: quote.lastUpdated, mode: "ohlc", resolution: "1wk", exchange: "NASDAQ" }).at(-1))
-      .toMatchObject({ open: 340, high: 350, low: 338, close: 349 });
+  test("a weekly bar already holding days of its week keeps its open, widens to the session's range, and gates volume on explicit coverage", () => {
+    const weekly: PricePoint[] = [
+      { date: new Date("2026-10-05T00:00:00Z"), open: 335, high: 342, low: 333, close: 340, volume: 650_000 },
+      { date: new Date("2026-10-12T00:00:00Z"), open: 340, high: 348, low: 338, close: 342, volume: 159_000 },
+    ];
+    const mondayQuote = quoteFixture({ symbol: "AAPL", price: 345, open: 340, high: 346, low: 339, lastUpdated: Date.parse("2026-10-12T17:00:00Z") });
+    const wedQuote = quoteFixture({ symbol: "AAPL", price: 347, open: 344, high: 348, low: 343, lastUpdated: Date.parse("2026-10-14T17:00:00Z") });
+    const friQuote = quoteFixture({ symbol: "AAPL", price: 349, open: 345, high: 350, low: 344, lastUpdated: Date.parse("2026-10-16T17:00:00Z") });
+
+    // Monday is the first trading session of the week, so no earlier session can be missing.
+    expect(keepsMultiSessionVolume(mondayQuote, mondayQuote.lastUpdated, "1wk", "NASDAQ", undefined, "2026-10-12")).toBe(true);
+    expect(appendLiveQuotePoint(weekly, mondayQuote, { now: mondayQuote.lastUpdated, mode: "ohlc", resolution: "1wk", exchange: "NASDAQ" }).at(-1)?.volume)
+      .toBe(159_000);
+
+    // Mid-week without explicit coverage (or with stale Monday coverage) withholds volume while completed history stays intact.
+    expect(keepsMultiSessionVolume(wedQuote, wedQuote.lastUpdated, "1wk", "NASDAQ", undefined, "2026-10-12")).toBe(false);
+    expect(keepsMultiSessionVolume(wedQuote, wedQuote.lastUpdated, "1wk", "NASDAQ", {
+      periodStart: "2026-10-12", coveredThrough: "2026-10-12", priorSessionsVolume: 0, includedSessionVolume: 159_000,
+    }, "2026-10-12")).toBe(false);
+    const unverified = appendLiveQuotePoint(weekly, friQuote, { now: friQuote.lastUpdated, mode: "ohlc", resolution: "1wk", exchange: "NASDAQ" });
+    expect(unverified[0]?.volume).toBe(650_000);
+    expect(unverified.at(-1)).toMatchObject({ open: 340, high: 350, low: 338, close: 349 });
+    expect(unverified.at(-1)?.volume).toBeUndefined();
+
+    // Explicit daily coverage through the quote's session keeps multi-session volume (weekly and monthly).
+    const verifiedCoverage = { periodStart: "2026-10-12", coveredThrough: "2026-10-16", priorSessionsVolume: 120_000, includedSessionVolume: 39_000 };
+    expect(keepsMultiSessionVolume(friQuote, friQuote.lastUpdated, "1wk", "NASDAQ", verifiedCoverage, "2026-10-12")).toBe(true);
+    const verified = appendLiveQuotePoint(weekly, friQuote, {
+      now: friQuote.lastUpdated, mode: "ohlc", resolution: "1wk", exchange: "NASDAQ", volumeCoverage: verifiedCoverage,
+    });
+    expect(verified.at(-1)?.volume).toBe(159_000);
+
+    // Monthly mid-period follows the same rule, while daily and intraday always keep volume.
+    expect(keepsMultiSessionVolume(wedQuote, wedQuote.lastUpdated, "1mo", "NASDAQ", undefined, "2026-10-01")).toBe(false);
+    expect(keepsMultiSessionVolume(wedQuote, wedQuote.lastUpdated, "1mo", "NASDAQ", {
+      periodStart: "2026-10-01", coveredThrough: "2026-10-14", priorSessionsVolume: 120_000, includedSessionVolume: 39_000,
+    }, "2026-10-01")).toBe(true);
+    // Closed days (weekend or exchange holiday) never start a calendar period or pass multi-session volume checks.
+    const satAug1 = quoteFixture({
+      symbol: "AAPL", price: 350, volume: 50_000, marketState: undefined,
+      lastUpdated: Date.parse("2026-08-01T16:00:00Z"),
+    });
+    expect(startsCalendarPeriod("2026-08-01", "1mo", "NASDAQ", "AAPL")).toBe(false);
+    expect(startsCalendarPeriod("2026-08-03", "1mo", "NASDAQ", "AAPL")).toBe(true);
+    expect(keepsMultiSessionVolume(satAug1, satAug1.lastUpdated, "1mo", "NASDAQ", undefined, "2026-08-01")).toBe(false);
+    expect(startsCalendarPeriod("2026-01-19", "1wk", "NASDAQ", "AAPL")).toBe(false);
+    expect(startsCalendarPeriod("2026-01-20", "1wk", "NASDAQ", "AAPL")).toBe(true);
   });
 
   test("merges a quote into a London-dated FX bar that opened at 23:00 UTC", () => {
@@ -227,6 +269,7 @@ describe("appendLiveQuotePoint", () => {
       high: 129,
       low: 129,
       close: 129,
+      quoteOnly: true,
     });
   });
 
@@ -241,18 +284,18 @@ describe("appendLiveQuotePoint", () => {
 
     const endOfJanuary = appendLiveQuotePoint(
       history,
-      quoteFixture({ lastUpdated: Date.parse("2026-01-31T20:30:00Z") }),
+      quoteFixture({ lastUpdated: Date.parse("2026-01-30T20:30:00Z") }),
       {
-        now: Date.parse("2026-01-31T20:31:00Z"),
+        now: Date.parse("2026-01-30T20:31:00Z"),
         mode: "ohlc",
         resolution: "1mo",
       },
     );
     const startOfFebruary = appendLiveQuotePoint(
       history,
-      quoteFixture({ lastUpdated: Date.parse("2026-02-01T20:30:00Z") }),
+      quoteFixture({ lastUpdated: Date.parse("2026-02-02T20:30:00Z") }),
       {
-        now: Date.parse("2026-02-01T20:31:00Z"),
+        now: Date.parse("2026-02-02T20:31:00Z"),
         mode: "ohlc",
         resolution: "1mo",
       },
@@ -287,24 +330,23 @@ describe("appendLiveQuotePoint", () => {
     expect(extended.at(-1)?.close).toBe(131);
   });
 
-  test("does not bridge a missing intraday history window with one synthetic candle", () => {
+  test("ends intraday bars that lag on their own day at the regular-session quote, not an earlier day's", () => {
+    // Minute bars once came through 12:12 New York while the stock traded at 84.53 at 12:18: dropping the quote
+    // left the 12:12 close as the price.
     const history: PricePoint[] = [
-      { date: new Date("2026-07-22T14:49:00Z"), close: 347.73 },
-      { date: new Date("2026-07-22T14:50:00Z"), close: 347.76 },
-      { date: new Date("2026-07-22T14:51:00Z"), close: 347.68 },
+      { date: new Date("2026-11-20T17:11:00Z"), open: 85.3, high: 85.4, low: 85.2, close: 85.2666 },
+      { date: new Date("2026-11-20T17:12:00Z"), open: 85.27, high: 85.3, low: 84.9, close: 85.02 },
     ];
+    const quote = quoteFixture({ symbol: "ANT", price: 84.53, lastUpdated: Date.parse("2026-11-20T17:18:20Z") });
+    const now = Date.parse("2026-11-20T17:18:21Z");
 
-    const extended = appendLiveQuotePoint(
-      history,
-      quoteFixture({
-        symbol: "GOOG",
-        price: 346.27,
-        lastUpdated: Date.parse("2026-07-22T18:52:00Z"),
-      }),
-      { now: Date.parse("2026-07-22T18:53:00Z") },
-    );
+    expect(appendLiveQuotePoint(history, quote, { now, mode: "ohlc", resolution: "1m", exchange: "NASDAQ" }).at(-1))
+      .toEqual({ date: new Date("2026-11-20T17:18:20Z"), open: 84.53, high: 84.53, low: 84.53, close: 84.53, quoteOnly: true });
+    expect(appendLiveQuotePoint(history, quote, { now }).at(-1)).toEqual({ date: new Date("2026-11-20T17:18:20Z"), close: 84.53, quoteOnly: true });
 
-    expect(extended).toBe(history);
+    // Bars that stopped on an earlier day are a session the history has not reached: no one point bridges it.
+    const earlier = history.map((point) => ({ ...point, date: new Date(point.date.getTime() - 24 * 60 * 60_000) }));
+    expect(appendLiveQuotePoint(earlier, quote, { now })).toBe(earlier);
   });
 
   test("does not append a live quote tail with a likely unit mismatch", () => {
@@ -341,5 +383,20 @@ describe("appendLiveQuotePoint", () => {
     );
 
     expect(extended).toBe(history);
+  });
+
+  test("a price nothing traded at ends a daily or weekly chart on its session's close, though its last trade is weeks old", () => {
+    // 9046:HKEX: nothing traded since Fri 13 Nov, and Mon 30 Nov's nominal close is $0.4979; DES ended on 23 Nov's week.
+    const now = Date.parse("2026-12-01T10:00:00Z");
+    const nominal = quoteFixture({
+      symbol: "9046", price: 0.4979, listingExchangeName: "HKEX", marketState: "CLOSED", stale: true,
+      lastUpdated: Date.parse("2026-11-13T08:08:00Z"), nominalPrice: { session: "2026-11-30", lastTraded: "2026-11-13" },
+    });
+    const weekly: PricePoint[] = [{ date: new Date("2026-11-16T00:00:00Z"), close: 0.53 }, { date: new Date("2026-11-23T00:00:00Z"), close: 0.516 }];
+    expect(appendLiveQuotePoint(weekly, nominal, { now }).at(-1)).toEqual({ date: new Date("2026-11-30T08:10:00Z"), close: 0.4979, sessionClose: true });
+    // A bar of that session already holds its close; the same quote with a trade of its own would be stale, and adds nothing.
+    const daily: PricePoint[] = [{ date: new Date("2026-11-27T00:00:00Z"), close: 0.516 }, { date: new Date("2026-11-30T00:00:00Z"), close: 0.4979 }];
+    expect(appendLiveQuotePoint(daily, nominal, { now })).toBe(daily);
+    expect(appendLiveQuotePoint(weekly, { ...nominal, nominalPrice: undefined }, { now })).toBe(weekly);
   });
 });

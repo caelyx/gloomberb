@@ -1,12 +1,6 @@
 import type { CloudApiRequest } from "./request";
 
-/**
- * "Where did you hear about Gloom?": one optional question a new account is
- * asked once, kept on the account. The service decides whether to ask and
- * settles it for good on the first answer or skip; the account comes from
- * the session alone. The app asks before the email is confirmed
- * (`unconfirmed=1`), since confirming holds nothing up here.
- */
+/** "Where did you hear about Gloom?": one optional question a new account is asked once, kept on the account. */
 export const HEARD_FROM_ANSWERS = [
   "search",
   "youtube",
@@ -22,8 +16,15 @@ export const HEARD_FROM_ANSWERS = [
 
 export type HeardFromAnswer = (typeof HEARD_FROM_ANSWERS)[number];
 
-/** The longest "Other" note the service keeps, in characters. */
-const HEARD_FROM_NOTE_MAX_LENGTH = 120;
+/** Answers with an optional follow-up. */
+const HEARD_FROM_NOTE_ANSWERS: ReadonlySet<HeardFromAnswer> = new Set(["youtube", "tiktok", "instagram", "x", "ai_assistant"]);
+
+export function heardFromAsksForNote(answer: HeardFromAnswer): boolean {
+  return HEARD_FROM_NOTE_ANSWERS.has(answer);
+}
+
+/** The longest note the service keeps, in characters. */
+export const HEARD_FROM_NOTE_MAX_LENGTH = 120;
 
 export interface HeardFromState {
   /** Show the question now. */
@@ -57,13 +58,11 @@ export class CloudHeardFromApi {
     await this.request<unknown>("/account/heard-from/shown?unconfirmed=1", { method: "POST" });
   }
 
-  /** An answer; the note only goes with Other. A repeat or a later answer changes nothing. */
+  /** An answer, with Other's text or an optional follow-up. */
   async answerHeardFrom(answer: HeardFromAnswer, note?: string): Promise<void> {
-    const other = answer === "other" && note ? heardFromNote(note) : "";
-    await this.request<unknown>("/account/heard-from", {
-      method: "POST",
-      body: JSON.stringify(other ? { answer, other } : { answer }),
-    });
+    const text = note && (answer === "other" || heardFromAsksForNote(answer)) ? heardFromNote(note) : "";
+    const body = !text ? { answer } : answer === "other" ? { answer, other: text } : { answer, note: text };
+    await this.request<unknown>("/account/heard-from", { method: "POST", body: JSON.stringify(body) });
   }
 
   async skipHeardFrom(): Promise<void> {

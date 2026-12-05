@@ -4,10 +4,62 @@ import {
   mergeFinancials,
   mergeMissingStatementArrays,
   mergeRefreshedFinancials,
+  providerFinancialsMatchTarget,
   isProviderQuoteUsableForCurrentSession,
 } from "./financials";
 import { createTestFinancials, createTestQuote } from "../../test-support/data-provider";
 import { createDailyNavQuote } from "../../test-support/daily-nav";
+import { isQuoteStaleForCurrentSession } from "../../market-data/quotes/freshness";
+import { mapCloudFinancials } from "../gloomberb-cloud/normalizers";
+import { withFiledTrailingEps } from "../../time-series/filed-trailing-eps";
+import { createValuationCurrencyContext } from "../../time-series/valuation-currency";
+import { mayPredateSplit, statementTradingBasisNote, withStatementsOnTradingBasis } from "../../market-data/statement-split-basis";
+
+test("a filed predecessor series survives cloud normalization and cache merges without becoming the listed share's earnings", () => {
+  const statementScope = { registrant: "0002128626", basis: "predecessor" as const, label: "Corteva consolidated (accounting predecessor)" };
+  const quarter = { date: "2026-09-30", currency: "USD", totalRevenue: 2458e6, eps: -0.85, statementScope };
+  const filed = mapCloudFinancials({ statementScope, quarterlyStatements: [quarter], annualStatements: [], priceHistory: [],
+    financialCurrency: "USD", fundamentals: { marketCap: 40e9 } });
+  const old = createTestFinancials({ quote: createTestQuote({ symbol: "VYLR", listingExchangeName: "NYSE" }),
+    fundamentals: { trailingPE: 347.35 }, annualStatements: [{ date: "2025-12-31", totalRevenue: 10067e6 }],
+    quarterlyStatements: [{ date: quarter.date, totalRevenue: 905e6, netIncome: -475e6 }] });
+  expect(providerFinancialsMatchTarget(old, "VYLR", "NYSE")).toBe(false);
+  expect(providerFinancialsMatchTarget(filed, "VYLR", "NYSE")).toBe(true);
+  for (const result of [mergeFinancials(old, filed)!, mergeFinancials(filed, old)!, mergeRefreshedFinancials(old, filed), mergeMissingStatementArrays(old, filed)]) {
+    expect(result.statementScope).toEqual(statementScope);
+    expect(result.annualStatements).toEqual([]);
+    expect(result.quarterlyStatements[0]?.totalRevenue).toBe(2458e6);
+    expect(result.quarterlyStatements[0]?.netIncome).toBeUndefined();
+    expect(withFiledTrailingEps(result).fundamentals?.trailingPE).toBeUndefined();
+    expect(createValuationCurrencyContext(result).priceInStatementUnits(quarter, 70)).toBeNull();
+  }
+});
+
+test("a reviewed standalone statement replaces historical caches atomically and can price only its own earnings", () => {
+  const home = { registrant: "0002128626", basis: "standalone" as const, entity: "vylor-standalone", label: "Vylor standalone (as filed)" };
+  const predecessor = { ...home, basis: "predecessor" as const, entity: "corteva-consolidated" };
+  const year = { statementScope: home, date: "2027-12-31", availableAt: "2028-02-15", currency: "USD", eps: 3, totalRevenue: 120e6 };
+  const book = mapCloudFinancials({ statementScope: home, statementReview: { status: "pending", reviewedThrough: "2028-02-15" },
+    annualStatements: [year], quarterlyStatements: [], financialCurrency: "USD", priceHistory: [],
+    fundamentals: { marketCap: 1000, trailingPeriodEnd: year.date, epsCurrency: "USD", eps: 3, trailingPE: 20 } });
+  book.quote = createTestQuote({ symbol: "VYLR", currency: "USD", price: 60, listingExchangeName: "NYSE", lastUpdated: Date.parse("2028-02-16") });
+  const old = createTestFinancials({ quarterlyStatements: [{ date: year.date, eps: 900 }], annualStatements: [] });
+  for (const cached of [old, { ...old, statementScope: predecessor }]) {
+    for (const result of [mergeFinancials(cached, book)!, mergeFinancials(book, cached)!, mergeMissingStatementArrays(cached, book), mergeRefreshedFinancials(book, cached)]) {
+      expect(result.statementScope).toEqual(home);
+      expect(result.statementReview).toEqual(book.statementReview);
+      expect(result.quarterlyStatements).toEqual([]);
+      expect(result.annualStatements).toEqual(book.annualStatements);
+    }
+  }
+  const price = createValuationCurrencyContext(book);
+  expect(price.priceInStatementUnits(year, 60)).toBe(60);
+  expect(price.priceInStatementUnits({ ...year, statementScope: predecessor }, 60)).toBeNull();
+  expect(price.priceInStatementUnits({ ...year, statementScope: undefined }, 60)).toBeNull();
+  expect(withFiledTrailingEps(book, Date.parse("2028-02-16")).fundamentals?.trailingPE).toBe(20);
+  expect(withFiledTrailingEps(book, Date.parse("2028-02-14")).fundamentals?.trailingPE).toBeUndefined();
+  expect(withFiledTrailingEps({ ...book, quarterlyStatements: old.quarterlyStatements }, Date.parse("2028-02-16")).fundamentals?.trailingPE).toBeUndefined();
+});
 
 describe("provider-router financial quote usability", () => {
   let clock: ReturnType<typeof spyOn>;
@@ -15,6 +67,32 @@ describe("provider-router financial quote usability", () => {
     clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-09-14T18:00:00Z"));
   });
   afterEach(() => clock.mockRestore());
+
+  test("price and embedded financials keep the latest Nasdaq close on Thanksgiving without an active-session age bound", () => {
+    clock.mockReturnValue(Date.parse("2026-11-26T15:00:00Z"));
+    const quote = createTestQuote({ symbol: "NVDA", listingExchangeName: "NASDAQ", marketState: "CLOSED",
+      stale: false, dataSource: "delayed", lastUpdated: Date.parse("2026-11-26T00:59:59.082Z") });
+    expect(isProviderQuoteUsableForCurrentSession(quote, "NASDAQ", "NVDA")).toBe(true);
+    const financials = { quote, annualStatements: [], quarterlyStatements: [], priceHistory: [] };
+    expect(dropUnusableProviderQuote(financials, "NASDAQ").quote).toEqual(quote);
+  });
+
+  test.each([
+    ["HKEX", "0700", "2026-10-01T03:00:00Z", "2026-09-30T08:08:00Z", "2026-09-29T08:08:00Z"],
+    ["SSE", "600519", "2026-10-01T03:00:00Z", "2026-09-30T07:04:07Z", "2026-09-29T07:04:07Z"],
+    ["SZSE", "301219", "2026-10-01T03:00:00Z", "2026-09-30T07:04:07Z", "2026-09-29T07:04:07Z"],
+    ["JPX", "7203", "2026-11-03T02:00:00Z", "2026-11-02T06:30:00Z", "2026-10-30T06:30:00Z"],
+    ["NSE", "RELIANCE", "2026-10-02T05:30:00Z", "2026-10-01T10:00:00Z", "2026-09-30T10:00:00Z"],
+  ])("a carried REGULAR label does not reopen a published %s holiday", (venue, symbol, now, close, olderClose) => {
+    clock.mockReturnValue(Date.parse(now));
+    const latest = createTestQuote({ symbol, listingExchangeName: venue, marketState: "REGULAR",
+      dataSource: "delayed", lastUpdated: Date.parse(close) });
+    const older = { ...latest, lastUpdated: Date.parse(olderClose) };
+    expect(isQuoteStaleForCurrentSession(latest)).toBe(false);
+    expect(isQuoteStaleForCurrentSession(older)).toBe(true);
+    expect(isProviderQuoteUsableForCurrentSession(latest, venue)).toBe(true);
+    expect(isProviderQuoteUsableForCurrentSession(older, venue)).toBe(false);
+  });
 
   test("accepts the dated daily NAV in quotes and embedded financials during regular hours", () => {
     clock.mockReturnValue(Date.parse("2026-10-07T15:00:00Z"));
@@ -242,6 +320,16 @@ test("keeps incompatible and unverified reporting currencies out of merged valua
   expect(mergeFinancials(primary, fallback)?.fundamentals?.financialCurrency).toBeUndefined();
 });
 
+test("does not attach another observation's currency to merged free cash flow", () => {
+  const valued = createTestFinancials({ fundamentals: { revenue: 450, financialCurrency: "CAD" } });
+  const older = createTestFinancials({ fundamentals: { freeCashFlow: -70 } });
+  expect(mergeFinancials(valued, older)?.fundamentals).toMatchObject({ freeCashFlow: -70, freeCashFlowCurrency: null });
+  older.fundamentals!.freeCashFlowCurrency = "USD";
+  expect(mergeFinancials(valued, older)?.fundamentals).toMatchObject({ freeCashFlow: -70, freeCashFlowCurrency: "USD" });
+  valued.fundamentals!.freeCashFlow = -50;
+  expect(mergeFinancials(valued, older)?.fundamentals).toMatchObject({ freeCashFlow: -50, freeCashFlowCurrency: "CAD" });
+});
+
 test("a TTM conversion stays with the currency it describes, from a cached snapshot or a fresh one", () => {
   const ttmConversion = { from: "EUR", rate: 1.12571, asOf: "2026-10-09", eps: "report_date" as const };
   const converted = createTestFinancials({ fundamentals: { financialCurrency: "USD", revenue: 54.63e9, ttmConversion } });
@@ -340,4 +428,100 @@ test("a withheld market cap stays withheld over an older cached one, until a fre
   expect(priced).toMatchObject({ marketCap: 995_900_000_000 });
   expect(priced?.unavailableFields).not.toContain("marketCap");
   expect(priced?.marketCapUnavailable).toBeUndefined();
+});
+
+// SMSN on the LSE on 2026-12-01, served before the service checked statements with no income averages: 3,685.90 USD
+// x Samsung's 6.51bn ordinaries, 24T.
+test("a receipt's cap on the company's ordinary shares is withheld as it is read, whichever record it is on", () => {
+  const served = (overrides: { adrRatio?: number; marketCap?: number }) => mapCloudFinancials({
+    quote: { symbol: "SMSN", price: 3685.9, currency: "USD", isDepositaryReceipt: true, marketCap: overrides.marketCap ?? 24_002_263_364_547,
+      ...overrides.adrRatio ? { adrRatio: overrides.adrRatio } : {} },
+    fundamentals: { marketCap: overrides.marketCap ?? 24_002_263_364_547, marketCapCurrency: "USD", sharesOutstanding: 6_511_922_712,
+      enterpriseValue: 23_863_099_058_030, isDepositaryReceipt: true },
+    annualStatements: [],
+    quarterlyStatements: [{ date: "2026-09-30", ordinarySharesNumber: 6_511_922_712 }],
+    priceHistory: [],
+  } as never);
+  const withheld = served({});
+  expect(withheld.quote?.marketCap).toBeUndefined();
+  expect(withheld.fundamentals?.marketCap).toBeUndefined();
+  expect(withheld.fundamentals?.enterpriseValue).toBeUndefined();
+  expect(withheld.fundamentals).toMatchObject({
+    marketCapUnavailable: "receipt-priced-as-ordinary",
+    unavailableFields: expect.arrayContaining(["marketCap", "enterpriseValue"]),
+    sharesOutstanding: 6_511_922_712,
+  });
+  // A receipt known to be one share keeps it, and so does a cap on the receipts (6.51bn / 25).
+  expect(served({ adrRatio: 1 }).fundamentals?.marketCap).toBe(24_002_263_364_547);
+  expect(served({ marketCap: 960_090_000_000 }).fundamentals?.marketCap).toBe(960_090_000_000);
+});
+
+// Sandisk's 8-for-1 of 20 Nov 2026 went ex after its 10-Q of 30 Oct: prices and the served count are on the new basis,
+// the filings on the old one.
+test("statement EPS and share counts move onto a split no filing reflects yet, and are withheld where the counts cannot place them", () => {
+  const split = { date: "2026-11-20", fromFactor: 1, toFactor: 8 };
+  // Four back-to-back quarters of pre-split EPS (124.6) against a served trailing EPS on the new basis.
+  const quarters = [["2026-10-02", 52.6, "2026-10-30"], ["2026-07-03", 43.97, "2026-08-21"], ["2026-04-03", 23.03, "2026-05-01"],
+    ["2026-01-02", 5, "2026-02-05"]].map(([date, eps, filed]) => ({ date: date as string, eps: eps as number, basicShares: 146.5e6, availableAt: filed as string }));
+  const sandisk = (sharesOutstanding: number, fundamentals: Record<string, unknown> = {}) => createTestFinancials({
+    fundamentals: { sharesOutstanding, ...fundamentals },
+    annualStatements: [{ date: "2026-07-03", eps: 73.76, dilutedShares: 146e6, availableAt: "2026-08-21" }],
+    quarterlyStatements: quarters,
+  });
+  const moved = withStatementsOnTradingBasis(sandisk(1_172e6), [split], "2026-12-01");
+  expect(moved.annualStatements[0]).toMatchObject({ eps: 9.22, dilutedShares: 1_168e6 });
+  expect(moved.quarterlyStatements[0]!.eps).toBeCloseTo(52.6 / 8, 10);
+  expect(statementTradingBasisNote(moved.annualStatements))
+    .toBe("EPS and share counts are moved onto the basis of the 8-for-1 split of 2026-11-20, which no filing on file reflects yet.");
+  // The server's word that it moved the listing's count across the split stands in for a split history not read in time.
+  const marked = sandisk(1_172e6, { splitShareBasis: { exDate: "2026-11-20", priceFactor: 0.125, method: "filing", reportedShares: 146e6 } });
+  expect(withStatementsOnTradingBasis(marked, null, "2026-12-01").annualStatements[0]!.eps).toBe(9.22);
+  // Counts that already sit on the served basis beside filings from before the ex-date: the EPS cannot be on it, so none.
+  const unplaced = withStatementsOnTradingBasis(sandisk(146e6), [split], "2026-12-01");
+  expect(unplaced.annualStatements[0]!.eps).toBeUndefined();
+  expect(unplaced.annualStatements[0]!.unavailableEarnings).toContain("eps");
+  // A split not yet ex, or one the filings already restate, moves nothing.
+  expect(withStatementsOnTradingBasis(sandisk(1_172e6), [split], "2026-11-19").annualStatements[0]!.eps).toBe(73.76);
+  expect(withStatementsOnTradingBasis(sandisk(1_172e6), [{ ...split, date: "2026-10-01" }], "2026-12-01").annualStatements[0]!.eps).toBe(73.76);
+  // With no split history, 8x apart is withheld only when the EPS is 8x from the served one too; on its basis it stands.
+  expect(withStatementsOnTradingBasis(sandisk(1_172e6, { eps: 15.6 }), null, "2026-12-01").annualStatements[0]!.eps).toBeUndefined();
+  expect(withStatementsOnTradingBasis(sandisk(1_172e6, { eps: 124 }), null, "2026-12-01").annualStatements[0]!.eps).toBe(73.76);
+  expect(withStatementsOnTradingBasis(sandisk(1_172e6), null, "2026-12-01").annualStatements[0]!.eps).toBe(73.76);
+});
+
+// An interim dated 30 Jun, published in August after a 1-for-1 bonus issue went ex on 10 Jul: the filer restated EPS
+// and the weighted shares (IAS 33.64), never the period-end count, and the row names no filing date.
+test("an undated row's EPS moves only on its own weighted counts, never on the balance sheet's count", () => {
+  const bonus = { date: "2026-07-10", fromFactor: 1, toFactor: 2 };
+  const interim = (row: Record<string, number>) => createTestFinancials({
+    fundamentals: { sharesOutstanding: 2_000e6 },
+    annualStatements: [],
+    quarterlyStatements: [{ date: "2026-06-30", ordinarySharesNumber: 1_000e6, ...row }],
+  });
+  // The period-end count alone asks for the split history of an undated row.
+  expect(mayPredateSplit(interim({ eps: 0.5, dilutedShares: 2_000e6, basicShares: 1_990e6 }))).toBe(true);
+  const restated = withStatementsOnTradingBasis(interim({ eps: 0.5, dilutedShares: 2_000e6, basicShares: 1_990e6 }), [bonus], "2026-12-01");
+  expect(restated.quarterlyStatements[0]).toMatchObject({ eps: 0.5, dilutedShares: 2_000e6, basicShares: 1_990e6, ordinarySharesNumber: 2_000e6 });
+  expect(statementTradingBasisNote(restated.quarterlyStatements)).toBe("Period-end share counts are moved onto the basis of the 2-for-1 split"
+    + " of 2026-07-10, which came after their period end; EPS already reflects it.");
+  // No weighted counts to say which basis the EPS is on: withheld, never halved on the period end alone.
+  const unknown = withStatementsOnTradingBasis(interim({ eps: 0.5 }), [bonus], "2026-12-01").quarterlyStatements[0]!;
+  expect(unknown.eps).toBeUndefined();
+  expect(unknown.ordinarySharesNumber).toBe(2_000e6);
+});
+
+// Berkshire: the balance sheet counts its 1.42M A shares, the weighted counts and the served count its B equivalents.
+test("a class counted apart on the balance sheet never withholds EPS, whether or not the split history is read", () => {
+  const berkshire = createTestFinancials({
+    fundamentals: { sharesOutstanding: 2_132_610_673, eps: 35.73 },
+    annualStatements: [],
+    quarterlyStatements: [{ date: "2026-09-30", eps: 10.33, basicShares: 2_139_556_930, dilutedShares: 2_139_556_930, ordinarySharesNumber: 1_418_900,
+      availableAt: "2026-11-09" }],
+  });
+  // Its filed weighted counts are on the served basis: no split history is read for it, and none read changes it.
+  expect(mayPredateSplit(berkshire)).toBe(false);
+  for (const splits of [null, []]) {
+    const read = withStatementsOnTradingBasis(berkshire, splits, "2026-12-01").quarterlyStatements[0]!;
+    expect(read).toMatchObject({ eps: 10.33, ordinarySharesNumber: 1_418_900 });
+  }
 });

@@ -5,6 +5,7 @@ import type { ResolvedSeries, TimeSeriesPoint } from "../../../../time-series/ty
 import { effectiveTimeSeriesPointTime, sortedUniquePoints, timeSeriesObservationKey } from "../../../../time-series/alignment";
 import type { CompositeTimeScale } from "../types";
 import { isFiniteNumber } from "../../../../utils/guards";
+import { largeHistoryGapMs } from "../../../../utils/price-history";
 
 export function resolveTimeSeriesPointValue(point: TimeSeriesPoint): number | null {
   if (isFiniteNumber(point.value)) return point.value;
@@ -13,10 +14,8 @@ export function resolveTimeSeriesPointValue(point: TimeSeriesPoint): number | nu
 }
 
 /**
- * Heikin Ashi bars in place of a series' own: each close averages the bar's
- * four prices and each open sits halfway along the previous Heikin Ashi body,
- * so the chain runs from the first loaded bar, before any viewport cut. The
- * real close stays in `rawValue` for the last price marker.
+ * Heikin Ashi bars in place of a series' own: each close averages the bar's four prices and each open
+ * sits halfway along the previous Heikin Ashi body, so the chain runs from the first loaded bar, before any viewport cut.
  */
 export function heikinAshiPoints(points: readonly TimeSeriesPoint[]): TimeSeriesPoint[] {
   let previous: { open: number; close: number } | null = null;
@@ -79,15 +78,12 @@ interface NormalizedPointsCache {
   byPlacement: Map<boolean, NormalizedSourcePoint[]>;
 }
 
-// Every scene build normalises each series several times over; a viewport
-// change must not re-sort thousands of unchanged points. Live ticks mutate
-// the last point in place, so the cache also keys on its time and value.
+// Every scene build normalises each series several times over; a viewport change must not re-sort thousands of unchanged points.
 const normalizedPointsCache = new WeakMap<ResolvedSeries, NormalizedPointsCache>();
 
 /**
- * Points already in time order, one per instant and with no fiscal period,
- * normalise in order: each is its own observation, at its own date. Null for
- * anything else, which goes through the keyed sort.
+ * Points already in time order, one per instant and with no fiscal period, normalise in order: each is
+ * its own observation, at its own date.
  */
 function orderedSourcePoints(points: readonly TimeSeriesPoint[]): NormalizedSourcePoint[] | null {
   const normalized: NormalizedSourcePoint[] = [];
@@ -129,6 +125,18 @@ function computeNormalizedSourcePoints(
   ));
 }
 
+function withBarGaps(series: ResolvedSeries, points: NormalizedSourcePoint[]): NormalizedSourcePoint[] {
+  if (series.dataShape !== "ohlcv" || (series.style !== "line" && series.style !== "area")) return points;
+  const maxGap = largeHistoryGapMs(points.map(({ timestamp }) => timestamp));
+  return points.flatMap((next, index) => {
+    const previous = points[index - 1];
+    if (!previous || previous.value === null || next.value === null || next.timestamp - previous.timestamp <= maxGap) return [next];
+    const timestamp = Math.floor((previous.timestamp + next.timestamp) / 2);
+    const date = new Date(timestamp);
+    return [{ timestamp, value: null, point: { date, observedAt: date, value: null } }, next];
+  });
+}
+
 export function normalizedSourcePoints(
   series: ResolvedSeries,
   timeScale?: CompositeTimeScale,
@@ -158,7 +166,7 @@ export function normalizedSourcePoints(
   }
   let normalized = cached.byPlacement.get(effectiveTimes);
   if (!normalized) {
-    normalized = computeNormalizedSourcePoints(series, timeScale);
+    normalized = withBarGaps(series, computeNormalizedSourcePoints(series, timeScale));
     cached.byPlacement.set(effectiveTimes, normalized);
   }
   return normalized;

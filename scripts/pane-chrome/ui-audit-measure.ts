@@ -229,18 +229,20 @@ export const UI_AUDIT_MEASURE = (scope: string | null) => `(() => {
     return { x: round(x), y: round(y), width: round(right - x), height: round(bottom - y), whole: right - x >= r.width - 1 && bottom - y >= r.height - 1 };
   };
 
-  // Text.
+  // Text. A logo tile's initial is drawn as generated content, in no text node (LogoInitial): it is measured by its element.
   const groups = new Map();
   const seen = new Set();
-  const walker = document.createTreeWalker(scopeEl, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(scopeEl, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = node.textContent;
-    const el = node.parentElement;
+    const initial = node.nodeType === 1 && node.getAttribute("data-gloom-role") === "logo-initial" ? node : null;
+    if (node.nodeType === 1 && !initial) continue;
+    const text = initial ? initial.getAttribute("data-gloom-initial") : node.textContent;
+    const el = initial ?? node.parentElement;
     if (!text || !text.trim() || !el || el.closest("script, style, noscript")) continue;
     const range = document.createRange();
     range.selectNodeContents(node);
     const clip = clipOf(el);
-    const rects = [...range.getClientRects()].filter((q) => q.width > 0 && q.height > 0 && q.bottom > clip.top + 1 && q.top < clip.bottom - 1 && q.right > clip.left + 1 && q.left < clip.right - 1);
+    const rects = [...(initial ?? range).getClientRects()].filter((q) => q.width > 0 && q.height > 0 && q.bottom > clip.top + 1 && q.top < clip.bottom - 1 && q.right > clip.left + 1 && q.left < clip.right - 1);
     if (!rects.length || !visible(el)) continue;
     const region = regionOf(el);
     const R = region.name === "pane-body" && body ? B : region.box.getBoundingClientRect();
@@ -309,7 +311,7 @@ export const UI_AUDIT_MEASURE = (scope: string | null) => `(() => {
     ["menu-item", (el) => el.getAttribute("role") === "menuitem" || el.classList.contains("gloom-menu-item")],
     ["tooltip", (el) => el.getAttribute("role") === "tooltip" || el.classList.contains("gloom-popover") || /tooltip/.test(role(el))],
     ["toast", (el) => el.classList.contains("gloom-toast")],
-    ["state-locked", (el) => R("sign-in-wall", "sign-in-gate", "pro-lock", "wall-teaser", "trial-offer", "pane-lock")(el)],
+    ["state-locked", (el) => R("sign-in-wall", "sign-in-gate", "pro-lock", "pane-lock")(el)],
     ["state-empty", (el) => R("empty-state")(el)],
     ["state-loading", (el) => R("spinner")(el) || el.getAttribute("data-gloom-ui") === "spinner"],
     ["state-notice", (el) => R("notice", "pane-status")(el)],
@@ -484,7 +486,7 @@ export const UI_AUDIT_MEASURE = (scope: string | null) => `(() => {
     elements: [...elementGroups.values()],
     rows: [...rowGroups.values()],
     media,
-    gated: !!scopeEl.querySelector(["sign-in-wall", "sign-in-gate", "pro-lock", "wall-teaser"].map((name) => "[data-gloom-role=" + name + "], [data-gloom-ui=" + name + "]").join(", ")),
+    gated: !!scopeEl.querySelector(["sign-in-wall", "sign-in-gate", "pro-lock"].map((name) => "[data-gloom-role=" + name + "], [data-gloom-ui=" + name + "]").join(", ")),
     detailOpen: !!scopeEl.querySelector("[data-gloom-role=page-stack-detail]"),
     text: ((body ?? scopeEl).innerText || "").slice(0, 160),
   };

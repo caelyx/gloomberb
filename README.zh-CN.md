@@ -17,6 +17,8 @@
 <a href="README.md">English</a>
 &nbsp;&middot;&nbsp;
 <a href="README.ja.md">日本語</a>
+&nbsp;&middot;&nbsp;
+<a href="README.tr.md">Türkçe</a>
 
 <br />
 <br />
@@ -51,7 +53,7 @@ irm https://gloom.sh/install.ps1 | iex
 bun install -g @gloom-sh/terminal
 ```
 
-然后运行 `gloom`（旧名称 `gloomberb` 仍可使用）。在 Apple Silicon Mac 上，脚本还会安装桌面应用 Gloom.app。Homebrew、Windows 桌面安装程序与手动下载详见[安装指南（英文）](docs/installation.md)。
+然后运行 `gloom`（旧名称 `gloomberb` 仍可使用，Windows 上通过 PowerShell 安装的除外）。在 Apple Silicon Mac 上，脚本还会安装桌面应用 Gloom.app。Homebrew、Windows 桌面安装程序与手动下载详见[安装指南（英文）](docs/installation.md)。
 
 在兼容 Kitty 图形协议的终端（如 Ghostty、Kitty、WezTerm）中，图表以图像显示；在其他终端中以文本显示。
 
@@ -63,7 +65,7 @@ bun install -g @gloom-sh/terminal
 
 ## 数据与隐私
 
-免费行情为延迟数据：报价延迟 15 分钟，新闻延迟 12 小时。Pro 提供实时数据。行情与 Ask Gloom 来自托管服务 [Gloom Cloud](https://gloom.sh/cloud)，该服务不开源；应用本身采用 MIT 许可证。详见[哪些开源、哪些不开源（英文）](docs/open-source.md)。
+免费行情为延迟数据：报价延迟 15 分钟，新闻延迟 12 小时。Plus 和 Pro 提供实时数据。行情与 Ask Gloom 来自托管服务 [Gloom Cloud](https://gloom.sh/cloud)，该服务不开源；应用本身采用 MIT 许可证。详见[哪些开源、哪些不开源（英文）](docs/open-source.md)。
 
 崩溃报告与使用统计可以关闭：[发送了哪些内容（英文）](docs/telemetry.md)。
 

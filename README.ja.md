@@ -17,6 +17,8 @@
 <a href="README.md">English</a>
 &nbsp;&middot;&nbsp;
 <a href="README.zh-CN.md">简体中文</a>
+&nbsp;&middot;&nbsp;
+<a href="README.tr.md">Türkçe</a>
 
 <br />
 <br />
@@ -51,7 +53,7 @@ bun install -g @gloom-sh/terminal
 
 `npm install -g @gloom-sh/terminal` でもインストールできますが、コマンドは Bun で動くので、先に [Bun](https://bun.sh) をインストールしてください。
 
-それから `gloom` を実行します（以前の名前の `gloomberb` も引き続き使えます）。Apple Silicon では、スクリプトがデスクトップアプリの Gloom.app もインストールします。Homebrew、Windows のデスクトップ版インストーラー、手動でのダウンロードについては[インストールガイド](docs/installation.md)にあります。
+それから `gloom` を実行します（以前の名前の `gloomberb` も引き続き使えます。ただし Windows の PowerShell でのインストールを除きます）。Apple Silicon では、スクリプトがデスクトップアプリの Gloom.app もインストールします。Homebrew、Windows のデスクトップ版インストーラー、手動でのダウンロードについては[インストールガイド](docs/installation.md)にあります。
 
 チャートは、Ghostty、Kitty、WezTerm など Kitty 互換のターミナルでは画像として、それ以外ではテキストとして描画されます。
 
@@ -63,7 +65,7 @@ bun install -g @gloom-sh/terminal
 
 ## データとプライバシー
 
-無料のマーケットデータは遅延しています：株価は 15 分、ニュースは 12 時間です。Pro ではリアルタイムのデータが使えます。マーケットデータと Ask Gloom は、オープンソースではないホスト型のサービスである [Gloom Cloud](https://gloom.sh/cloud) から提供されます。アプリ自体は MIT ライセンスです。[何がオープンで何がそうでないか](docs/open-source.md)を参照してください。
+無料のマーケットデータは遅延しています：株価は 15 分、ニュースは 12 時間です。Plus と Pro ではリアルタイムのデータが使えます。マーケットデータと Ask Gloom は、オープンソースではないホスト型のサービスである [Gloom Cloud](https://gloom.sh/cloud) から提供されます。アプリ自体は MIT ライセンスです。[何がオープンで何がそうでないか](docs/open-source.md)を参照してください。
 
 クラッシュレポートと利用回数の送信はオフにできます：[送信される内容](docs/telemetry.md)。
 

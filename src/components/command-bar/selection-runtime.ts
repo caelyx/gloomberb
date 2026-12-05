@@ -1,135 +1,84 @@
 import { useCallback, useEffect, useMemo, useRef, type MutableRefObject } from "react";
-import type { AppState } from "../../state/app/context";
-import type { TickerRecord } from "../../types/ticker";
 import { t } from "../../i18n";
-import { listingChoiceQuery, normalizeTickerInput } from "../../tickers/search";
-import { isKnownExchangeCode } from "../../utils/exchanges";
+import { listingChoiceQuery } from "../../tickers/search";
 import type { PluginRegistry } from "../../plugins/registry";
 import type { Command } from "./commands/registry";
-import type {
-  CommandDef,
-  PaneTemplateCreateOptions,
-  PaneTemplateDef,
-} from "../../types/plugin";
-import { resolveCommandBarMode, type CommandBarMode } from "./view-model";
-import { isDefaultSelectable, type ListScreenState, type ResultItem } from "./list/model";
-import type { CommandBarRoute } from "./workflow/types";
-import type { CollectionCommandId } from "./helpers";
-import type { CommandBarCollectionWorkflowActions } from "./workflow/collection-actions";
+import { resolveCommandBarMode } from "./view-model";
+import { isDefaultSelectable, type ResultItem } from "./list/model";
+import type { CommandBarActionRuntime } from "./action-runtime";
+import type { CommandBarNavigationState } from "./routing/navigation-state";
+import type { CommandBarEnvironment } from "./surface/environment";
 import {
   acceptRootShortcutTabAction,
   buildImmediateRootSelection,
+  rootEnterSelection,
 } from "./routes/root/selection";
-import type { OpenInlineConfirm } from "./routing/confirm";
 import { activatePickerSelectionAction } from "./picker-activation";
 import type { RunRootRow } from "./routes/root/search-report";
 import type { ShortcutIntent } from "./routes/root/shortcuts";
-import { isNamedListingRow } from "./routes/ticker-search/results";
-import { writtenAsSymbol } from "./routes/root/runtime";
-
-type OpenModeRouteFn = (
-  screen: "ticker-search" | "layout",
-  initialQuery?: string,
-  payload?: Record<string, unknown>,
-) => void;
-
-type ExecuteCollectionCommandFn = (
-  commandId: CollectionCommandId,
-  rawInput?: string,
-  explicitTargetId?: string | null,
-  selectedTicker?: TickerRecord,
-  directMembership?: boolean,
-) => Promise<void>;
 
 interface UseCommandBarSelectionRuntimeOptions {
-  activeTickerSymbol: string | null;
-  promptTickerSymbol?: string | null;
+  env: CommandBarEnvironment;
+  nav: CommandBarNavigationState;
+  actions: CommandBarActionRuntime;
   availableCommands: Command[];
   clearThemePreview: (themeId: string) => void;
   closeAll: (options?: { revertThemePreview?: boolean }) => void;
-  collectionWorkflowActions: CommandBarCollectionWorkflowActions;
-  createPaneTemplateItem: (template: PaneTemplateDef, options?: {
-    category?: string;
-    createOptions?: PaneTemplateCreateOptions;
-    showShortcut?: boolean;
-    shortcutExecution?: boolean;
-  }) => ResultItem;
-  createPluginCommandItem: (command: CommandDef, options?: { shortcutArg?: string }) => ResultItem;
-  currentRoute: CommandBarRoute | null;
-  currentRouteRef: MutableRefObject<CommandBarRoute | null>;
-  executeCollectionCommand: ExecuteCollectionCommandFn;
-  getAvailablePaneShortcutTemplates: (query: string) => PaneTemplateDef[];
-  getAvailablePluginCommands: () => CommandDef[];
-  openInlineConfirm: OpenInlineConfirm;
-  openModeRoute: OpenModeRouteFn;
-  openPaneTemplateWorkflow: (template: PaneTemplateDef, options?: { arg?: string }) => void;
-  persistLayoutChange: (nextLayout: AppState["config"]["layout"]) => void;
-  pluginCommandResultItems: (command: CommandDef, shortcutArg: string) => ResultItem[];
   pluginRegistry: PluginRegistry;
-  rootModeKindRef: MutableRefObject<CommandBarMode>;
-  rootQuery: string;
-  rootQueryRef: MutableRefObject<string>;
-  rootSelectedIdx: number;
-  rootSelectionNavigatedRef: MutableRefObject<boolean>;
+  promptTickerSymbol?: string | null;
   rootShortcutIntent: ShortcutIntent;
   rootThemeBaseIdRef: MutableRefObject<string | null>;
-  runDirectCommand: (command: Command, arg: string) => void;
   /**
-   * The command-search report, which runs each root row (and Tab on a typed
-   * shortcut) so it can tell a row that ran from one that only opened a route
-   * or rewrote the query. It never holds the row up.
+   * The command-search report, which runs each root row (and Tab on a typed shortcut) so it can tell a
+   * row that ran from one that only opened a route or rewrote the query.
    */
   runRootRow?: RunRootRow;
-  runSecurityDescriptionShortcut: (query?: string, options?: { forceNewPane?: boolean }) => void | Promise<void>;
-  /**
-   * The search that decides the best row is still out, so the list on screen
-   * is a stand-in for the answer.
-   */
+  /** The search that decides the best row is still out, so the list on screen is a stand-in for the answer. */
   searchPending: boolean;
-  setRootQuery: (query: string) => void;
-  stateConfigLayout: AppState["config"]["layout"];
-  stateRef: MutableRefObject<AppState>;
-  updateTopRoute: (updater: (route: CommandBarRoute) => CommandBarRoute) => void;
-  visibleListStateRef: MutableRefObject<ListScreenState | null>;
 }
 
 export function useCommandBarSelectionRuntime({
-  activeTickerSymbol,
-  promptTickerSymbol = null,
+  env,
+  nav,
+  actions,
   availableCommands,
   clearThemePreview,
   closeAll,
-  collectionWorkflowActions,
-  createPaneTemplateItem,
-  createPluginCommandItem,
-  currentRoute,
-  currentRouteRef,
-  executeCollectionCommand,
-  getAvailablePaneShortcutTemplates,
-  getAvailablePluginCommands,
-  openInlineConfirm,
-  openModeRoute,
-  openPaneTemplateWorkflow,
-  persistLayoutChange,
-  pluginCommandResultItems,
   pluginRegistry,
-  rootModeKindRef,
-  rootQuery,
-  rootQueryRef,
-  rootSelectedIdx,
-  rootSelectionNavigatedRef,
+  promptTickerSymbol = null,
   rootShortcutIntent,
   rootThemeBaseIdRef,
-  runDirectCommand,
   runRootRow,
-  runSecurityDescriptionShortcut,
   searchPending,
-  setRootQuery,
-  stateConfigLayout,
-  stateRef,
-  updateTopRoute,
-  visibleListStateRef,
 }: UseCommandBarSelectionRuntimeOptions) {
+  const { activeTickerSymbol, state: { config: { layout: stateConfigLayout } }, stateRef, visibleListStateRef } = env;
+  const {
+    currentRoute,
+    currentRouteRef,
+    rootModeKindRef,
+    rootQuery,
+    rootQueryRef,
+    rootSelectedIdx,
+    rootSelectionNavigatedRef,
+    setRootQuery,
+    updateTopRoute,
+  } = nav;
+  const {
+    collectionWorkflowActions,
+    createPaneTemplateItem,
+    createPluginCommandItem,
+    executeCollectionCommand,
+    getAvailablePaneShortcutTemplates,
+    getAvailablePluginCommands,
+    openInlineConfirm,
+    openModeRoute,
+    openPaneTemplateWorkflow,
+    persistLayoutChange,
+    pluginCommandResultItems,
+    runDirectCommand,
+    runSecurityDescriptionShortcut,
+  } = actions;
+
   const startThemePicker = useCallback((arg: string) => {
     rootThemeBaseIdRef.current = stateRef.current.config.theme;
     setRootQuery(arg ? `TH ${arg}` : "TH ");
@@ -147,7 +96,7 @@ export function useCommandBarSelectionRuntime({
     return true;
   }, [setRootQuery, visibleListStateRef]);
 
-  const resolveImmediateRootSelection = useCallback((query: string): ResultItem | null => buildImmediateRootSelection({
+  const rootSelectionOptions = useMemo(() => ({
     activeTickerSymbol,
     promptTickerSymbol,
     availableCommands,
@@ -159,7 +108,6 @@ export function useCommandBarSelectionRuntime({
     openModeRoute,
     openPaneTemplateWorkflow,
     pluginCommandResultItems,
-    query,
     runDirectCommand,
     runSecurityDescriptionShortcut,
     setRootQuery,
@@ -182,6 +130,11 @@ export function useCommandBarSelectionRuntime({
     startThemePicker,
   ]);
 
+  const resolveImmediateRootSelection = useCallback(
+    (query: string): ResultItem | null => buildImmediateRootSelection({ ...rootSelectionOptions, query }),
+    [rootSelectionOptions],
+  );
+
   /**
    * The typed ticker command Enter runs while no row is highlighted (DES
    * before its search answers), so the prompt names its keys as a ticker row's.
@@ -198,24 +151,7 @@ export function useCommandBarSelectionRuntime({
    */
   const acceptRootShortcutTab = useCallback((): boolean => {
     const query = rootQueryRef.current;
-    const accept = () => acceptRootShortcutTabAction({
-      activeTickerSymbol,
-      promptTickerSymbol,
-      availableCommands,
-      createPaneTemplateItem,
-      createPluginCommandItem,
-      executeCollectionCommand,
-      getAvailablePaneShortcutTemplates,
-      getAvailablePluginCommands,
-      openModeRoute,
-      openPaneTemplateWorkflow,
-      pluginCommandResultItems,
-      query,
-      runDirectCommand,
-      runSecurityDescriptionShortcut,
-      setRootQuery,
-      startThemePicker,
-    });
+    const accept = () => acceptRootShortcutTabAction({ ...rootSelectionOptions, query });
     const shortcutRow = runRootRow ? resolveImmediateRootSelection(query) : null;
     if (!runRootRow || !shortcutRow) return accept();
     let accepted = false;
@@ -224,26 +160,7 @@ export function useCommandBarSelectionRuntime({
       return accepted;
     });
     return accepted;
-  }, [
-    activeTickerSymbol,
-    promptTickerSymbol,
-    availableCommands,
-    createPaneTemplateItem,
-    createPluginCommandItem,
-    executeCollectionCommand,
-    getAvailablePaneShortcutTemplates,
-    getAvailablePluginCommands,
-    openModeRoute,
-    openPaneTemplateWorkflow,
-    pluginCommandResultItems,
-    resolveImmediateRootSelection,
-    rootQueryRef,
-    runDirectCommand,
-    runRootRow,
-    runSecurityDescriptionShortcut,
-    setRootQuery,
-    startThemePicker,
-  ]);
+  }, [resolveImmediateRootSelection, rootQueryRef, rootSelectionOptions, runRootRow]);
 
   /**
    * Runs `query` exactly as if it had been typed into the root bar and
@@ -309,32 +226,20 @@ export function useCommandBarSelectionRuntime({
     // only while no listing for it is highlighted: before its search answers
     // (`DES HFC` then opens the listing `quote HFC` reads), or while the rows
     // on screen are an earlier query's.
-    const queryChanged = rootQueryRef.current !== rootQuery;
-    const tickerArgument = rootShortcutIntent.kind !== "none" && rootShortcutIntent.argKind === "ticker"
-      ? rootShortcutIntent.argText : null;
-    // `DES BA LN` names its listing as `DES BA:LSE` does.
-    const listingQuery = listingChoiceQuery((tickerArgument === null ? null : normalizeTickerInput(null, tickerArgument)) ?? rootQueryRef.current);
-    const choosingVenue = listingQuery && !isKnownExchangeCode(listingQuery.suffix);
     const highlighted = listState.results[listState.selectedIdx];
-    // A function given a listing with its venue opens that listing: a row the
-    // user did not pick (a saved BRK.B the letters match, Boeing's BA on NYSE)
-    // runs only when it is that listing, and the typed text runs otherwise.
-    const namedListing = tickerArgument !== null && listingQuery && !choosingVenue ? listingQuery : null;
-    const otherListingHighlighted = !!namedListing && !!highlighted && !rootSelectionNavigatedRef.current
-      && !isNamedListingRow(highlighted, namedListing);
-    const listingHighlighted = !queryChanged && !otherListingHighlighted
-      && (highlighted?.kind === "ticker" || highlighted?.kind === "search");
-    const submitTyped = !options?.item && !currentRoute && !listingHighlighted
-      && (queryChanged || (!rootSelectionNavigatedRef.current && !choosingVenue));
-    // A name (`DES Microsoft`, `DES nvda`) is search's to read, not the
-    // resolver's: before the answer, Enter waits for it.
-    const nameAwaitingAnswer = searchPending && !queryChanged && tickerArgument !== null && !namedListing
-      && !writtenAsSymbol(tickerArgument);
-    const typed = submitTyped && !nameAwaitingAnswer && (queryChanged || tickerArgument !== null)
-      ? resolveImmediateRootSelection(rootQueryRef.current) : null;
-    const selected = options?.item ?? typed ?? listState.results[listState.selectedIdx];
+    const { selected, typed, listingHighlighted, wait } = !options?.item && !currentRoute
+      ? rootEnterSelection({
+        query: rootQueryRef.current,
+        renderedQuery: rootQuery,
+        intent: rootShortcutIntent,
+        highlighted,
+        navigated: rootSelectionNavigatedRef.current,
+        searchPending,
+        resolveTyped: resolveImmediateRootSelection,
+      })
+      : { selected: options?.item ?? highlighted, typed: false, listingHighlighted: false, wait: false };
     if (!selected) {
-      if (searchPending && !currentRoute && !options?.item && !rootSelectionNavigatedRef.current) {
+      if (wait) {
         pendingEnterRef.current = { query: rootQueryRef.current, secondary: options?.secondary === true };
       }
       return;
@@ -405,9 +310,9 @@ export function useCommandBarSelectionRuntime({
     runRootRow({
       item: selected,
       query,
-      rank: selected === typed ? 0 : Math.max(0, listState.results.indexOf(selected)),
+      rank: typed ? 0 : Math.max(0, listState.results.indexOf(selected)),
       // A listing row stays a ticker choice; a submitted command is the shortcut itself.
-      isShortcut: () => !listingHighlighted && (selected === typed || resolveImmediateRootSelection(query)?.id === selected.id),
+      isShortcut: () => !listingHighlighted && (typed || resolveImmediateRootSelection(query)?.id === selected.id),
     }, run);
   }, [
     closeAll,

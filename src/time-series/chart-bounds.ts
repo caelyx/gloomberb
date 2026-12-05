@@ -19,6 +19,7 @@ import { maxStudyWarmupPoints } from "./studies/resolve";
 import type { PriceComparison } from "./price-comparison";
 import { resolutionForExplicitMarketPeriods } from "./market-resolution";
 import { latestSessionStart, latestTradingSessionOpen, priorSessionClose } from "../market-data/market/trading-sessions";
+import { currentFxClosureStart, isCurrencyPairListing } from "../utils/fx-market-hours";
 import type {
   ChartSpec,
   ResolvedSeries,
@@ -200,11 +201,8 @@ export function calculationBounds(
 }
 
 /**
- * How far past a view moved into the past its history reaches: half a view,
- * as far as the interval's longest window allows with the view still in it.
- * Those are the bars a pan forward meets first. Without them, a view whose
- * bars were loaded for it alone (a zoom to finer bars, then a pan) ends where
- * they do, and a pan forward stops there with nothing to ask for.
+ * How far past a view moved into the past its history reaches: half a view, as far as the interval's
+ * longest window allows with the view still in it.
  */
 export function barsAhead(view: DateBounds, maxRange: TimeRange | null, now: number): number {
   if (view.start === null || view.end === null || view.end >= now) return 0;
@@ -235,8 +233,11 @@ export function filterPoints(points: readonly TimeSeriesPoint[], bounds: DateBou
   });
 }
 
-export function comparisonDisplayBounds(bounds: DateBounds, comparison: PriceComparison | null): DateBounds {
+export function comparisonDisplayBounds(bounds: DateBounds, comparison: PriceComparison | null, fitIntraday = false): DateBounds {
   if (!comparison || comparison.start === null || comparison.end === null) return bounds;
+  if (fitIntraday && comparison.alignment === "timestamp" && comparison.start < comparison.end) {
+    return { start: comparison.start, end: comparison.end };
+  }
   // A date-only selection can include a local session that began on the prior
   // UTC day, and a preset range's base close can be before its window (a month
   // before a Monday is a Sunday, so the Friday). Keep both visible.
@@ -246,40 +247,34 @@ export function comparisonDisplayBounds(bounds: DateBounds, comparison: PriceCom
   };
 }
 
-/**
- * An untouched market chart ends at its newest bar. A quote that arrives just
- * after the reference time moves it on; a closed market (a night, a weekend)
- * moves it back, so the plot does not end in an empty stretch that the first
- * pan would then collapse.
- */
+/** An untouched market chart ends at its newest bar. */
 export function followLatestMarketObservation(
   bounds: DateBounds,
   series: readonly ResolvedSeries[],
 ): DateBounds {
   if (bounds.end === null) return bounds;
   let latest = Number.NEGATIVE_INFINITY;
+  let other = Number.NEGATIVE_INFINITY;
   for (const entry of series) {
-    if (entry.timeBasis?.kind !== "market") continue;
+    const market = entry.timeBasis?.kind === "market";
     for (const point of entry.points) {
       const timestamp = point.date.getTime();
-      if (Number.isFinite(timestamp) && timestamp > latest) latest = timestamp;
+      if (!Number.isFinite(timestamp)) continue;
+      if (market) latest = Math.max(latest, timestamp);
+      else if (point.value !== null && timestamp <= bounds.end) other = Math.max(other, timestamp);
     }
   }
-  if (!Number.isFinite(latest) || latest === bounds.end) return bounds;
-  const shift = latest - bounds.end;
+  if (!Number.isFinite(latest)) return bounds;
+  const end = Math.max(latest, other);
+  if (end === bounds.end) return bounds;
+  const shift = end - bounds.end;
   return {
     start: bounds.start === null ? null : bounds.start + shift,
-    end: latest,
+    end,
   };
 }
 
-/**
- * The dates a capability series (CHOKE's transits) is asked for. A view the
- * user panned or zoomed keeps the range's dates loaded too: the chart's
- * navigation stops at the newest observation it has, so a series asked for
- * the moved view alone ended where the view did, and the view could never go
- * forward to the newest data again, not even by zooming out.
- */
+/** The dates a capability series (CHOKE's transits) is asked for. */
 export function capabilityRequestBounds(view: DateBounds, range: DateBounds, moved: boolean): DateBounds {
   if (!moved) return view;
   return {
@@ -296,11 +291,7 @@ function medianStep(times: readonly number[]): number {
 
 /**
  * A chart of published series alone (FRED, capability datasets) opens at its oldest observation when
- * every series starts well inside the range: the ICE spreads FRED keeps three
- * years of, on a 5Y chart, would leave two blank years on the left. Well
- * inside is more than two of the series' own steps after the range's start,
- * so a quarterly series whose first quarter in the range falls a month in
- * moves nothing.
+ * every series starts well inside the range: the ICE spreads FRED keeps three years of, on a 5Y chart, would leave two blank years on the left.
  */
 export function startAtOldestObservation(bounds: DateBounds, series: readonly ResolvedSeries[]): DateBounds {
   if (bounds.start === null || bounds.end === null) return bounds;
@@ -320,10 +311,8 @@ export function startAtOldestObservation(bounds: DateBounds, series: readonly Re
 }
 
 /**
- * A chart of capability series alone (CHOKE's vessel transits) ends at its
- * newest observation, not today: such data is published days late, and an
- * axis running on to today would read as days with nothing in them. The
- * start stays where the range put it, so no empty span opens on the left.
+ * A chart of capability series alone (CHOKE's vessel transits) ends at its newest observation, not
+ * today: such data is published days late, and an axis running on to today would read as days with nothing in them.
  */
 export function endAtNewestObservation(bounds: DateBounds, series: readonly ResolvedSeries[]): DateBounds {
   if (bounds.end === null) return bounds;
@@ -339,18 +328,28 @@ export function endAtNewestObservation(bounds: DateBounds, series: readonly Reso
 }
 
 /**
- * 1D shows the latest trading session of the chart's first market listing,
- * from its open to the newest bar, with the close before it as a reference.
- * Null keeps the rolling day: crypto, FX and venues without known hours.
- * The reference is the quote's previous close when the quote is from the
- * session shown, as the legend's change is; otherwise the last bar of the
- * session before.
+ * A comparison's lines all stop at the last close its legs share: Hong Kong and Paris have Thursday's
+ * bar hours before New York opens, and the legs are then compared to Wednesday's close.
+ */
+export function endAtComparedClose(
+  bounds: DateBounds,
+  comparison: PriceComparison | null,
+  drawn: readonly ResolvedSeries[],
+  followsNewest: boolean,
+): DateBounds {
+  return comparison?.legs && followsNewest ? endAtNewestObservation(bounds, drawn) : bounds;
+}
+
+/**
+ * 1D shows the latest trading session of the chart's first market listing, from its open to the newest
+ * bar, with the close before it as a reference.
  */
 export function latestSessionView(
   primary: ResolvedSeries | undefined,
-  marketSeries: readonly ResolvedSeries[],
+  series: readonly ResolvedSeries[],
   extendedHours: boolean,
   quoteReference: { close: number; time: number } | undefined,
+  now: number,
 ): { bounds: DateBounds; priorClose: number | null } | null {
   if (!primary?.listing) return null;
   const bars = primary.points.flatMap((point) => {
@@ -361,13 +360,20 @@ export function latestSessionView(
   const latest = bars.at(-1)?.time;
   if (latest === undefined) return null;
   const { symbol, exchange } = primary.listing;
+  if (isCurrencyPairListing(symbol, exchange)) {
+    const closedAt = currentFxClosureStart(now);
+    if (closedAt === null || latest > closedAt || series.some((entry) => (entry.points.at(-1)?.date.getTime() ?? -Infinity) > latest)) return null;
+    const start = bars.find((bar) => bar.time >= latest - DAY_MS && bar.time < latest)?.time ?? latest - DAY_MS;
+    return { bounds: { start, end: latest }, priorClose: null };
+  }
   const open = latestSessionStart(symbol, exchange, latest, { extendedHours });
   if (open === null) return null;
   // The axis starts at the session's first bar, which a quiet pre-market can leave well after the open.
   const start = bars.find((bar) => bar.time >= open)?.time ?? open;
   // Another listing on the chart can trade later than the primary one.
   let end = latest;
-  for (const entry of marketSeries) {
+  for (const entry of series) {
+    if (entry.observationKind !== "market") continue;
     const last = entry.points.at(-1)?.date.getTime();
     if (last !== undefined && Number.isFinite(last) && last > end) end = last;
   }

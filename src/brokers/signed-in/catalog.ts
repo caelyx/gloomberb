@@ -1,11 +1,5 @@
-/**
- * The signed-in brokers Gloom Cloud offers, as last seen. Add Broker, the
- * Brokers pane, onboarding and the adapter read it synchronously. It refreshes
- * at startup and when Add Broker or onboarding opens, and the last list is kept
- * in plugin state (which, unlike the desktop view's resource cache, survives a
- * restart everywhere) so the directory still lists them offline. The desktop's
- * Bun half never fetches; it picks up the list the view saved.
- */
+/** The signed-in brokers Gloom Cloud offers, as last seen. */
+import { createListenerSet } from "../../utils/listeners";
 import { logFailure } from "../../utils/log-failure";
 import type { PluginPersistence } from "../../types/plugin";
 import { listSignedInBrokers, type SignedInBroker } from "./client";
@@ -31,7 +25,7 @@ function readBrokers(value: unknown): SignedInBroker[] | null {
   return Array.isArray(value) ? value.filter(isSignedInBroker) : null;
 }
 
-export interface SignedInBrokerCatalog {
+interface SignedInBrokerCatalog {
   attach(persistence: PluginPersistence): void;
   reset(): void;
   get(): SignedInBroker[];
@@ -43,7 +37,7 @@ export interface SignedInBrokerCatalog {
   subscribe(listener: () => void): () => void;
 }
 
-export function createSignedInBrokerCatalog(
+function createSignedInBrokerCatalog(
   load: () => Promise<{ connectors: SignedInBroker[] }>,
   now: () => number = Date.now,
 ): SignedInBrokerCatalog {
@@ -53,11 +47,7 @@ export function createSignedInBrokerCatalog(
   let fetchedAt = 0;
   let checkedAt = 0;
   let inFlight: Promise<void> | null = null;
-  const listeners = new Set<() => void>();
-
-  const notify = () => {
-    for (const listener of listeners) listener();
-  };
+  const listeners = createListenerSet();
 
   // Another process on the same store (the desktop view, for its Bun half)
   // may have saved a newer list, so a known list looks again once a minute.
@@ -105,7 +95,7 @@ export function createSignedInBrokerCatalog(
           if (!next) return;
           brokers = next;
           fetchedAt = now();
-          notify();
+          listeners.notify();
           persistence?.setState(STATE_KEY, { brokers: next, fetchedAt }, { schemaVersion: SCHEMA_VERSION });
         })
         // Offline or Cloud down: the last list stays, and the next open retries.
@@ -115,12 +105,7 @@ export function createSignedInBrokerCatalog(
         });
       return inFlight;
     },
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    subscribe: listeners.subscribe,
   };
   return api;
 }

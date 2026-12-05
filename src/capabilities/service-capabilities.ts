@@ -6,6 +6,8 @@ import type { BrokerOrder } from "../types/trading";
 export const BROKER_CAPABILITY_ID = "broker.core";
 export const NOTES_FILES_CAPABILITY_ID = "notes.files";
 export const AI_RUNNER_CAPABILITY_ID = "ai.runner";
+/** The desktop Bun process's listener for a broker sign-in that comes back to the device. */
+export const BROKER_SIGN_IN_CAPABILITY_ID = "broker.sign-in";
 
 export type BrokerStatusEvent = {
   kind: "status";
@@ -26,15 +28,7 @@ export type BrokerOrderEvent =
 
 export type BrokerRemoteEvent = BrokerStatusEvent | BrokerQuoteEvent | BrokerOrderEvent;
 
-/**
- * What an AI runtime reports while it signs an account in.
- *
- * The runtime itself is a plugin's business: which providers exist, how they
- * authenticate, and what a run costs all change faster than the app releases.
- * The wire shape is the app's, because the desktop view and the Bun process
- * have to agree on it before either of them knows which plugin is on the
- * other end.
- */
+/** What an AI runtime reports while it signs an account in. */
 export type AiAuthProgressEvent =
   | {
       type: "info";
@@ -58,11 +52,7 @@ export type AiAuthProgressEvent =
       message: string;
     };
 
-/**
- * One turn of an agent transcript, carried back so a thread survives a restart.
- * Only the discriminator is fixed here; the runtime that produced it owns the
- * rest and validates it on the way in.
- */
+/** One turn of an agent transcript, carried back so a thread survives a restart. */
 export interface AiRunnerAgentMessage {
   role: string;
   [key: string]: unknown;

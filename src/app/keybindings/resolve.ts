@@ -41,6 +41,7 @@ export interface KeybindingCommand {
 export type KeybindingIssue =
   | { kind: "invalid-chord"; target: string; text: string }
   | { kind: "unknown-action"; actionId: string }
+  | { kind: "unbound-navigation"; actionId: string }
   | { kind: "typing-chord"; target: string; text: string }
   | { kind: "conflict"; chord: KeyChord; targets: string[] };
 
@@ -58,10 +59,7 @@ export type KeybindingMatch =
 export interface ResolveKeybindingsOptions {
   /** Plugin shortcuts to fold into the table, for listing and conflict checks. */
   pluginShortcuts?: Iterable<KeyboardShortcut>;
-  /**
-   * The host the table is for. Actions the host does not have (quit on the
-   * desktop, pop-out in the terminal) then neither match nor conflict.
-   */
+  /** The host the table is for. */
   host?: "terminal" | "desktop";
 }
 
@@ -76,11 +74,7 @@ function pluginShortcutDefaultChord(shortcut: KeyboardShortcut): KeyChord {
   };
 }
 
-/**
- * An override's chords. `null` in the config is a deliberate unbind and gives
- * an empty list; text that does not parse is reported and dropped, and when
- * nothing parses the override is ignored so a typo never silently unbinds.
- */
+/** An override's chords. */
 function parseChordList(
   value: string | string[] | null | undefined,
   target: string,
@@ -193,6 +187,11 @@ export function resolveKeybindings(
     overrides,
     issues,
   ));
+  for (const action of actions) {
+    if (action.def?.category === "Navigation" && action.chords.length === 0) {
+      issues.push({ kind: "unbound-navigation", actionId: action.id });
+    }
+  }
   for (const shortcut of options.pluginShortcuts ?? []) {
     actions.push(resolveAction(
       undefined,
@@ -241,6 +240,8 @@ export function resolveKeybindings(
  */
 export function matchKeybinding(resolved: ResolvedKeybindings, event: KeyChordEventLike): KeybindingMatch | null {
   for (const action of resolved.actions) {
+    // Local controls own navigation; it must never dispatch as a global command.
+    if (action.def?.category === "Navigation") continue;
     for (const chord of action.chords) {
       if (!matchesKeyChord(chord, event)) continue;
       const command = chord.key === "digit"
@@ -306,6 +307,8 @@ export function describeKeybindingIssue(issue: KeybindingIssue): string {
       return `"${issue.text}" is not a key chord (${issue.target}).`;
     case "unknown-action":
       return `"${issue.actionId}" is not a keybinding action.`;
+    case "unbound-navigation":
+      return `No keys bound for ${issue.actionId}. Bind a key or restore the defaults.`;
     case "typing-chord":
       return `"${issue.text}" would fire while typing; command bindings need Ctrl, Cmd, Alt or a function key.`;
     case "conflict":

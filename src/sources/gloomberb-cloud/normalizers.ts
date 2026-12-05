@@ -1,4 +1,5 @@
 import { futuresListingPriceBasis } from "../../utils/futures-generic";
+import { captureScopedEarnings } from "../../utils/statement-scope";
 import type { TimeRange } from "../../time-series/range";
 import { RANGE_HISTORY_RESOLUTION } from "../../time-series/resolution";
 import type {
@@ -27,7 +28,8 @@ import { zonedDateTimeParts, zonedWallClockToUtcMs } from "../../utils/zoned-dat
 import { createProviderMiss } from "../provider-errors";
 import { parseOptionTicker } from "../../utils/options";
 import { reconcileQuoteDayRange } from "../../market-data/quotes/day-range";
-import { redactUnavailableFundamentals } from "../../utils/fundamentals";
+import { withVerifiedIndexClose } from "../../market-data/quotes/freshness";
+import { redactUnavailableFundamentals, withReceiptCapGuarded } from "../../utils/fundamentals";
 import { readWithdrawnObservations } from "../../utils/statement-gaps";
 import { isBankOrInsurerIndustry, withStatementEbitda } from "../../utils/ebitda";
 import { parseListingDelisting } from "../../market-data/quotes/delisting";
@@ -118,7 +120,8 @@ export function mapQuote(
     const price = normalizePriceValueByDivisor(value, divisor);
     return index && price != null && price <= 0 ? undefined : price;
   };
-  return withoutUndefinedFields(reconcileQuoteDayRange({
+  // A stale flag on a close the service could not place (Cboe's early close, a close on a venue it keeps no hours for) is dropped.
+  return withVerifiedIndexClose(withoutUndefinedFields(reconcileQuoteDayRange({
     ...quote,
     retrievedAt: serviceRetrievedAt(quote.retrievedAt),
     delisting: parseListingDelisting(quote.delisting),
@@ -128,11 +131,13 @@ export function mapQuote(
     priceVenue: typeof quote.priceVenue === "string" && /^[A-Za-z][A-Za-z0-9 .-]{0,23}$/.test(quote.priceVenue) ? quote.priceVenue : undefined,
     priceBasis,
     priceObservation,
+    futuresPriceKind: quote.futuresPriceKind === "settlement" || quote.futuresPriceKind === "last-trade" ? quote.futuresPriceKind : undefined,
     currency: currency || quote.currency,
     price: normalizePriceValueByDivisor(quote.price, divisor) ?? quote.price,
     change,
     changePercent,
     previousClose: impossibleClose ? undefined : normalizePriceValueByDivisor(quote.previousClose, divisor),
+    previousCloseSource: !impossibleClose && quote.previousCloseSource === "history" ? "history" : undefined,
     // A split in the quote's session: its previous close is on the new basis already.
     sessionSplit: impossibleClose ? undefined : readSessionSplit(quote.sessionSplit, divisor),
     regularClose: normalizePriceValueByDivisor(quote.regularClose, divisor),
@@ -150,11 +155,17 @@ export function mapQuote(
     rangeWidened: quote.rangeWidened === true ? true : undefined,
     // No live quote: the close of the latest daily bar of this session.
     dailyClose: readDailyClose(quote.dailyClose),
+    // Nothing traded: the price is the venue's nominal close of this session.
+    nominalPrice: readNominalPrice(quote.nominalPrice),
     bid: normalizePriceValueByDivisor(quote.bid, divisor),
     ask: normalizePriceValueByDivisor(quote.ask, divisor),
+    // The book's own stamp, only beside a book: never borrowed from the trade.
+    bidAskTime: (quote.bid != null || quote.ask != null) && typeof quote.bidAskTime === "number"
+      && Number.isFinite(quote.bidAskTime) && quote.bidAskTime > 0 ? quote.bidAskTime : undefined,
     open: sessionPrice(quote.open),
     high: sessionPrice(quote.high),
     low: sessionPrice(quote.low),
+    dayRangeBasis: quote.dayRangeBasis === "daily-bar" ? "daily-bar" : undefined,
     mark: normalizePriceValueByDivisor(quote.mark, divisor),
     lastTradePrice: normalizePriceValueByDivisor(quote.lastTradePrice, divisor),
     preMarketPrice: normalizePriceValueByDivisor(quote.preMarketPrice, divisor),
@@ -171,7 +182,6 @@ export function mapQuote(
       divisor,
     ),
     extendedSessionPrint: typeof quote.extendedSessionPrint === "boolean" ? quote.extendedSessionPrint : undefined,
-    // A coin's move over 24 hours, or none, when its previous close is undatable.
     changeBasis: quote.changeBasis === "24h" || quote.changeBasis === "none" ? quote.changeBasis : undefined,
     overnightPrice: normalizePriceValueByDivisor(quote.overnightPrice, divisor),
     overnightChange: normalizePriceValueByDivisor(quote.overnightChange, divisor),
@@ -210,13 +220,26 @@ export function mapQuote(
           },
         }
       : quote.provenance,
-  }));
+  })));
 }
 
 /** A daily close's session, an exchange-local `YYYY-MM-DD`; anything else is no daily close. */
 function readDailyClose(value: unknown): Quote["dailyClose"] {
   const session = value && typeof value === "object" ? (value as { session?: unknown }).session : undefined;
   return typeof session === "string" && /^\d{4}-\d{2}-\d{2}$/.test(session) ? { session } : undefined;
+}
+
+/**
+ * A nominal price's session and the last session traded in, exchange-local
+ * `YYYY-MM-DD` dates (`lastTraded` null when the bars reach back to none);
+ * anything else is no nominal price.
+ */
+function readNominalPrice(value: unknown): Quote["nominalPrice"] {
+  if (!value || typeof value !== "object") return undefined;
+  const { session, lastTraded } = value as { session?: unknown; lastTraded?: unknown };
+  const day = (text: unknown): text is string => typeof text === "string" && /^\d{4}-\d{2}-\d{2}$/.test(text);
+  if (!day(session) || !(lastTraded === null || day(lastTraded))) return undefined;
+  return { session, lastTraded };
 }
 
 /**
@@ -293,12 +316,16 @@ export function mapPricePoint(
   exchange = "",
   coin = false,
 ): PricePoint {
+  const asOf = typeof point.priceAsOf === "string" ? Date.parse(point.priceAsOf) : NaN;
   return {
     date: parseCloudPricePointDate(point.date, exchange),
     open: normalizePriceValueByDivisor(point.open, divisor),
     high: normalizePriceValueByDivisor(point.high, divisor),
     low: normalizePriceValueByDivisor(point.low, divisor),
     close: normalizePriceValueByDivisor(point.close, divisor) ?? point.close,
+    ...(Number.isFinite(asOf) && typeof point.priceVenue === "string" && /^[A-Za-z][A-Za-z0-9 .-]{0,23}$/.test(point.priceVenue)
+      ? { priceVenue: point.priceVenue, priceAsOf: new Date(asOf).toISOString() } : {}),
+    ...(Number.isFinite(point.priceDelayMinutes) && point.priceDelayMinutes! > 0 ? { priceDelayMinutes: point.priceDelayMinutes } : {}),
     volume: coin && point.volume === 0 ? undefined : point.volume,
     ...(venueVolume(point.venueVolume) ?? {}),
     ...(volumeBasis(point.volumeBasis) ?? {}),
@@ -336,6 +363,11 @@ function mapCloudFundamentals(fundamentals: Fundamentals | undefined): Fundament
     if (raw === undefined || (typeof raw === "number" && Number.isFinite(raw))) continue;
     if (result === value) result = { ...value };
     delete result[field];
+  }
+  // The rate's basis goes with the rate, and only the one basis is read.
+  if (result.dividendRateBasis !== undefined && (result.dividendRate === undefined || result.dividendRateBasis !== "uneven-regular-payments")) {
+    if (result === value) result = { ...value };
+    delete result.dividendRateBasis;
   }
   return result;
 }
@@ -375,7 +407,7 @@ export function mapCloudFinancials(
   const exchange = rawQuote?.listingExchangeName ?? rawQuote?.exchangeName ?? "";
   const coin = isRoundTheClockCoin(rawQuote?.symbol, exchange);
   const derive = !isBankOrInsurerIndustry(financials.profile?.industry);
-  return {
+  return withReceiptCapGuarded(captureScopedEarnings({
     quote,
     quoteMetadata: financials.quoteMetadata,
     quoteContributions: financials.quoteContributions,
@@ -384,8 +416,13 @@ export function mapCloudFinancials(
     fundamentals: mapCloudFundamentals(financials.fundamentals),
     financialCurrency: financials.financialCurrency,
     statementHistory: financials.statementHistory,
+    ...(financials.filedStatementsPending === true ? { filedStatementsPending: true as const } : {}),
+    ...(financials.statementScope ? { statementScope: financials.statementScope } : {}),
+    ...(financials.statementReview ? { statementReview: financials.statementReview } : {}),
     annualStatements: (financials.annualStatements ?? []).map((row) => mapCloudStatement(row, derive)),
     quarterlyStatements: (financials.quarterlyStatements ?? []).map((row) => mapCloudStatement(row, derive)),
+    ...(financials.statementFilings !== undefined ? { periodFilings: financials.statementFilings } : {}),
+    ...(financials.taiwanExchangeStatements?.length ? { taiwanExchangeStatements: financials.taiwanExchangeStatements } : {}),
     ...(financials.trailingStatement
       ? { trailingStatement: { ...mapCloudStatement(financials.trailingStatement, derive), trailing: financials.trailingStatement.trailing } }
       : {}),
@@ -395,7 +432,7 @@ export function mapCloudFinancials(
         : mapPricePoint(point as unknown as CloudPricePointPayload, divisor, exchange, coin),
     ),
     ...(financials.epsEstimates ? { epsEstimates: financials.epsEstimates } : {}),
-  };
+  }));
 }
 
 /**

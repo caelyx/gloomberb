@@ -12,11 +12,7 @@ import { useOptionalDialog } from "../../ui/dialog";
 import { useAppSelector } from "../../state/app/context";
 import type { LayoutRequirement } from "../../layout-marketplace/cloud";
 
-/**
- * What a pane from a plugin you do not have needs to be installable: the
- * `requires` list that came with the team layout. Kept per app so pane
- * placeholders can find it without threading it through the layout.
- */
+/** What a pane from a plugin you do not have needs to be installable: the `requires` list that came with the team layout. */
 const layoutRequirements = new Map<string, LayoutRequirement[]>();
 
 export function rememberLayoutRequirements(layoutId: string, requires: LayoutRequirement[]): void {
@@ -42,7 +38,7 @@ function requirementFor(paneId: string, layoutIds: readonly string[]): LayoutReq
  * plugin behind a dashed id; without one the id is cut at the colon, or shown
  * whole when it has none.
  */
-export function describeMissingPane({ paneType, requirement, fromTeam, canInstall, runsPlugins }: {
+function describeMissingPane({ paneType, requirement, fromTeam, canInstall, runsPlugins }: {
   paneType: string;
   requirement: LayoutRequirement | null;
   /** The pane arrived with a published team layout. */

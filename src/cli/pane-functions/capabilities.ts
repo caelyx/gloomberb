@@ -1,12 +1,15 @@
+import { matchOptionChoice, optionChoiceNames } from "../../utils/option-choice";
 import type {
   HeadlessPaneArgumentDef,
   HeadlessPaneDefinition,
   HeadlessPaneOptionDef,
   HeadlessPaneReference,
   PaneDef,
+  PaneSettingsContext,
   PaneTemplateDef,
 } from "../../types/plugin";
 import { spreadsheetOptionHint } from "../spreadsheet-hint";
+import { suggestCliOption } from "../help";
 
 export type PaneFunctionReadiness = "ready" | "partial" | "live-dom" | "unsupported";
 type PaneFunctionScreenshotReadiness = PaneFunctionReadiness;
@@ -35,6 +38,11 @@ export interface PaneFunctionCapability {
   options: PaneFunctionOptionDef[];
   /** A rendered view that refuses any option it does not declare (PaneDef.reportOptionsOnly), as a headless report does. */
   strictOptions?: boolean;
+  /**
+   * A rendered view's own settings, by key (its settings dialog's fields): `fn` takes one of them as a
+   * flag beside the declared options, and refuses any other flag rather than set a setting no pane reads.
+   */
+  settingKeys?: string[];
 }
 
 const NON_DATA_PANE_IDS = new Set([
@@ -77,8 +85,30 @@ function fallbackCapability(
       ? RENDERED_VIEW_LIMITATION
       : "This pane is an interactive surface and does not expose a data report."],
     options: [...(pane.reportOptions ?? [])],
-    ...pane.reportOptionsOnly ? { strictOptions: true } : {},
+    ...pane.reportOptionsOnly ? { strictOptions: true } : { settingKeys: paneSettingKeys(pane) },
   };
+}
+
+/** The keys of a pane's settings dialog. */
+function paneSettingKeys(pane: Pick<PaneDef, "settings">): string[] {
+  const { settings } = pane;
+  if (!settings) return [];
+  if (typeof settings !== "function") return settings.fields.map(({ key }) => key);
+  try {
+    return settings({ settings: {}, paneState: {}, activeTicker: null, activeCollectionId: null } as unknown as PaneSettingsContext)
+      ?.fields.map(({ key }) => key) ?? [];
+  } catch {
+    // Intentional ignore: a settings dialog that needs the running app names no flags fn can take.
+    return [];
+  }
+}
+
+/**
+ * Pane state any rendered view opens with, typed as `--state.<key> value`
+ * (or `--state key=value`): the raw form of what a pane keeps, named as such.
+ */
+function isRawPaneStateKey(key: string): boolean {
+  return key === "state" || key.startsWith("state.");
 }
 
 export function isDataPaneForDomFallback(pane: Pick<PaneDef, "id">): boolean {
@@ -104,6 +134,12 @@ export function optionChoices(option: PaneFunctionOptionDef): string[] {
   return option.values?.map(({ value }) => String(value)) ?? [];
 }
 
+export function optionValueAliasNote(option: PaneFunctionOptionDef): string | undefined {
+  if (!option.showValueAliases) return undefined;
+  const aliases = option.values?.flatMap(({ value, aliases }) => aliases?.length ? [`${value} (${aliases.join(", ")})`] : []);
+  return aliases?.length ? `Aliases: ${aliases.join("; ")}.` : undefined;
+}
+
 /** `--commodity <oil|gas>`: an option as the catalog and errors write it, its choices inline when they are short. */
 export function optionFlags(option: PaneFunctionOptionDef): string {
   const choices = optionChoices(option).join("|");
@@ -113,10 +149,8 @@ export function optionFlags(option: PaneFunctionOptionDef): string {
 
 /** The option values a typed word is, by value or alias: `gas` is JODI's `--commodity gas`. */
 function optionValueOf(options: readonly PaneFunctionOptionDef[], typed: string): string | null {
-  const token = optionToken(typed);
   for (const option of options) {
-    const value = option.values?.find((candidate) => optionToken(candidate.value) === token
-      || candidate.aliases?.some((alias) => optionToken(alias) === token));
+    const value = matchOptionChoice(option.values ?? [], typed);
     if (value) return `${optionFlag(option.key)} ${value.value}`;
   }
   return null;
@@ -216,6 +250,49 @@ export function takesNoArgument({ kind, placeholder }: PaneFunctionArgument): bo
   return !placeholder && (!kind || kind === "none");
 }
 
+/** `gloom catalog tsa`, the query quoted when it has spaces. */
+function catalogCommand(rawArg: string): string {
+  const arg = rawArg.trim();
+  return ["gloom catalog", arg && /\s/.test(arg) ? JSON.stringify(arg) : arg].filter(Boolean).join(" ");
+}
+
+/** `gloom shot CAT santander`, the argument quoted when it has spaces. */
+function shotCommand(token: string, rawArg: string): string {
+  const arg = rawArg.trim();
+  return ["gloom shot", token, arg && /\s/.test(arg) ? JSON.stringify(arg) : arg].filter(Boolean).join(" ");
+}
+
+/**
+ * What a function with no report says instead, and the command that does what
+ * it can from the terminal: the catalog's search for CAT, the command guide
+ * for HELP, a picture for a pane `shot` draws. `fn CAT` says it, and so does a
+ * bare `cat`, which points there rather than at a `gloom fn CAT` that has
+ * nothing to run. Null for a function with a report.
+ */
+export function noReportPointer(
+  paneId: string,
+  capability: Pick<PaneFunctionCapability, "reportReadiness" | "screenshotReadiness">,
+  token: string,
+  rawArg: string,
+): { message: string; command: string | null } | null {
+  if (capability.reportReadiness !== "unsupported") return null;
+  // HELP is what a newcomer tries first: send them to the command guide and the function list.
+  if (paneId === "help") {
+    return { message: "HELP is an in-app pane, so it has no report. For the commands run `gloom help`; for the functions run `gloom catalog`.", command: "gloom help" };
+  }
+  // The data catalog's search is `gloom catalog`'s, which lists the functions and series a word finds and what it cannot.
+  if (paneId === "data-catalog") {
+    const command = catalogCommand(rawArg);
+    return { message: `${token} is the in-app data catalog, so it has no report. Search it from the terminal with \`${command}\`.`, command };
+  }
+  // A pane `shot` can draw is still one command away.
+  if (capability.screenshotReadiness !== "unsupported") {
+    const command = shotCommand(token, rawArg);
+    return { message: `${token} is an interactive pane with no data report; run \`${command}\` to see it.`, command };
+  }
+  return { message: `${token} is an interactive pane and does not expose a data report.`, command: null };
+}
+
 export function getPaneFunctionCapability(
   template: PaneTemplateDef | undefined,
   pane: PaneDef,
@@ -255,15 +332,12 @@ export function capabilityHasOption(capability: PaneFunctionCapability, key: str
 }
 
 function normalizeEnumValue(option: PaneFunctionOptionDef, rawValue: string, argument: string | null): string {
-  const token = optionToken(rawValue);
-  const match = option.values?.find((candidate) => (
-    optionToken(candidate.value) === token
-    || candidate.aliases?.some((alias) => optionToken(alias) === token)
-  ));
+  const match = matchOptionChoice(option.values ?? [], rawValue);
   if (match) return match.value;
   const hint = option.invalidValueHint?.(rawValue, argument);
   throw new Error(
-    `Invalid ${optionFlag(option.key)} value "${rawValue}".${hint ? ` ${hint}` : ""} Use one of: ${option.values?.map(({ value }) => value).join(", ") ?? ""}.`,
+    [`Invalid ${optionFlag(option.key)} value "${rawValue}".`, hint, `Use one of: ${optionChoiceNames(option.values ?? [])}.`,
+      optionValueAliasNote(option)].filter(Boolean).join(" "),
   );
 }
 
@@ -303,6 +377,28 @@ function typedFunctionArgs(argument: string | null | undefined, options: Record<
   ];
 }
 
+/**
+ * Why a function refuses a flag: the option it is closest to, when one is a
+ * slip away (`--expirtion` for `--expiration`), then the options it takes,
+ * and for a function drawn from its pane (`paneState`) how to set the state
+ * that pane keeps.
+ */
+function unsupportedOptionMessage(capability: PaneFunctionCapability, rawKey: string, code: string, hint: string | null, paneState = false): string {
+  const flag = optionFlag(rawKey);
+  const supported = capability.options.map(({ key }) => optionFlag(key));
+  // An alias is a name the option answers to, so a slip from it names the option.
+  const named = new Map(capability.options.flatMap((option) => [option.key, ...option.aliases ?? []]
+    .map((name) => [optionFlag(name), optionFlag(option.key)] as const)));
+  const near = suggestCliOption(flag, named.keys());
+  return [
+    `${code} does not support ${flag}.`,
+    near ? `Did you mean ${named.get(near)}?` : null,
+    supported.length ? `Supported options: ${supported.join(", ")}.` : "It has no options.",
+    paneState ? "Pane state can be set with --state.<key> value." : null,
+    hint,
+  ].filter(Boolean).join(" ");
+}
+
 export function normalizeCapabilityOptions(
   capability: PaneFunctionCapability,
   options: Record<string, string | true>,
@@ -310,36 +406,56 @@ export function normalizeCapabilityOptions(
    * `code` is what the user types for the function (`CDX`), which an error names; the capability id stands in when
    * there is none. `argument` is what the function was given (`RMS.AX`), which an option's pointer names.
    */
-  settings: { strict?: boolean; code?: string; argument?: string | null } = {},
+  settings: {
+    strict?: boolean;
+    code?: string;
+    argument?: string | null;
+    /**
+     * `fn`: a rendered view takes its declared options, its own settings and
+     * raw pane state, and refuses any other flag as a report refuses one,
+     * instead of setting a pane setting nothing reads.
+     */
+    strictRendered?: boolean;
+  } = {},
 ): NormalizedPaneFunctionOptions {
-  if (!capability.botSafe && !capability.strictOptions) {
+  if (!capability.botSafe && !capability.strictOptions && !settings.strictRendered) {
     // A rendered view takes any pane setting; the options it declares are checked.
     return Object.fromEntries(Object.entries(options).map(([key, value]) => {
       const option = findCapabilityOption(capability, key);
       return option ? [option.key, normalizeOptionValue(option, value, settings.argument)] : [key, value];
     }));
   }
+  const rendered = !capability.botSafe && !capability.strictOptions;
 
   const normalized: Record<string, string | number | boolean> = {};
-  for (const option of capability.options) {
+  // A rendered view's options have no defaults to report: its pane opens on its own.
+  for (const option of rendered ? [] : capability.options) {
     if (option.defaultValue !== undefined) normalized[option.key] = option.defaultValue;
   }
   // Each option typed, by its key, as the user wrote it (`--window` for RETURN's --range).
   const typed = new Map<string, string>();
   for (const [rawKey, rawValue] of Object.entries(options)) {
     const option = findCapabilityOption(capability, rawKey);
-    if (option) typed.set(option.key, rawKey);
+    if (option) {
+      // An alias typed beside the option's own name (`--expiry` and `--expiration`) is one option given twice.
+      const earlier = typed.get(option.key);
+      if (earlier !== undefined) {
+        const own = optionToken(option.key);
+        const alias = [earlier, rawKey].find((key) => optionToken(key) !== own);
+        throw new Error([earlier, rawKey].every((key) => optionToken(key) !== own)
+          ? `${optionFlag(earlier)} and ${optionFlag(rawKey)} are both ${optionFlag(option.key)}; give one of them.`
+          : `${optionFlag(alias ?? rawKey)} is ${optionFlag(option.key)}; give one of them.`);
+      }
+      typed.set(option.key, rawKey);
+    }
     if (!option) {
-      if (settings.strict === false) {
+      const kept = rendered ? isRawPaneStateKey(rawKey) || capability.settingKeys?.includes(rawKey) === true : settings.strict === false;
+      if (kept) {
         normalized[rawKey] = rawValue;
         continue;
       }
-      const supported = capability.options.map(({ key }) => optionFlag(key)).join(", ");
-      throw new Error(
-        [`${settings.code ?? capability.id} does not support ${optionFlag(rawKey)}.${supported ? ` Supported options: ${supported}.` : " It has no options."}`,
-          spreadsheetOptionHint(optionFlag(rawKey), `fn ${settings.code ?? capability.id}`, typedFunctionArgs(settings.argument, options))]
-          .filter(Boolean).join(" "),
-      );
+      throw new Error(unsupportedOptionMessage(capability, rawKey, settings.code ?? capability.id,
+        spreadsheetOptionHint(optionFlag(rawKey), `fn ${settings.code ?? capability.id}`, typedFunctionArgs(settings.argument, options)), rendered));
     }
     normalized[option.key] = normalizeOptionValue(option, rawValue, settings.argument);
   }

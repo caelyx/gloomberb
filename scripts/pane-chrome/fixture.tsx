@@ -35,9 +35,8 @@
  * for the layout checks; see layout-fixture.tsx), `des` (DES's overview
  * over an invented company, see DesPane), `header` (the app's top bar in
  * each update state, see header-fixture.tsx; `&host=browser` draws it as the
- * web app does), `tab-sweep` (what the layout sweep's tab visits are checked
- * against, tab-sweep-fixture.tsx), `badge-ink` (the chips badge-ink.ts
- * measures, badge-ink-fixture.tsx), `query-bar` (one query bar per row in
+ * web app does), `tab-sweep` (tab visit checks, tab-sweep-fixture.tsx),
+ * `query-bar` (one query bar per row in
  * the shapes the panes give it, see query-bar-fixture.tsx), or `kit` (the kit page: every design-system family in every
  * state, see kit-fixture.tsx; `&family=<id>` shows one, `&theme=paper` and
  * `&font=` as everywhere). `&titlebar=1` leaves the top bar's room above the
@@ -46,10 +45,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ThemePicker, type ThemePickerHandle } from "../../src/components/command-bar/theme-picker";
 import { useCommandBarThemePreview } from "../../src/components/command-bar/theme-preview";
-import { OverviewTab } from "../../src/plugins/builtin/ticker-detail/overview-tab";
+import { OverviewTab } from "../../src/plugins/builtin/equities/ticker-detail/overview-tab";
 import { createTestTicker } from "../../src/test-support/ticker";
 import { createTestFinancials, createTestQuote } from "../../src/test-support/data-provider";
-import { useAppDispatch, useAppSelector } from "../../src/state/app/context";
+import { useAppDispatch, useAppSelector, useAppStateRef } from "../../src/state/app/context";
 import { getThemeIds } from "../../src/theme/themes";
 import { matchThemeOptions } from "../../src/components/command-bar/theme-picker";
 import { Surface3DChart } from "../../src/components/chart/surface3d/chart";
@@ -59,6 +58,7 @@ import { createRoot } from "react-dom/client";
 import { CompositeChart } from "../../src/components/chart/composite";
 import { StaticChartSurface } from "../../src/components/chart/static/chart-surface";
 import { DataTableView } from "../../src/components/data-table/view";
+import { TableColumnFitContext } from "../../src/components/ui/data-table/column-fit";
 import { ChartTableHeader } from "../../src/components/chart-table/header";
 import { QueryBar } from "../../src/components/ui/query-bar";
 import { ColumnGrid } from "../../src/components/ui/column-grid";
@@ -76,7 +76,7 @@ import { TITLEBAR_OVERLAY_HEIGHT_PX } from "../../src/components/layout/titlebar
 import { Header } from "../../src/components/layout/header";
 import { StatusBar } from "../../src/components/layout/status-bar";
 import type { NewsArticle } from "../../src/news/types";
-import { NewsArticleStackView, type NewsSortPreference } from "../../src/plugins/builtin/news/wire/news/table";
+import { NewsArticleStackView, type NewsSortPreference } from "../../src/plugins/builtin/markets/news/wire/news/table";
 import type { PluginRegistry } from "../../src/plugins/registry";
 import { DomHostProviders } from "../../src/renderers/dom/dom-host-providers";
 import { createWebUiHost, webRendererHost } from "../../src/renderers/electrobun/view/ui-host";
@@ -88,11 +88,16 @@ import type { DesktopWindowBridge } from "../../src/types/desktop-window";
 import type { PaneProps } from "../../src/types/plugin";
 import type { RendererHost } from "../../src/ui/host";
 import { AsciiText, Box, Text, useUiCapabilities } from "../../src/ui";
-import { FearGreedPane } from "../../src/plugins/builtin/fear-greed/pane";
-import { loadFearGreed } from "../../src/plugins/builtin/fear-greed/cache";
-import type { FearGreedData } from "../../src/plugins/builtin/fear-greed/data";
+import { FearGreedPane } from "../../src/plugins/builtin/markets/fear-greed/pane";
+import { loadFearGreed } from "../../src/plugins/builtin/markets/fear-greed/cache";
+import type { FearGreedData } from "../../src/plugins/builtin/markets/fear-greed/data";
 import { PriceSparkline } from "../../src/components/price-sparkline/view";
 import { registerAskGloomPaneHandler } from "../../src/ask-gloom/pane-request";
+import { bindFullViewHost } from "../../src/full-views/registry";
+import { openAskFullView, registerAskFullView } from "../../src/plugins/builtin/cloud/askg/full-view";
+import { askGloomQuestion, requestASKGProfileEdit } from "../../src/plugins/builtin/cloud/askg/pending-question";
+import { setCurrentPluginTarget } from "../../src/plugins/current-target";
+import type { CommandDef, GloomPluginContext } from "../../src/types/plugin";
 import { PANE_HEADER_ASK_MIN_WIDTH } from "../../src/components/layout/pane/header";
 import { ChatFixturePane, chatLayout } from "./chat-fixture";
 import { AxisFixturePane } from "./axis-fixture";
@@ -104,17 +109,16 @@ import { browserUiHost } from "../../src/renderers/browser/ui-host";
 import { LAYOUT_PANES, installLayoutFetches, layoutLayout } from "./layout-fixture";
 import { KitPage } from "./kit-fixture";
 import { TabSweepFixture } from "./tab-sweep-fixture";
-import { BadgeInkFixture } from "./badge-ink-fixture";
 // A namespace import: the frame budget builds this file against the base branch's
 // sources too, which may not have every capture yet.
 import * as domScreenshot from "../../src/utils/dom-screenshot";
-import { ChartComposerPane } from "../../src/plugins/builtin/chart-composer/pane";
-import { IvHistoryChart } from "../../src/plugins/builtin/iv-history/charts";
-import type { IvHistoryModel } from "../../src/plugins/builtin/iv-history/model";
+import { ChartComposerPane } from "../../src/plugins/builtin/equities/chart-composer/pane";
+import { IvHistoryChart } from "../../src/plugins/builtin/derivatives/iv-history/charts";
+import type { IvHistoryModel } from "../../src/plugins/builtin/derivatives/iv-history/model";
 import { scalarLine, SeriesDetailChart } from "../../src/plugins/builtin/shared/series-detail-chart";
-import { buildComparisonChartPreset, buildPriceChartPreset } from "../../src/plugins/builtin/chart-composer/presets";
-import { appendChartSeries } from "../../src/plugins/builtin/chart-composer/chart-spec-edit";
-import { setBuiltinStudies } from "../../src/plugins/builtin/chart-composer/studies";
+import { buildComparisonChartPreset, buildPriceChartPreset } from "../../src/plugins/builtin/equities/chart-composer/presets";
+import { appendChartSeries } from "../../src/plugins/builtin/equities/chart-composer/chart-spec-edit";
+import { setBuiltinStudies } from "../../src/plugins/builtin/equities/chart-composer/studies";
 import { PluginRenderProvider } from "../../src/plugins/runtime";
 import { createTestPluginRuntime } from "../../src/test-support/plugin-runtime";
 import type { ChartSpec } from "../../src/time-series/types";
@@ -248,6 +252,57 @@ function TablePane({ paneId, focused }: PaneProps) {
         return { text: column.id === "c0" ? `T${row}` : value.toFixed(2) };
       }}
     />
+  );
+}
+
+const SPILL_COLUMNS = [
+  { id: "symbol", label: "SYMBOL", width: 8, align: "left" as const },
+  ...["OPEN", "HIGH", "LOW", "PREV", "BID", "ASK"].map((label) => ({ id: label.toLowerCase(), label, width: 10, align: "right" as const })),
+  { id: "name", label: "NAME", width: 18, align: "left" as const },
+  { id: "last", label: "LAST", width: 10, align: "right" as const },
+  { id: "volume", label: "VOLUME", width: 12, align: "right" as const },
+];
+interface SpillRow { symbol: string; name: string; last: string }
+const SPILL_ROWS: SpillRow[] = [
+  { symbol: "NWB", name: "Northwind Biologics Inc", last: "—" },
+  { symbol: "LMN", name: "Lumen Instrument Works", last: "1,098.53" },
+  { symbol: "HRB", name: "Harbor Light Utilities", last: "—" },
+  { symbol: "QTZ", name: "Quartz Ridge Mining", last: "12.40" },
+  // More rows than the body holds, so it scrolls down too.
+  ...Array.from({ length: 60 }, (_, index) => ({ symbol: `S${index + 1}`, name: `Series ${index + 1}`, last: (20 + index * 1.5).toFixed(2) })),
+];
+
+/**
+ * A table drawn at its set widths, every column, scrolling sideways (as `shot
+ * --every-column` draws one), unfrozen, with long names before a LAST that is
+ * blank on some rows: the spill checks scroll the edge across LAST. With
+ * `clip=1` it does not scroll and keeps its set widths
+ * (`showHorizontalScrollbar={false}`, `fillAvailableWidth={false}`), so a body
+ * narrower than the table cuts it at its right edge; those checks resize it.
+ */
+function SpillTablePane({ focused }: PaneProps) {
+  const clipped = params.get("clip") === "1";
+  return (
+    <TableColumnFitContext.Provider value={false}>
+      <DataTableView<SpillRow>
+        focused={focused}
+        selection={{ kind: "none" }}
+        columns={SPILL_COLUMNS}
+        items={SPILL_ROWS}
+        freezeFirstColumn={false}
+        showHorizontalScrollbar={!clipped}
+        fillAvailableWidth={!clipped}
+        sortColumnId={null}
+        sortDirection="asc"
+        getItemKey={(row) => row.symbol}
+        emptyStateTitle="No rows"
+        renderCell={(row, column, index) => {
+          if (column.id === "symbol" || column.id === "name" || column.id === "last") return { text: row[column.id] };
+          const at = SPILL_COLUMNS.findIndex((each) => each.id === column.id);
+          return { text: (((index + 3) * 7919 + at * 104729) % 99991 / 100).toFixed(2) };
+        }}
+      />
+    </TableColumnFitContext.Provider>
   );
 }
 
@@ -471,8 +526,11 @@ const BOARD_CURSOR = CHART_SERIES[0]!.points.at(-1)!.date;
 /**
  * A board as the chart-table kit lays it out (inventories, money markets):
  * the pane's tabs, a query bar, the kit's chart band and a table under it.
+ * Its first column takes the cells the others leave, as historical prices
+ * and insider trades size their columns from the pane's width.
  */
 function ChartBoardPane({ paneId, focused, width, height }: PaneProps) {
+  const columns = useMemo(() => TABLE_COLUMNS.map((column, index) => (index === 0 ? { ...column, width: Math.max(10, width - 56) } : column)), [width]);
   const [tab, setTab] = useState("one");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const { strip, rows: tabRows } = usePaneTabs({ tabs: BOARD_TABS, activeValue: tab, onSelect: setTab, focused, dense: true });
@@ -489,13 +547,13 @@ function ChartBoardPane({ paneId, focused, width, height }: PaneProps) {
             width={width}
             height={bodyHeight}
             tableRows={BOARD_ROWS.length}
-            tableColumns={TABLE_COLUMNS}
+            tableColumns={columns}
             query={<QueryBar width={width} meta="Invented closes" />}
             chart={{ series: CHART_SERIES, minRows: 8, cursorDate: BOARD_CURSOR }}
           />
         )}
         selection={{ kind: "id", selectedId, getId: String, onChange: setSelectedId }}
-        columns={TABLE_COLUMNS}
+        columns={columns}
         items={BOARD_ROWS}
         sortColumnId={null}
         sortDirection="asc"
@@ -1193,6 +1251,7 @@ const PANES = {
   research: { name: "AAPL", component: ResearchPane },
   broken: { name: "Broken", component: BrokenPane },
   table: { name: "Table", component: TablePane },
+  spill: { name: "Spill", component: SpillTablePane },
   "fear-greed": { name: "Fear & Greed", component: FearGreedPane },
   charts: { name: "Charts", component: ChartsPane },
   news: { name: "Top News", component: NewsPane },
@@ -1488,6 +1547,62 @@ function ChatNavigationShortcuts() {
     focusedTickerSymbol: null, refreshTicker() {}, restartToApplyUpdate() {}, startUpdate() {} });
   return null;
 }
+/**
+ * Ask as a full view over the layout (`scenario=layout&fullView=open`, or
+ * `=off` to start on the layout with the tab still to turn on): the window
+ * binds the host as the app does and offers the tab as the Gloom Cloud
+ * plugin does, with the status bar under the shell for the tab.
+ * `window.__askTab` runs the commands that turn it on and off.
+ */
+const fullViewFixture = scenario === "layout" ? params.get("fullView") : null;
+declare global {
+  interface Window {
+    __askTab?: { run(commandId: string): void; offered(commandId: string): boolean; ask(question: string): boolean; about(): boolean };
+  }
+}
+function FullViewFixtureHost() {
+  const dispatch = useAppDispatch();
+  const stateRef = useAppStateRef();
+  useEffect(() => {
+    // The tab is the desktop app's.
+    setCurrentPluginTarget("desktop");
+    const unbind = bindFullViewHost({ getConfig: () => stateRef.current.config, open: (id) => dispatch({ type: "OPEN_FULL_VIEW", id }) });
+    const commands = new Map<string, CommandDef>();
+    const unregister = registerAskFullView({
+      registerCommand: (command: CommandDef) => { commands.set(command.id, command); },
+      getConfig: () => stateRef.current.config,
+      configState: {
+        // The app saves the profile before it answers, by which time the setting is in its state.
+        set: async (key: string, value: unknown) => {
+          const config = stateRef.current.config;
+          dispatch({ type: "SET_CONFIG", config: { ...config, pluginConfig: { ...config.pluginConfig, "gloomberb-cloud": { ...config.pluginConfig["gloomberb-cloud"], [key]: value } } } });
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        },
+      },
+    } as unknown as GloomPluginContext, "askg");
+    window.__askTab = {
+      run: (id) => { void commands.get(id)?.execute(); },
+      offered: (id) => commands.get(id)?.hidden?.() !== true,
+      // A question from the command bar, as the Ask Gloom function hands it over.
+      ask: (question) => {
+        askGloomQuestion(question);
+        return openAskFullView();
+      },
+      // The command that edits what Gloom knows about the person, as the plugin runs it.
+      about: () => {
+        requestASKGProfileEdit();
+        return openAskFullView();
+      },
+    };
+    if (fullViewFixture === "open") window.__askTab.run("askg-full-view-on");
+    return () => {
+      unregister();
+      unbind();
+    };
+  }, [dispatch, stateRef]);
+  return null;
+}
+
 const detachedBridge: DesktopWindowBridge & { kind: "detached"; paneId: string } = {
   kind: "detached",
   paneId: scenario === "theme-detached" ? "chart:theme" : scenario === "chat" ? "chat:a" : "tabs:a",
@@ -1568,7 +1683,12 @@ createRoot(root).render(
         : scenario === "kit" ? <KitPage family={params.get("family")} />
         : scenario === "query-bar" ? <QueryBarFixture />
         : scenario === "tab-sweep" ? <TabSweepFixture />
-        : scenario === "badge-ink" ? <BadgeInkFixture />
+        : fullViewFixture ? <Box flexDirection="column" width="100%" height="100%">
+          <FullViewFixtureHost />
+          <ChatNavigationShortcuts />
+          <Shell pluginRegistry={paneRegistry} />
+          <StatusBar />
+        </Box>
         : scenario === "theme" || params.get("layoutReturn") === "1" ? <Box flexDirection="column" width="100%" height="100%">
           {scenario === "theme" && <Box data-theme-chrome="header"><Header /></Box>}
           <Shell pluginRegistry={paneRegistry} />

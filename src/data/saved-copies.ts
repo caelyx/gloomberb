@@ -1,22 +1,4 @@
-/**
- * Answers given from a copy saved earlier because refreshing it failed:
- * offline, a hung or refused proxy, a service error.
- *
- * A CLI command answers once, so the line it ends with says "couldn't
- * refresh; saved copy from <time>" instead of reading as live or delayed, but
- * only when what it shows came from such a copy: a saved copy of something
- * else it loaded on the way (a fallback for a pane it does not print) says
- * nothing about the data on screen. The app says the same of a quote, in the
- * footer of a pane showing one (`savedCopyAt`), until a refresh replaces it.
- *
- * The copy served is marked, by a symbol property that object spreads carry
- * along and JSON never writes, and the command's output is searched for the
- * marks. Outside a command only quotes are marked (`quoteServedFromSavedCopy`):
- * the app keeps running for hours, and its other panes say how current their
- * data is in their own footers. A quote built from a newer answer must not
- * inherit a mark through a spread: `withSavedCopyMarkOf` gives it the mark of
- * what was served instead.
- */
+/** Answers given from a copy saved earlier because refreshing it failed: offline, a hung or refused proxy, a service error. */
 const SAVED_AT = Symbol("gloomberb.savedCopyAt");
 
 let collecting = 0;
@@ -25,21 +7,26 @@ let anyMarked = false;
 
 type Marked = { [SAVED_AT]?: number };
 
-function mark<T>(value: T, savedAt: number): T {
+function mark<T>(value: T, savedAt: number, enumerable = true): T {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   anyMarked = true;
-  return { ...value, [SAVED_AT]: savedAt };
+  return Object.defineProperty({ ...value }, SAVED_AT, { value: savedAt, enumerable });
 }
 
 /**
- * The value a command answers with when it came from a copy saved at
- * `savedAt` (ms) after its refresh failed: a marked copy while a command runs,
- * the value itself otherwise. An array's items are marked one by one, since
- * a report shows its rows rather than the array that held them.
+ * The value a command answers with when it came from a copy saved at `savedAt` (ms) after its refresh
+ * failed: a marked copy while a command runs, the value itself otherwise.
  */
 export function servedFromSavedCopy<T>(value: T, savedAt: number): T {
   if (collecting === 0 || !Number.isFinite(savedAt) || !value || typeof value !== "object") return value;
   return (Array.isArray(value) ? value.map((item) => mark(item, savedAt)) : mark(value, savedAt)) as T;
+}
+
+export function markSavedCopy<T extends object>(value: T, savedAt: number, enumerable = false): T {
+  if (Array.isArray(value) && Number.isFinite(savedAt)) {
+    return Object.defineProperty(value.slice(), SAVED_AT, { value: savedAt }) as T;
+  }
+  return Number.isFinite(savedAt) ? mark(value, savedAt, enumerable) : value;
 }
 
 /** A quote answered from a copy saved at `savedAt` (ms) after its refresh failed: marked, in a command and in the app. */
@@ -81,9 +68,8 @@ export function oldestSavedCopyAt(values: Iterable<unknown>): number | null {
 }
 
 /**
- * `value` carrying the saved-copy mark of `served` and no other: what is
- * built from an answer (resolved, merged onto an older quote) is a saved copy
- * exactly when that answer was.
+ * `value` carrying the saved-copy mark of `served` and no other: what is built from an answer
+ * (resolved, merged onto an older quote) is a saved copy exactly when that answer was.
  */
 export function withSavedCopyMarkOf<T extends object>(value: T, served: unknown): T {
   const savedAt = savedCopyAt(served);
@@ -99,9 +85,8 @@ const MAX_DEPTH = 6;
 const MAX_NODES = 50_000;
 
 /**
- * When the oldest saved copy among `shown` (what a command prints, or the
- * data its closing line is drawn from) was saved, or null when none of it
- * came from one. The oldest, since that is how old what is shown can be.
+ * When the oldest saved copy among `shown` (what a command prints, or the data its closing line is
+ * drawn from) was saved, or null when none of it came from one.
  */
 export function savedCopyShownAt(shown: unknown): number | null {
   if (collecting === 0 || !anyMarked) return null;
@@ -122,10 +107,65 @@ export function savedCopyShownAt(shown: unknown): number | null {
 
 /** Runs one command, whose output `savedCopyShownAt` then searches for saved copies. */
 export async function collectSavedCopies<T>(run: () => Promise<T>): Promise<T> {
+  if (collecting === 0) served.length = 0;
   collecting += 1;
   try {
     return await run();
   } finally {
     collecting -= 1;
   }
+}
+
+/**
+ * Copies of a dataset read earlier, served again without asking its source: a holder list or a filing
+ * list inside its cache time, or one a failed refresh fell back to.
+ */
+const RETRIEVED_AT = Symbol("gloomberb.retrievedAt");
+
+type Stamped = { [RETRIEVED_AT]?: number };
+
+const served: Array<{ at: number; refreshFailed: boolean }> = [];
+/** The stamped form of each served value, so a copy read twice is one object, as it was unstamped. */
+const stamped = new WeakMap<object, { at: number; value: object }>();
+
+/**
+ * `value` stamped with the time the copy it comes from was read from its source (`at`, ms), not
+ * stamped again when it already says.
+ */
+export function stampRetrievedAt<T>(value: T, at: number): T {
+  if (!value || typeof value !== "object" || !Number.isFinite(at)) return value;
+  if ((value as Stamped)[RETRIEVED_AT] === at) return value;
+  const known = stamped.get(value);
+  if (known?.at === at) return known.value as T;
+  const copy = Array.isArray(value) ? value.slice() : { ...value };
+  Object.defineProperty(copy, RETRIEVED_AT, { value: at });
+  stamped.set(value, { at, value: copy });
+  return copy as T;
+}
+
+/** When the copy `value` comes from was read from its source, if it was served from one; null when it was read just now. */
+export function retrievedAtOf(value: unknown): number | null {
+  const at = value && typeof value === "object" ? (value as Stamped)[RETRIEVED_AT] : undefined;
+  return typeof at === "number" ? at : null;
+}
+
+/** Notes, while a command runs, a dataset copy it was served (see `RETRIEVED_AT`); `refreshFailed` when a failed refresh fell back to it. */
+export function noteServedCopy(at: number, refreshFailed: boolean): void {
+  if (collecting === 0 || !Number.isFinite(at)) return;
+  served.push({ at, refreshFailed });
+}
+
+/**
+ * The oldest dataset copy the running command was served (`retrievedAt`) and the oldest of those a
+ * failed refresh fell back to (`savedAt`), ms; null where there is none, and both null outside a command.
+ */
+export function servedCopiesAt(): { retrievedAt: number | null; savedAt: number | null } {
+  if (collecting === 0) return { retrievedAt: null, savedAt: null };
+  let retrievedAt: number | null = null;
+  let savedAt: number | null = null;
+  for (const { at, refreshFailed } of served) {
+    retrievedAt = Math.min(retrievedAt ?? at, at);
+    if (refreshFailed) savedAt = Math.min(savedAt ?? at, at);
+  }
+  return { retrievedAt, savedAt };
 }

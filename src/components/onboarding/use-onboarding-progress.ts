@@ -4,9 +4,10 @@ import { apiClient } from "../../api-client";
 import type { SyncBrokerInstanceResult } from "../../brokers/sync-broker-instance";
 import { saveConfigImmediately, scheduleConfigSave } from "../../state/config-save-scheduler";
 import type { AppConfig, OnboardingProgress } from "../../types/config";
-import type { useAppDispatch, useAppStateRef } from "../../state/app/context";
+import { useAppGetState, type useAppDispatch, type useAppStateRef } from "../../state/app/context";
 import { t } from "../../i18n";
 import type { PluginRegistry } from "../../plugins/registry";
+import { pluginSeedFailure } from "../../plugins/seed-progress";
 import { resolvePlanAccess } from "../../api-client/plan-access";
 import type { PortfolioSub } from "./onboarding-steps";
 import type { useOnboardingPositions } from "./wizard-positions";
@@ -14,6 +15,7 @@ import {
   applyFirstRunLayout,
   buildFirstRunLayout,
   FIRST_RUN_WATCHLIST,
+  firstRunWatchlist,
   isCompactHomeViewport,
   onboardingDeskLayoutId,
   planFirstRunWatchlist,
@@ -37,18 +39,24 @@ import { logFailure } from "../../utils/log-failure";
 import { getSharedMarketDataCoordinator, resolveEntryValue } from "../../market-data/coordinator";
 import { resolveCurrencyUnit } from "../../utils/currency-units";
 import { useViewport } from "../../react/input";
+import { getPluginManager } from "../../plugins/marketplace/store";
+import {
+  getInstalledOnboardingPluginIds,
+  hasInstallableOnboardingPlugins,
+  installOnboardingPlugins,
+} from "./plugins-step";
+import { errorMessage } from "../../utils/errors";
 
 const onboardingLog = debugLog.createLogger("onboarding");
 
 function saveFailureMessage(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   return message || t("Unable to save onboarding progress.");
 }
 
 /**
- * The dollar rates the app already holds for the currencies the rows are
- * valued in, read from the market data cache: setup asks for no rate of its
- * own. Empty for rows all in one currency, which compare as they are.
+ * The dollar rates the app already holds for the currencies the rows are valued in, read from the
+ * market data cache: setup asks for no rate of its own.
  */
 function heldUsdRates(rows: readonly OnboardingPositionRow[]): Map<string, number> {
   const currencies = new Set(rows.flatMap((row) => (row.value === null ? [] : [resolveCurrencyUnit(row.currency).currency])));
@@ -97,9 +105,7 @@ export function useOnboardingProgress({
           show();
           return nextConfig;
         } catch (error) {
-          // The step moves on all the same, with the reason on the card: a
-          // profile that cannot be written must not hold anyone on a step.
-          // The next save that works records where they are.
+          // The step moves on all the same, with the reason on the card: a profile that cannot be written must not hold anyone on a step.
           setPersistenceError(saveFailureMessage(error));
           show();
           throw error;
@@ -152,12 +158,8 @@ export function useOnboardingWorkspace({
   viewportRef.current = viewport;
 
   /**
-   * Seeds the watchlist and swaps Home for the first-run workspace built
-   * around `symbol`, with the picked desks as tabs right after it. The
-   * names picked at "Which tickers do you follow?" lead the watchlist. Run
-   * again, it replaces the layouts it made before instead of adding copies,
-   * and from Settings it leaves an existing watchlist alone. The config
-   * comes back for the caller to persist with its own progress patch.
+   * Seeds the watchlist and swaps Home for the first-run workspace built around `symbol`, with the
+   * picked desks as tabs right after it.
    */
   const buildFirstRunWorkspace = useCallback(async (
     baseConfig: AppConfig,
@@ -166,18 +168,16 @@ export function useOnboardingWorkspace({
     desks: readonly DeskKey[],
     picks: readonly FirstRunPick[] = [],
   ): Promise<AppConfig> => {
-    let config = baseConfig;
+    // A run from Settings leaves a watchlist the user has as it is. A first run fills the app's own list, never one
+    // holding names the user put there: the starters get a list of their own (`firstRunWatchlist`).
     const rerun = getOnboardingProgress(baseConfig).rerun === true;
-    let watchlistId = config.watchlists[0]?.id;
-    // A run from Settings leaves a watchlist the user has as it is.
-    const seedWatchlist = !rerun || !watchlistId;
-    if (!watchlistId) {
-      watchlistId = "watchlist";
-      config = { ...config, watchlists: [{ id: watchlistId, name: "Watchlist" }] };
-    }
-    const plan = seedWatchlist
-      ? planFirstRunWatchlist(stateRef.current.tickers, watchlistId, portfolioId, picks)
-      : { create: [], update: [] };
+    const kept = rerun ? baseConfig.watchlists[0] : undefined;
+    const { config, watchlistId } = kept
+      ? { config: baseConfig, watchlistId: kept.id }
+      : firstRunWatchlist(baseConfig, stateRef.current.tickers);
+    const plan = kept
+      ? { create: [], update: [] }
+      : planFirstRunWatchlist(stateRef.current.tickers, watchlistId, portfolioId, picks);
     for (const metadata of plan.create) {
       try {
         const ticker = await pluginRegistry.tickerRepository.createTicker(metadata);
@@ -242,6 +242,31 @@ export function useOnboardingWorkspace({
     pluginRegistry.events.emit("config:changed", { config: withProgress });
   }, [dispatch, pluginRegistry.events, setPersistenceError]);
 
+  const nextPostWorkspaceStage = useCallback((): "plugins" | "research" => (
+    hasInstallableOnboardingPlugins(getInstalledOnboardingPluginIds(pluginRegistry), getPluginManager() !== null)
+      ? "plugins"
+      : "research"
+  ), [pluginRegistry]);
+
+  const getState = useAppGetState();
+  const finishPlugins = useCallback((selectedIds: readonly string[]) => {
+    if (selectedIds.length > 0) {
+      void installOnboardingPlugins(selectedIds, {
+        recordInstallFailures: (ids) => {
+          const current = getState().config;
+          const config = {
+            ...current,
+            seededPlugins: current.seededPlugins?.filter((id) => !ids.includes(id)),
+            pluginSeedFailure: pluginSeedFailure([...current.pluginSeedFailure?.plugins ?? [], ...ids], current.pluginSeedFailure?.gitMissing ?? false),
+          };
+          dispatch({ type: "SET_CONFIG", config });
+          scheduleConfigSave(() => getState().config);
+        },
+      }).catch(logFailure("onboarding.plugins", "Background plugin install failed"));
+    }
+    saveProgressInBackground({ stage: "research" });
+  }, [dispatch, getState, saveProgressInBackground]);
+
   // Continue with a ticker typed but not added adds it first, then goes on once its row is listed.
   const [continueAfterAdd, setContinueAfterAdd] = useState(false);
   const continueFromPositions = useCallback(() => {
@@ -272,9 +297,8 @@ export function useOnboardingWorkspace({
   }, [continueAfterAdd, continueFromPositions]);
 
   /**
-   * Leaves "What do you hold?" holding nothing, as the Desks step can be left
-   * picking nothing: the workspace is built around the first name on the
-   * first-run watchlist, and holdings can be added once it is open.
+   * Leaves "What do you hold?" holding nothing, as the Desks step can be left picking nothing: the
+   * workspace is built around the first name on the first-run watchlist, and holdings can be added once it is open.
    */
   const skipPositions = useCallback(() => {
     if (positions.positions.length > 0) return;
@@ -291,11 +315,8 @@ export function useOnboardingWorkspace({
   }, [positions, saveProgressInBackground]);
 
   /**
-   * Leaves "What do you trade most?": builds the workspace with the picked desks as
-   * tabs (none when skipped, which is today's workspace) and moves on. A first
-   * run that holds nothing asks first_run_tickers for its arm first, at the
-   * moment "Which tickers do you follow?" would show: the `tickers` arm goes
-   * there with the desks, and the workspace is built once it closes.
+   * Leaves "What do you trade most?": builds the workspace with the picked desks as tabs (none when
+   * skipped, which is today's workspace) and moves on.
    */
   const finishDesks = useCallback((desks: readonly DeskKey[]) => {
     if (buildingDesksRef.current) return;
@@ -327,21 +348,19 @@ export function useOnboardingWorkspace({
           desks,
         );
         if (finishingRef.current) return;
-        await commitWorkspaceProgress(nextConfig, { stage: "research", desks: [...desks] });
+        await commitWorkspaceProgress(nextConfig, { stage: nextPostWorkspaceStage(), desks: [...desks] });
       } catch (error) {
-        setPersistenceError(error instanceof Error ? error.message : String(error));
+        setPersistenceError(errorMessage(error));
       } finally {
         buildingDesksRef.current = false;
         setBuildingDesks(false);
       }
     })();
-  }, [buildFirstRunWorkspace, commitWorkspaceProgress, persistProgress, positions.portfolioId, saveProgressInBackground, stateRef]);
+  }, [buildFirstRunWorkspace, commitWorkspaceProgress, nextPostWorkspaceStage, persistProgress, positions.portfolioId, saveProgressInBackground, stateRef]);
 
   /**
-   * The picks as the watchlist takes them: a saved ticker as it is, a search
-   * result saved through the usual search upsert, a suggestion by its seed
-   * when the app has no ticker for it yet. One that cannot be saved is left
-   * out.
+   * The picks as the watchlist takes them: a saved ticker as it is, a search result saved through the
+   * usual search upsert, a suggestion by its seed when the app has no ticker for it yet.
    */
   const savePickedTickers = useCallback(async (picks: readonly TickerPick[]): Promise<FirstRunPick[]> => {
     const saved: FirstRunPick[] = [];
@@ -365,10 +384,8 @@ export function useOnboardingWorkspace({
   }, [dispatch, pluginRegistry, stateRef]);
 
   /**
-   * Leaves "Which tickers do you follow?": the picks lead the watchlist and the
-   * workspace is built around the first, with the desks picked before it.
-   * Skip keeps the first run as the control has it. Either way the step's end
-   * is reported with how many names it kept, never which.
+   * Leaves "Which tickers do you follow?": the picks lead the watchlist and the workspace is built
+   * around the first, with the desks picked before it.
    */
   const finishTickers = useCallback((picks: readonly TickerPick[], skipped: boolean) => {
     if (buildingDesksRef.current) return;
@@ -394,15 +411,15 @@ export function useOnboardingWorkspace({
           chosen,
         );
         if (finishingRef.current) return;
-        await commitWorkspaceProgress(nextConfig, { stage: "research", desks, tickerSymbol });
+        await commitWorkspaceProgress(nextConfig, { stage: nextPostWorkspaceStage(), desks, tickerSymbol });
       } catch (error) {
-        setPersistenceError(error instanceof Error ? error.message : String(error));
+        setPersistenceError(errorMessage(error));
       } finally {
         buildingDesksRef.current = false;
         setBuildingDesks(false);
       }
     })().catch(logFailure("onboarding.tickers", "Finishing the tickers step failed"));
-  }, [buildFirstRunWorkspace, commitWorkspaceProgress, positions.portfolioId, saveProgressInBackground, savePickedTickers, stateRef]);
+  }, [buildFirstRunWorkspace, commitWorkspaceProgress, nextPostWorkspaceStage, positions.portfolioId, saveProgressInBackground, savePickedTickers, stateRef]);
 
   const handleBrokerSynced = useCallback(async (
     result: SyncBrokerInstanceResult,
@@ -430,7 +447,7 @@ export function useOnboardingWorkspace({
 
   return {
     chosenDesks, setChosenDesks, deskCursor, setDeskCursor, buildingDesks, continueFromPositions,
-    skipPositions, finishDesks, finishTickers, handleBrokerSynced,
+    skipPositions, finishDesks, finishTickers, finishPlugins, handleBrokerSynced,
   };
 }
 
@@ -480,17 +497,14 @@ export function useOnboardingCompletion({
         complete: true,
         progress: undefined,
       });
-      // Saved once more from the state. A pane that queued a save while the
-      // one above ran queued the config with setup still open, which would
-      // open it again at the next launch; this replaces it, and retries a
-      // save that failed.
+      // Saved once more from the state.
       scheduleConfigSave(() => ({ ...stateRef.current.config, recentTickers: stateRef.current.recentTickers }));
       if (!saved) onSaveFailure();
       // The funnel counts first runs; a run from Settings is not one.
       if (!rerun) recordResearchActivity(skipped ? "onboarding_skipped" : "onboarding_completed", undefined, undefined, { desks });
       await Promise.resolve(onComplete(nextConfig));
     } catch (error) {
-      setPersistenceError(error instanceof Error ? error.message : String(error));
+      setPersistenceError(errorMessage(error));
       finishingRef.current = false;
       setIsFinishing(false);
     }

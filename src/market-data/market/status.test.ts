@@ -1,8 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import type { Quote } from "../../types/financials";
 import { sessionQuotes } from "../../test-support/test-fixture-session-quotes";
 import {
   extendedPrintSession,
+  extendedPrintTime,
   extendedSessionLineLabel,
   getActiveQuoteDisplay,
   getCompletedRegularSessionDisplay,
@@ -11,28 +12,39 @@ import {
   getRegularSessionDisplay,
   getSessionMoveDisplay,
   getTradedSessionMoveDisplay,
-  marketStateCountdown,
   quoteDotMarketState,
   quoteHeadlineTime,
   quoteMarketStateLabel,
   quoteSessionColor,
   quoteSessionLabel,
   quoteSessionStateLabel,
+  regularSessionMove,
 } from "./status";
 import { parseListingDelisting } from "../quotes/delisting";
+import { indexLevelMarketState } from "./index-level";
+import { mergeQuoteContribution, normalizeQuoteContribution } from "../quotes/contributions";
+import { resolveCanonicalQuote, upsertQuoteContributionMap } from "../quotes/resolution";
+import { PreviousCloseDates } from "./dated-previous-close";
 import { changeBasisLabel, quoteChangeBasis } from "./change-basis";
 import { colors } from "../../theme/colors";
+import { overlayStreamQuote, quoteBoardFooterInfo, quoteBoardStatus, renderQuoteBoardCell, type BoardQuoteState } from "../../plugins/builtin/shared/use-quote-board";
+import { worldIndicesHeadless } from "../../plugins/builtin/markets/world-indices/headless";
+import { worldIndexDisplayQuotes } from "../../plugins/builtin/markets/world-indices/model";
+import { filterHalts, parseEtDateTime, resolveHaltStatus, type HaltRecord } from "../../plugins/builtin/markets/market-halts/model";
+import { flattenMoverQuote, moverRegularSession } from "../../plugins/builtin/markets/market-movers/model";
+import { resolveMarketSummaryFit } from "../../components/layout/market-summary";
+import { resolveHeaderPromptGeometry } from "../../components/layout/shell/chrome";
 
-describe("marketStateCountdown", () => {
-  test("adds precision as the US session boundary approaches", () => {
-    expect(marketStateCountdown("PRE", Date.parse("2026-08-18T12:21:42Z"))).toBe("1h 9m");
-    expect(marketStateCountdown("PRE", Date.parse("2026-08-18T13:25:09Z"))).toBe("4m 51s");
-    expect(marketStateCountdown("REGULAR", Date.parse("2026-08-18T18:59:59Z"))).toBeNull();
-    expect(marketStateCountdown("REGULAR", Date.parse("2026-08-18T19:00:00Z"))).toBe("1h");
-    expect(marketStateCountdown("REGULAR", Date.parse("2026-08-18T19:50:42Z"))).toBe("9m 18s");
-  });
+test("an exchange deletion stays terminal even if the feed has elapsed resume timestamps", () => {
+  const haltedAt = parseEtDateTime("11/30/2026", "19:50:00")!;
+  const placeholder = parseEtDateTime("12/02/2026", "00:00:00")!;
+  const record: HaltRecord = { id: "deleted", symbol: "ABC", company: "ABC", market: "NASDAQ",
+    reasonCode: "D", reason: "Security deleted", haltedAt, quoteResumeAt: placeholder, tradeResumeAt: placeholder };
+  const now = placeholder + 3_600_000;
+  expect(resolveHaltStatus(record, now)).toBe("deleted");
+  expect(filterHalts([record], "resumed", now)).toEqual([]);
+  expect(filterHalts([record], "all", now)).toEqual([record]);
 });
-
 
 test("active after-hours price keeps daily change against previous close, including a regular-only primary quote", () => {
   const quote = { symbol: "NVDA", currency: "USD", price: 218.36, change: -5.31, changePercent: -2.374,
@@ -97,6 +109,13 @@ describe("regular and extended session displays", () => {
       previousClose: 2788, marketState: "CLOSED", listingExchangeName: "JPX", lastUpdated: Date.parse("2026-10-08T06:30:00Z") };
     expect(getRegularSessionDisplay(closed)).toEqual({ price: 2800, change: 12, changePercent: 0.43 });
     expect(getExtendedSessionDisplay(closed)).toBeNull();
+    // `fn PF`'s Regular % keeps that close's move, as `portfolio show` printed it; a US print after hours without a
+    // reported close cannot say the regular session's.
+    expect(regularSessionMove(closed, closed.changePercent)).toBe(0.43);
+    expect(regularSessionMove({ ...closed, listingExchangeName: "LSE", marketState: "PREPRE" }, 1.26)).toBe(1.26);
+    const { regularClose: _close, regularCloseSessionDate: _date, ...unclosed } = overnight;
+    expect(regularSessionMove(unclosed, unclosed.changePercent)).toBeNull();
+    expect(regularSessionMove(overnight, -4.2)).toBe(-4.2);
   });
 
   test("after hours without a reported close takes it from the after-hours move", () => {
@@ -404,7 +423,11 @@ describe("a pre-market nothing has traded in yet", () => {
     ];
     for (const [name, quote] of cases) {
       expect(quoteSessionLabel(quote, now), name).toBe("PRE-MKT");
-      expect(quoteHeadlineTime(quote), name).toBe(quote.lastUpdated);
+      // Its headline is still Thursday's close and its move, dated at that close; a pre-market print beside it has its own time.
+      expect(getRegularSessionDisplay(quote)?.price, name).toBe(200.5);
+      expect(quoteHeadlineTime(quote), name).toBe(thursdayClose);
+      // An update from the pre-market dates its print; Thursday's 23:59 UTC, from before it opened, is no pre-market print's time.
+      if (getExtendedSessionDisplay(quote)) expect(extendedPrintTime(quote), name).toBe(quote.lastUpdated === sinceOpen ? sinceOpen : null);
     }
     expect(getExtendedSessionDisplay(cases.find(([name]) => name === "mixed sources")![1])).toMatchObject({ session: "PRE", price: 201.29 });
     // A pre-market price of 0 is no print: no $0 pre-market figure, and no $0 position.
@@ -416,24 +439,64 @@ describe("a pre-market nothing has traded in yet", () => {
     expect(quoteSessionLabel({ ...waiting, extendedSessionPrint: undefined, listingExchangeName: "LSE" }, now)).toBe("PRE-MKT");
   });
 
-  test("a pre-market trade is the pre-market again, at that trade's time", () => {
+  test("a pre-market trade is the pre-market again, at that trade's time, beside the close at its own", () => {
     const printed = { ...waiting, price: 201.29, preMarketPrice: 201.29, preMarketChange: 0.79, preMarketChangePercent: 0.394,
       extendedSessionPrint: true, lastUpdated: Date.parse("2026-10-16T08:03:45Z") };
     expect(quoteSessionLabel(printed, now)).toBe("PRE-MKT");
-    expect(quoteHeadlineTime(printed)).toBe(printed.lastUpdated);
     expect(getExtendedSessionDisplay(printed)).toMatchObject({ session: "PRE", price: 201.29 });
+    expect(extendedPrintTime(printed)).toBe(printed.lastUpdated);
+    // The headline is still Thursday's close, so it is dated at that close, not at the pre-market trade.
+    expect(getRegularSessionDisplay(printed)?.price).toBe(200.5);
+    expect(quoteHeadlineTime(printed)).toBe(thursdayClose);
     // Without the close and its move the quote cannot say which close it is: it stays the pre-market's.
     const unanchored = { ...waiting, regularClose: undefined, regularCloseSessionDate: undefined };
     expect(quoteSessionLabel(unanchored, now)).toBe("PRE-MKT");
     expect(quoteHeadlineTime(unanchored)).toBe(waiting.lastUpdated);
   });
 
-  test("the regular session and after hours keep their own labels and times", () => {
-    const { regular, afterHours } = sessionQuotes();
+  test("the regular session keeps its time; once it closes the close is dated at the close and each extended print at its own", () => {
+    const { regular, afterHours, weekend, overnight, preMarket } = sessionQuotes();
+    const fridayClose = Date.parse("2026-10-09T20:00:00Z");
     expect(quoteSessionLabel(regular, regular.lastUpdated)).toBe("OPEN");
     expect(quoteHeadlineTime(regular)).toBe(regular.lastUpdated);
+    expect(extendedPrintTime(regular)).toBeNull();
     expect(quoteSessionLabel(afterHours, afterHours.lastUpdated)).toBe("AFTER-HRS");
-    expect(quoteHeadlineTime(afterHours)).toBe(afterHours.lastUpdated);
+    // After hours, a closed market holding the last after-hours print, the overnight session and a pre-market trade before
+    // Monday's open: the headline is Friday's 198.78 close, at 20:00 UTC, and the print beside it is dated by its own update.
+    for (const [name, quote] of Object.entries({ afterHours, weekend, overnight, preMarket })) {
+      expect(getRegularSessionDisplay(quote)?.price, name).toBe(198.78);
+      expect(quoteHeadlineTime(quote), name).toBe(fridayClose);
+      expect(extendedPrintTime(quote), name).toBe(quote.lastUpdated);
+    }
+  });
+
+  test("an extended print is dated by its own time only: never a day's midnight or an update from before its session", () => {
+    // A most-active row at Thu 3 Dec 2026 11:22 UTC, read from Wednesday's stored figures: stamped with that day alone,
+    // which `movers` printed as `$148.10 -2.39% Wed 00:00 UTC` beside `quote`'s 09:07 UTC for the same print.
+    const row = {
+      symbol: "NVDA", name: "Nvidia Corp.", price: 151.72, change: null, changePercent: -3.16, volume: 207_623_069, avgVolume: null,
+      volumeRatio: null, marketCap: undefined, currency: "USD", fiftyTwoWeekHigh: undefined, fiftyTwoWeekLow: undefined, dayHigh: undefined,
+      dayLow: undefined, exchange: "NASDAQ", lastUpdated: Date.parse("2026-12-02T00:00:00Z"),
+      sessions: { marketState: "PRE" as const, changeSessionDate: "2026-12-03", regularClose: 151.72, regularCloseSessionDate: "2026-12-02",
+        regularChange: -4.95, regularChangePercent: -3.16, preMarketPrice: 148.1, preMarketChange: -3.62, preMarketChangePercent: -2.39 },
+    };
+    expect(flattenMoverQuote(moverRegularSession(row))).toMatchObject({ extendedSession: "PRE", extendedPrice: 148.1, extendedUpdatedAt: null });
+    // The pre-market opened at 09:00 UTC: a row updated in it dates its print by that update.
+    const printed = Date.parse("2026-12-03T09:07:00Z");
+    expect(flattenMoverQuote(moverRegularSession({ ...row, lastUpdated: printed })).extendedUpdatedAt).toBe(printed);
+    // Wednesday evening's update is not Thursday's pre-market print either.
+    expect(flattenMoverQuote(moverRegularSession({ ...row, lastUpdated: Date.parse("2026-12-02T23:35:45Z") })).extendedUpdatedAt).toBeNull();
+    // After hours and overnight: an update from before the close the print is measured from is not the print's.
+    const { afterHours, overnight } = sessionQuotes();
+    for (const quote of [afterHours, overnight]) {
+      expect(getExtendedSessionDisplay(quote)).not.toBeNull();
+      expect(extendedPrintTime({ ...quote, lastUpdated: Date.parse("2026-10-09T00:00:00Z") })).toBeNull();
+    }
+    // A close the quote cannot date leaves no session to hold the time against: only a date with no time is refused.
+    const undated: Quote = { symbol: "XYZ", currency: "USD", price: 70.6, change: 0.94, changePercent: 1.35, marketState: "POST",
+      postMarketPrice: 70.6, postMarketChange: 0.94, postMarketChangePercent: 1.35, lastUpdated: Date.parse("2026-10-10T00:34:00Z") };
+    expect(extendedPrintTime(undated)).toBe(undated.lastUpdated);
+    expect(extendedPrintTime({ ...undated, lastUpdated: Date.parse("2026-10-10T00:00:00Z") })).toBeNull();
   });
 
   test("after a weekend or a holiday the close is the last session's: Friday's, and its early close", () => {
@@ -464,4 +527,188 @@ test("a closed market's close stamped after the venue closed is dated at that cl
   expect(quoteHeadlineTime({ ...close, lastUpdated: intraday })).toBe(intraday);
   expect(quoteHeadlineTime({ ...close, marketState: "REGULAR" })).toBe(close.lastUpdated);
   expect(quoteHeadlineTime({ ...close, marketState: "POST" })).toBe(close.lastUpdated);
+});
+
+// KOSPI's close of Mon 30 Nov 2026 read 11:05 UTC in `fn WEI` and 07:00 in the WEI pane's TIME column.
+test("fn WEI dates each index row as the WEI pane's TIME column does", async () => {
+  const kospi = {
+    symbol: "^KS11", price: 5221.17, currency: "KRW", change: 305.49, changePercent: 6.21, previousClose: 4915.68,
+    changeSessionDate: "2026-11-30", marketState: "CLOSED", lastUpdated: Date.parse("2026-11-30T11:05:00Z"),
+    exchangeName: "KSC", listingExchangeName: "KSC",
+  } as Quote;
+  const marketData = { getQuotesBatch: async (targets: Array<{ symbol: string }>) => targets.map((target) => ({ target, quote: target.symbol === kospi.symbol ? kospi : null })) };
+  const report = await worldIndicesHeadless.load({} as never, { marketData } as never);
+  const row = report.sections!.flatMap((section) => section.rows).find((entry) => entry.symbol === kospi.symbol)!;
+  const time = renderQuoteBoardCell("time", { quote: kospi, loading: false } as BoardQuoteState, { formatPrice: String, formatChange: String });
+  expect(row.lastUpdated).toBe(quoteHeadlineTime(kospi));
+  expect(time.value).toEqual(new Date(quoteHeadlineTime(kospi)));
+});
+
+// The Nikkei's feed, flagged stale, still answered Monday's CLOSED an hour into JPX's Tuesday session, and its row
+// read so. A stale row says where its market stands now, by its venue's calendar.
+test("fn WEI gives a stale index row its venue's session now, not its last print's", async () => {
+  const nikkei = {
+    symbol: "^N225", price: 50_123.45, currency: "JPY", change: 210.5, changePercent: 0.42, previousClose: 49_912.95,
+    changeSessionDate: "2026-11-30", marketState: "CLOSED", lastUpdated: Date.parse("2026-11-30T06:15:00Z"), stale: true,
+    exchangeName: "OSAKA", listingExchangeName: "OSAKA",
+  } as Quote;
+  const marketData = { getQuotesBatch: async (targets: Array<{ symbol: string }>) => targets.map((target) => ({ target, quote: target.symbol === nikkei.symbol ? nikkei : null })) };
+  const session = async (now: string) => {
+    setSystemTime(new Date(now));
+    try {
+      const report = await worldIndicesHeadless.load({} as never, { marketData } as never);
+      const section = report.sections!.find((entry) => entry.rows.some((row) => row.symbol === nikkei.symbol))!;
+      const row = section.rows.find((entry) => entry.symbol === nikkei.symbol)!;
+      const column = section.columns!.find((entry) => entry.key === "marketState")!;
+      return [row.stale, row.marketState, column.format!(row.marketState, row)];
+    } finally {
+      setSystemTime();
+    }
+  };
+  // Tue 1 Dec 2026 at 10:00 and 17:00 Tokyo: JPX open, then closed.
+  expect(await session("2026-12-01T01:00:00Z")).toEqual([true, "REGULAR", "OPEN · STALE"]);
+  expect(await session("2026-12-01T08:00:00Z")).toEqual([true, "CLOSED", "CLOSED · STALE"]);
+});
+
+test("World Indices shows the delayed previous close as open, then warns on the rows and footer when overdue", async () => {
+  const board = new Map<string, BoardQuoteState>();
+  for (const [symbol, venue, stale] of [["^NSEI", "NSE", false], ["^BSESN", "BSE", true]] as const) {
+    const quote: Quote = {
+      symbol, price: 25000, currency: "INR", change: 100, changePercent: 0.4, dataSource: "delayed",
+      exchangeName: venue, marketState: stale ? "CLOSED" : undefined, lastUpdated: Date.parse("2026-12-03T10:00:00Z"), stale,
+    };
+    board.set(symbol, { quote, loading: false, error: null, stale });
+  }
+  const marketData = { getQuotesBatch: async (targets: Array<{ symbol: string }>) => targets.map((target) => ({ target, quote: board.get(target.symbol)?.quote ?? null })) };
+
+  for (const [time, stale] of [["2026-12-04T03:55:00Z", false], ["2026-12-04T04:25:00Z", true]] as const) {
+    const now = Date.parse(time);
+    setSystemTime(now);
+    try {
+      const displayed = worldIndexDisplayQuotes(board, now);
+      const status = quoteBoardStatus(displayed);
+      expect(status.stale).toBe(stale ? 2 : 0);
+      expect(quoteBoardFooterInfo(status).find((segment) => segment.id === "stale")?.parts)
+        .toEqual(stale ? [{ text: "2 stale", tone: "warning" }] : undefined);
+      const report = await worldIndicesHeadless.load({} as never, { marketData } as never);
+      const rows = report.sections!.flatMap((section) => section.rows);
+      for (const [symbol, state] of displayed) {
+        const cell = renderQuoteBoardCell("status", state, { now, formatPrice: String, formatChange: String });
+        expect(cell.text).toBe(stale ? "!" : "●");
+        if (!stale) expect(cell.value).toBe("OPEN");
+        expect(rows.find((row) => row.symbol === symbol)).toMatchObject({ price: state.quote!.price, stale, marketState: "REGULAR" });
+      }
+    } finally {
+      setSystemTime();
+    }
+  }
+  const failed = new Map([["^BSESN", { ...board.get("^BSESN")!, error: "Quote refresh timed out" }]]);
+  expect(quoteBoardStatus(worldIndexDisplayQuotes(failed, Date.parse("2026-12-04T03:55:00Z"))).stale).toBe(1);
+});
+
+// At 80 columns the header showed `Hang Seng 22,902 +0.92%` with HKEX shut, a level that read as live.
+test("a closed market's header keeps its bare state beside the level before the move, in the terminal only", () => {
+  // `closed ` and `Hang Seng 24,533 +0.92% `, the move 7 of its cells.
+  const closed = { quoteWidth: 24, quoteMoveWidth: 7, stateWidths: { full: 12, short: 12, bare: 7 }, detailWidth: 0 };
+  expect(resolveMarketSummaryFit({ available: 24, ...closed })).toEqual({ showQuote: true, showQuoteMove: true, state: null, showDetail: false });
+  expect(resolveMarketSummaryFit({ available: 24, ...closed, stateOverMove: true })).toEqual({ showQuote: true, showQuoteMove: false, state: "bare", showDetail: false });
+  // With room for both, the move stays and the state takes its longer form.
+  expect(resolveMarketSummaryFit({ available: 36, ...closed, stateOverMove: true })).toEqual({ showQuote: true, showQuoteMove: true, state: "full", showDetail: false });
+  // The terminal gives that state its 24 columns at 80; the desktop, whose bold state runs wider than its cells, does not.
+  expect(resolveHeaderPromptGeometry({ termWidth: 80 }).marketColumns).toBe(24);
+  expect(resolveHeaderPromptGeometry({ termWidth: 80, nativePaneChrome: true }).marketColumns).toBe(21);
+  expect(resolveHeaderPromptGeometry({ termWidth: 80, nativePaneChrome: true, allowMarketExpansion: false }).marketColumns).toBe(21);
+});
+
+test("only cash indices without pre-market prints read as CLOSED during pre-market", async () => {
+  const spx: Quote = {
+    symbol: "^GSPC", price: 7405.98, currency: "USD", change: 4.72, changePercent: 0.06, previousClose: 7401.26,
+    instrumentType: "INDEX", marketState: "PRE", exchangeName: "SNP", listingExchangeName: "SNP",
+    lastUpdated: Date.parse("2026-12-03T21:39:21Z"),
+  };
+  const now = Date.parse("2026-12-04T11:30:00Z");
+  expect(quoteSessionLabel(spx, now)).toBe("CLOSED");
+  expect(quoteMarketStateLabel(spx, now)).toBe("CLOSED");
+  for (const marketState of ["PRE", "PREPRE"] as const) {
+    expect(indexLevelMarketState({ ...spx, marketState })).toBe("CLOSED");
+    expect(indexLevelMarketState({ ...spx, marketState, preMarketPrice: 7406 })).toBe(marketState);
+    for (const instrumentType of ["EQUITY", "ETF", "FUTURE"]) {
+      expect(indexLevelMarketState({ ...spx, marketState, instrumentType })).toBe(marketState);
+    }
+  }
+  const marketData = { getQuotesBatch: async (targets: Array<{ symbol: string }>) => targets.map((target) => ({ target, quote: target.symbol === spx.symbol ? spx : null })) };
+  const report = await worldIndicesHeadless.load({} as never, { marketData } as never);
+  const spxRow = report.sections!.flatMap((section) => section.rows).find((row) => row.symbol === "^GSPC")!;
+  expect(spxRow.marketState).toBe("CLOSED");
+});
+
+test("history-repaired closed index moves stay stable over stream", async () => {
+  // Real history-repaired closed index quote produced by PreviousCloseDates from daily history bars (never hand-seeded),
+  // flowing through normalization, canonical resolution, contribution merge, and quote-board overlay:
+  const closedAt = Date.parse("2026-12-04T05:15:00Z");
+  const rawUnrepairedAxjo: Quote = {
+    symbol: "^AXJO", providerId: "gloomberb-cloud", listingExchangeName: "ASX", exchangeName: "ASX",
+    price: 9161.9, currency: "AUD", change: 95.8, changePercent: 1.06,
+    previousClose: 9066.1, changeSessionDate: "2026-12-04", instrumentType: "INDEX", marketState: "CLOSED",
+    lastUpdated: closedAt,
+  };
+  const listing = { symbol: "^AXJO", exchange: "ASX" };
+  const closeDates = new PreviousCloseDates(async () => [
+    { date: new Date("2026-12-03T00:00:00Z"), close: 9121.6 },
+    { date: new Date("2026-12-04T00:00:00Z"), close: 9161.9 },
+  ]);
+  await closeDates.settle([{ quote: rawUnrepairedAxjo, listing }], { waitMs: 1_000 });
+  const repaired = closeDates.known(rawUnrepairedAxjo, listing);
+  expect(repaired).toMatchObject({ previousClose: 9121.6, previousCloseDate: "2026-12-03", previousCloseSource: "history" });
+  expect(repaired.change).toBeCloseTo(40.3, 2);
+
+  const repairedInput = normalizeQuoteContribution(repaired)!;
+  const resolved = resolveCanonicalQuote(upsertQuoteContributionMap(undefined, repairedInput), Date.parse("2026-12-04T11:30:00Z")).quote!;
+  expect(resolved).toMatchObject({ previousClose: 9121.6, previousCloseDate: "2026-12-03", previousCloseSource: "history" });
+
+  // Same-session, same-print unrepaired stream snapshot must keep the repaired baseline (while preserving stream metadata).
+  const sameSessionUnrepaired: Quote = {
+    ...rawUnrepairedAxjo,
+    receivedAt: Date.parse("2026-12-04T11:34:00Z"),
+  };
+  const mergedSameSession = mergeQuoteContribution(repairedInput, sameSessionUnrepaired);
+  expect(mergedSameSession).toMatchObject({ previousClose: 9121.6, previousCloseDate: "2026-12-03", previousCloseSource: "history" });
+  const base: BoardQuoteState = { quote: resolved, loading: false, error: null, stale: false };
+  const overlaidSameSession = overlayStreamQuote(base, sameSessionUnrepaired).quote!;
+  expect(overlaidSameSession).toMatchObject({
+    previousClose: 9121.6, previousCloseDate: "2026-12-03", previousCloseSource: "history",
+    receivedAt: Date.parse("2026-12-04T11:34:00Z"),
+  });
+  expect(overlaidSameSession.change).toBeCloseTo(40.3, 2);
+
+  // Flat session roll: changeSessionDate advances with unchanged price/time and a new previousClose omitting previousCloseSource.
+  // Both mergeQuoteContribution and overlayStreamQuote must take the new session's close and clear stale history provenance.
+  const flatSessionRoll: Quote = {
+    ...rawUnrepairedAxjo, changeSessionDate: "2026-12-05",
+    previousClose: 9161.9, change: 0, changePercent: 0,
+  };
+  const mergedRoll = mergeQuoteContribution(repairedInput, flatSessionRoll);
+  expect(mergedRoll).toMatchObject({ changeSessionDate: "2026-12-05", previousClose: 9161.9, change: 0 });
+  expect(mergedRoll.previousCloseSource).toBeUndefined();
+  expect(mergedRoll.previousCloseDate).toBeUndefined();
+  const overlaidRoll = overlayStreamQuote(base, flatSessionRoll).quote!;
+  expect(overlaidRoll).toMatchObject({ changeSessionDate: "2026-12-05", previousClose: 9161.9, change: 0 });
+  expect(overlaidRoll.previousCloseSource).toBeUndefined();
+  const rolledBase = { ...base, quote: { ...flatSessionRoll, previousCloseSource: "history" as const } };
+  expect(overlayStreamQuote(rolledBase, sameSessionUnrepaired)).toBe(rolledBase);
+  const answeredAt = closedAt + 60_000;
+  const staleStream = (quote: Quote): Quote => ({ ...quote, stale: true, receivedAt: closedAt });
+  expect(overlayStreamQuote({ ...base, answeredAt }, staleStream(flatSessionRoll)).quote).toMatchObject({
+    changeSessionDate: "2026-12-05", previousClose: 9161.9, stale: false,
+  });
+  const answeredRoll = { ...rolledBase, answeredAt };
+  expect(overlayStreamQuote(answeredRoll, staleStream(sameSessionUnrepaired))).toBe(answeredRoll);
+
+  // Same-session newer print whose incoming close changed without the history marker must also clear previousCloseSource.
+  const newerChangedClose = mergeQuoteContribution(repairedInput, {
+    ...rawUnrepairedAxjo, lastUpdated: closedAt + 60_000, price: 9165.0,
+    previousClose: 9125.0,
+  });
+  expect(newerChangedClose.previousClose).toBe(9125.0);
+  expect(newerChangedClose.previousCloseSource).toBeUndefined();
 });

@@ -1,10 +1,7 @@
 import type { PluginTeamState, PluginTeamStateEntry } from "../types/plugin";
+import { assertPluginStateId } from "../team/state-keys";
 
-/**
- * What the cloud plugin installs so any plugin's `ctx.teamState` reaches the
- * team_plugin_state store. Kept behind a host so the registry never imports
- * cloud internals, the same way the marketplace host works.
- */
+/** What the cloud plugin installs so any plugin's `ctx.teamState` reaches the team_plugin_state store. */
 export interface TeamStateHost {
   activeTeamId(): string | null;
   get(teamId: string, pluginId: string, key: string): Promise<PluginTeamStateEntry<unknown> | null>;
@@ -43,6 +40,7 @@ function requireTeam(teamId: string | undefined): string {
 }
 
 export function createPluginTeamState(pluginId: string): PluginTeamState {
+  assertPluginStateId(pluginId);
   return {
     activeTeamId: () => host?.activeTeamId() ?? null,
     async get(key, options) {

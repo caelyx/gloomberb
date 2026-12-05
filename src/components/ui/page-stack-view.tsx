@@ -10,6 +10,7 @@ import {
   isDetailBackNavigationKey,
   isMouseBackNavigationEvent,
 } from "../../utils/back-navigation";
+import { useFocusOwningPane } from "../../state/app/context";
 
 export interface PageStackViewProps {
   focused: boolean;
@@ -55,12 +56,10 @@ export function PageStackView({
 }
 
 /**
- * The item's title on the one row Back sits in: a title longer than the room
- * the row leaves ends in an ellipsis, it never wraps. The room is only known
- * once the row is laid out, so until then the whole title is drawn, clipped
- * by its box.
+ * The item's title on the one row Back sits in: a title longer than the room the row leaves ends in an
+ * ellipsis, it never wraps.
  */
-function StackTitle({ title }: { title: string }) {
+function TerminalStackTitle({ title }: { title: string }) {
   const boxRef = useRef<BoxRenderable>(null);
   const [width, setWidth] = useState<number | null>(null);
   useLayoutEffect(() => observeBoxWidth(boxRef.current, setWidth), []);
@@ -83,14 +82,16 @@ function OpenTuiPageStackView({
   backLabel,
   backHint,
 }: PageStackViewProps) {
+  const focusOwningPane = useFocusOwningPane();
   const goBack = useCallback((event?: {
     preventDefault?: () => void;
     stopPropagation?: () => void;
   }) => {
     event?.stopPropagation?.();
     event?.preventDefault?.();
+    focusOwningPane();
     onBack();
-  }, [onBack]);
+  }, [focusOwningPane, onBack]);
 
   useShortcut((event) => {
     if (!focused || !detailOpen || !isDetailBackNavigationKey(event)) return;
@@ -143,7 +144,7 @@ function OpenTuiPageStackView({
         {detailTitle ? (
           <>
             <Box width={1} flexShrink={0} />
-            <StackTitle title={detailTitle} />
+            <TerminalStackTitle title={detailTitle} />
           </>
         ) : (
           <Box flexGrow={1} />

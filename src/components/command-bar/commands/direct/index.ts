@@ -4,6 +4,7 @@ import {
   LANGUAGE_DISPLAY_NAMES,
   resolveLanguageCommandPreference,
   t,
+  tf,
 } from "../../../../i18n";
 import { exportConfig, importConfig, resetAllData } from "../../../../data/config/store";
 import type { PluginRegistry } from "../../../../plugins/registry";
@@ -13,7 +14,7 @@ import {
 } from "../../../../theme/colors";
 import { clampFontSize, MIN_FONT_SIZE_PX } from "../../../../theme/font-scale";
 import type { AppAction, AppState } from "../../../../state/app/context";
-import { openBrokerAddFlow } from "../../../../plugins/builtin/broker-manager/add-request";
+import { openBrokerAddFlow } from "../../../../plugins/builtin/broker/broker-manager/add-request";
 import { isManualPortfolio } from "../../../../portfolio/mutations";
 import { CHART_RENDERER_PREFERENCES } from "../../../chart/core/types";
 import type { Command } from "../registry";
@@ -30,14 +31,19 @@ import { parseWindowModeCommandArg } from "../../layout-items";
 import type { CommandBarRoute } from "../../workflow/types";
 import { recordFunctionOpen } from "../../../../telemetry/usage-counts";
 import { reportTelemetryConfig } from "../../../../telemetry/live-config";
-import { ATTENTION_OFF_MESSAGE } from "../../../../telemetry/attention-setting";
 import { NIGHTLY_CHANNEL_SUMMARY, withUpdateChannel } from "../../../../updater/channel";
 import { isPrereleaseVersion } from "../../../../utils/semver";
 import { VERSION } from "../../../../version";
 import { getDesktopWindows } from "../../../../state/desktop-windows";
 import { fireAndForget } from "../../../../utils/fire-and-forget";
+import { DESKTOP_APP_DOWNLOAD_URL, desktopHandoff } from "../../../../app/desktop-handoff";
+import { openUrl } from "../../../ui/external-link";
+import { errorMessage } from "../../../../utils/errors";
 
 type NotifyFn = (body: string, options?: { type?: "info" | "success" | "error" }) => void;
+
+/** Long enough to answer the browser's own "Open Gloom?" question and see that nothing opened. */
+const DESKTOP_HANDOFF_NOTICE_MS = 12_000;
 
 function getDefaultConfigBackupPath(): string {
   const home = typeof process !== "undefined" ? process.env.HOME : undefined;
@@ -60,6 +66,8 @@ export function runDirectCommandAction(options: {
   /** Settings' Run Setup Again; absent where setup cannot run. */
   onRunSetupAgain?: () => Promise<void>;
   openBuiltInWorkflow: (actionId: string) => void;
+  /** The web app's hand-off of a `gloomberb://` link to the system; absent everywhere else. */
+  openInDesktopApp?: (link: string) => void;
   openInlineConfirm: OpenInlineConfirm;
   openModeRoute: (screen: "ticker-search" | "layout", initialQuery?: string, payload?: Record<string, unknown>) => void;
   openPaneSettings: (paneId: string | null) => void;
@@ -86,6 +94,7 @@ export function runDirectCommandAction(options: {
     onCheckForUpdates,
     onRunSetupAgain,
     openBuiltInWorkflow,
+    openInDesktopApp,
     openInlineConfirm,
     openModeRoute,
     openPaneSettings,
@@ -113,6 +122,20 @@ export function runDirectCommandAction(options: {
       closeAll({ revertThemePreview: false });
       requestFeedbackDialog();
       return;
+    case "open-in-desktop-app": {
+      closeAll({ revertThemePreview: false });
+      const handoff = desktopHandoff(state);
+      if (!handoff || !openInDesktopApp) return;
+      openInDesktopApp(handoff.link);
+      // A page cannot tell whether an app answered the link, so the way to the app is always beside it.
+      pluginRegistry.notify({
+        body: tf("Opening {symbol} in the desktop app. Not installed yet?", { symbol: handoff.ticker }),
+        type: "info",
+        duration: DESKTOP_HANDOFF_NOTICE_MS,
+        action: { label: t("Download"), onClick: () => openUrl(DESKTOP_APP_DOWNLOAD_URL) },
+      });
+      return;
+    }
     case "layout-marketplace":
       closeAll({ revertThemePreview: false });
       pluginRegistry.showPane("layout-marketplace");
@@ -345,12 +368,15 @@ export function runDirectCommandAction(options: {
       openModeRoute("ticker-search", arg, HEADER_MARKET_SEARCH);
       return;
     case "toggle-value-flashing": {
+      const enabled = !state.config.valueFlashingEnabled;
       const nextConfig = {
         ...state.config,
-        valueFlashingEnabled: !state.config.valueFlashingEnabled,
+        valueFlashingEnabled: enabled,
       };
       dispatch({ type: "SET_CONFIG", config: nextConfig });
       persistConfig(nextConfig);
+      // Nothing on screen changes until a quote ticks, so the new state is said.
+      notify(`${t("Value Flashing")}: ${t(enabled ? "on" : "off")}`, { type: "success" });
       closeAll({ revertThemePreview: false });
       return;
     }
@@ -366,19 +392,15 @@ export function runDirectCommandAction(options: {
       return;
     }
     case "toggle-crash-reports":
-    case "toggle-usage-counts":
-    case "toggle-attention-counts": {
-      const key = command.id === "toggle-crash-reports" ? "crashReports" : command.id === "toggle-usage-counts" ? "usage" : "attention";
-      // All three are on by default: only an explicit false is off.
+    case "toggle-usage-counts": {
+      const key = command.id === "toggle-crash-reports" ? "crashReports" : "usage";
+      // Both are on by default: only an explicit false is off.
       const enabled = state.config.telemetry?.[key] === false;
       const nextConfig = { ...state.config, telemetry: { ...state.config.telemetry, [key]: enabled } };
-      // Reported before React commits, so turning Attention Counts off drops unsent counts at once.
       reportTelemetryConfig(nextConfig.telemetry);
       dispatch({ type: "SET_CONFIG", config: nextConfig });
       persistConfig(nextConfig);
-      notify(key === "attention" && !enabled
-        ? t(ATTENTION_OFF_MESSAGE)
-        : `${t(command.label)}: ${t(enabled ? "on" : "off")}`, { type: "success" });
+      notify(`${t(command.label)}: ${t(enabled ? "on" : "off")}`, { type: "success" });
       closeAll({ revertThemePreview: false });
       return;
     }
@@ -410,7 +432,7 @@ export function runDirectCommandAction(options: {
     case "run-setup-again":
       closeAll({ revertThemePreview: false });
       void onRunSetupAgain?.().catch((error: unknown) => {
-        notify(error instanceof Error ? error.message : String(error), { type: "error" });
+        notify(errorMessage(error), { type: "error" });
       });
       return;
     case "release-channel": {

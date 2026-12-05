@@ -4,6 +4,9 @@ import { AlertListingRefusal, resolveAlertListing } from "../../../cli/alert-lis
 import { extendedSessionLineLabel, getLatestPrintDisplay, type SessionPriceDisplay } from "../../../market-data/market/status";
 import type { ListingDeps } from "../../../tickers/listing-venues";
 import type { Quote } from "../../../types/financials";
+import { isPenceQuotedLine, isSharePriceQuote } from "../../../market-data/market/format";
+import { formatUtcDayTime } from "../../../utils/utc-time";
+import { isRegularSessionPrint } from "../../../market-data/quotes/tick-range";
 import { coerceFieldString } from "../helpers";
 import type {
   CommandBarFieldValue,
@@ -27,22 +30,24 @@ function formatAlertWorkflowPrice(value: number): string {
 }
 
 /**
- * The price an alert is judged on, as the form shows it: the latest print, an
- * extended-hours one named by its session (158.78 After-Hours), as `quote`
- * names it beside Last.
+ * The price an alert is judged on, as the form shows it: the latest print, an extended-hours one named
+ * by its session (158.78 After-Hours), as `quote` names it beside Last.
  */
-function formatAlertWorkflowCurrentPrice(print: SessionPriceDisplay): string {
-  const price = formatAlertWorkflowPrice(print.price);
+function formatAlertWorkflowCurrentPrice(print: SessionPriceDisplay, quote: Quote): string {
+  const price = isPenceQuotedLine(quote) ? `${Number((print.price * 100).toPrecision(12))}p`
+    : [formatAlertWorkflowPrice(print.price), quote.currency].filter(Boolean).join(" ");
   const session = print.session;
-  return session ? `${price} ${extendedSessionLineLabel({ ...print, session }, t)}` : price;
+  const time = Number.isFinite(quote.lastUpdated) && quote.lastUpdated > 0
+    ? `${formatUtcDayTime({ time: quote.lastUpdated, dateOnly: false })} UTC` : "time unavailable";
+  return [price, session ? extendedSessionLineLabel({ ...print, session }, t) : "",
+    `· ${time}`].filter(Boolean).join(" ");
 }
 
-function formatAlertWorkflowQuote(quote: Quote, print: SessionPriceDisplay): string {
-  const price = formatAlertWorkflowCurrentPrice(print);
+function formatAlertWorkflowQuote(quote: Quote): string {
   const exchange = quote.fullExchangeName || quote.exchangeName || quote.listingExchangeName || "";
   const name = quote.name || quote.symbol;
   const source = quote.dataSource === "delayed" ? "delayed" : quote.dataSource || "";
-  return [quote.symbol, name, exchange, price, source].filter(Boolean).join("  ");
+  return [quote.symbol, name, exchange, source].filter(Boolean).join("  ");
 }
 
 function summarizeAlertWorkflowQuoteError(symbol: string, error: unknown): string {
@@ -63,23 +68,22 @@ function updateAlertWorkflowFieldDescriptions(
   fields: CommandBarWorkflowField[],
   descriptions: Partial<Record<"symbol" | "price", string | undefined>>,
   values: Record<string, CommandBarFieldValue>,
+  quote?: Quote,
 ): CommandBarWorkflowField[] {
   const priceNote = coerceFieldString(values.priceNote).trim();
   return fields.map((field) => {
     if (field.id !== "symbol" && field.id !== "price") return field;
     const own = descriptions[field.id];
     const description = field.id === "price" && priceNote ? [own, priceNote].filter(Boolean).join("\n") : own;
-    return field.description === description ? field : { ...field, description };
+    const currency = quote && (isPenceQuotedLine(quote) ? "GBp" : quote.currency);
+    const label = field.id === "price" ? `${t("Target Price")}${quote && currency ? ` (${currency}${isSharePriceQuote(quote) ? "/share" : ""})` : ""}` : field.label;
+    return field.description === description && field.label === label ? field : { ...field, description, label };
   });
 }
 
 /**
- * Add Alert checks the symbol as it is typed, shows the quote under it and
- * fills the target from the current price until the user types their own. Run
- * by every form, which owns the values; it acts only in Add Alert's. The
- * symbol is read as Add Alert and `alerts add` read it (`resolveAlertListing`):
- * a company's name finds its listing, a listing that stopped trading says
- * why it is refused, and a symbol its company left says where it went.
+ * Add Alert checks the symbol as it is typed, shows the quote under it and fills the target from the
+ * current price until the user types their own.
  */
 export function useAlertWorkflowQuoteSync({
   listingDeps,
@@ -141,13 +145,11 @@ export function useAlertWorkflowQuoteSync({
     const read = () => void resolveAlertListing(alertWorkflowSymbol, null, listingDeps)
       .then(({ quote, fate }) => {
         if (quoteRequestRef.current !== requestId) return;
-        // An alert is judged on the latest print, extended hours included: the target starts there.
         const print = getLatestPrintDisplay(quote);
         if (!quote || !print || !Number.isFinite(print.price)) {
           throw new Error(tf('No quote found for "{symbol}".', { symbol: alertWorkflowSymbol }));
         }
 
-        const quotePrice = formatAlertWorkflowPrice(print.price);
         updateRoute((route) => {
           if (!isSetAlertWorkflow(route)) return route;
           if (normalizeAlertWorkflowSymbol(route.values.symbol) !== alertWorkflowSymbol) return route;
@@ -155,6 +157,8 @@ export function useAlertWorkflowQuoteSync({
           const currentPrice = coerceFieldString(route.values.price).trim();
           const previousAutoPrice = String(route.payloadMeta?.alertAutoPrice ?? "");
           const shouldPrefill = currentPrice.length === 0 || currentPrice === previousAutoPrice;
+          const waiting = route.values["price:session"] === "regular" && !isRegularSessionPrint(quote);
+          const quotePrice = waiting ? "" : isPenceQuotedLine(quote) ? `${Number((print.price * 100).toPrecision(12))}p` : formatAlertWorkflowPrice(print.price);
           const nextValues = shouldPrefill
             ? { ...route.values, price: quotePrice }
             : route.values;
@@ -164,9 +168,10 @@ export function useAlertWorkflowQuoteSync({
             values: nextValues,
             fields: updateAlertWorkflowFieldDescriptions(route.fields, {
               // What became of the symbol goes under its quote, which names the listing: FB is a fund now, and Meta trades as META.
-              symbol: [formatAlertWorkflowQuote(quote, print), ...fate].join("\n"),
-              price: tf("Current price {price}; edit to set the target.", { price: formatAlertWorkflowCurrentPrice(print) }),
-            }, nextValues),
+              symbol: [formatAlertWorkflowQuote(quote), ...fate].join("\n"),
+              price: waiting ? "Enter a target. The alert waits for a regular-hours quote."
+                : tf("Current price {price}; edit to set the target.", { price: formatAlertWorkflowCurrentPrice(print, quote) }),
+            }, nextValues, quote),
             payloadMeta: {
               ...(route.payloadMeta ?? {}),
               alertQuoteSymbol: alertWorkflowSymbol,
@@ -199,5 +204,5 @@ export function useAlertWorkflowQuoteSync({
       });
     const timer = setTimeout(read, ALERT_WORKFLOW_READ_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [alertWorkflowActive, alertWorkflowSymbol, listingDeps, updateRoute]);
+  }, [alertWorkflowActive, alertWorkflowSymbol, route.values["price:session"], listingDeps, updateRoute]);
 }

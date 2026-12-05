@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { assetDataProvider } from "../../capabilities";
+import { materializeDetachedLayouts } from "../../core/state/app/layout";
 import { AppPersistence } from "../../data/app-persistence";
+import { normalizeConfigForSave, normalizeLoadedConfig } from "../../data/config/store/normalize";
 import { TickerRepository } from "../../data/ticker-repository";
 import { createDefaultConfig, createPaneInstance } from "../../types/config";
 import type { DataProvider } from "../../types/data-provider";
@@ -21,6 +23,9 @@ import { filingsPlugin } from "../builtin/composite/filings";
 import { optionsVolatilityPlugin } from "../builtin/composite/options-volatility";
 import { ownershipPlugin } from "../builtin/composite/ownership";
 import { tickerCorePlugin } from "../builtin/composite/ticker-core";
+import { newsPlugin } from "../builtin/markets/news";
+import { hashString } from "../../news/rss-hash";
+import { createTestArticle } from "../../test-support/news";
 import { registeredStateNamespace } from "../test-fixture";
 import { resolveShellVisibleLayout } from "../../components/layout/shell/visible-layout";
 import { expandBuiltinPluginGroups } from "../ownership";
@@ -28,11 +33,62 @@ import { composeBuiltinPlugin } from "../builtin/plugin-module";
 import { useAssetData, usePluginAppActions } from "../runtime";
 import { usePluginRenderContext } from "../runtime/context";
 import { PluginRegistry } from "./index";
+import { createPluginTeamState } from "../team-state";
+import { firstPartyTeamStorageId } from "../../team/state-keys";
+import { getLanguage, registerTranslations, setLanguage, tPlugin } from "../../i18n";
 import { createTestDataProvider, createTestFinancials, createTestQuote } from "../../test-support/data-provider";
 
 const dataProvider: DataProvider = createTestDataProvider({
   getTickerFinancials: async () => createTestFinancials(),
   getQuote: async (symbol) => createTestQuote({ symbol, price: 1 }),
+});
+
+test("upgrading seeds public legacy headlines from real saved owners but keeps Story content and controls in the layout", async () => {
+  const registry = createRegistry();
+  await registry.register(newsPlugin);
+  await registry.register(tickerCorePlugin);
+  expect(registeredStateNamespace(registry.panes.get("ticker-research")!.component)).toBe("ticker-research");
+  const config = createDefaultConfig("/tmp/gloom-news-upgrade");
+  const top = createPaneInstance("news-top", { instanceId: "custom-top" });
+  const ticker = createPaneInstance("ticker-research", { instanceId: "ticker-detail:test" });
+  const story = createPaneInstance("news-story", { instanceId: "news-story:test" });
+  const article = createTestArticle("legacy-rss");
+  const rss = { ...article, id: hashString(`${article.url}|${article.title}`), publishedAt: article.publishedAt.toISOString() };
+  const wire = { ...rss, id: "unscoped-cloud-story", items: [] };
+  const storyState = { pluginState: { news: { "story:v2": [rss] } } };
+  const topState = { pluginState: { news: { "top:curated:selectedArticleId": rss.id, "top:curated:search": "market" } } };
+  const tickerState = { activeTabId: "news", pluginState: { "ticker-research": { "selectedArticleId:AAPL": rss.id } } };
+  const layout = {
+    dockRoot: null,
+    instances: [top, ticker, story],
+    detached: [],
+    floating: [top, ticker, story].map((pane, index) => ({ instanceId: pane.instanceId, x: 0, y: index * 20, width: 80, height: 20 })),
+  };
+  const saved = { ...config, layout, activeLayoutIndex: 0, layouts: [{ name: "News", layout, paneState: {
+    [top.instanceId]: { pluginState: { news: { ...topState.pluginState.news, "top:curated:articles:v2": [wire, rss], "top:curated:articles": [wire] } } },
+    [ticker.instanceId]: { ...tickerState, pluginState: { "ticker-research": {
+      ...tickerState.pluginState["ticker-research"], "articles:AAPL::v2": [rss],
+    } } },
+    [story.instanceId]: storyState,
+  } }] };
+  const { config: loaded, needsSave } = normalizeLoadedConfig(JSON.parse(JSON.stringify(saved)), config.dataDir);
+  expect(needsSave).toBe(true);
+  const kept = { [top.instanceId]: topState, [ticker.instanceId]: tickerState, [story.instanceId]: storyState };
+  expect(loaded.layouts[0]?.paneState).toEqual(kept);
+  expect(normalizeConfigForSave(saved).layouts[0]?.paneState).toEqual(kept);
+  expect(normalizeConfigForSave(loaded).layouts[0]?.paneState).toEqual(kept);
+  registry.seedLegacyNewsSnapshots(materializeDetachedLayouts(loaded));
+  const scope = JSON.stringify([null, false, false]);
+  expect(registry.newsPaneSnapshots.read(top, "news", "top:curated:articles:v2", scope)).toMatchObject([rss]);
+  expect(registry.newsPaneSnapshots.read(ticker, "news", "articles:AAPL::v2", scope)).toMatchObject([rss]);
+
+  await expect(registry.register({
+    id: "duplicate-news-pane", name: "Conflicting pane", version: "1.0.0", panes: [newsPlugin.panes![0]!],
+  })).rejects.toThrow();
+  registry.unregister("duplicate-news-pane");
+  registry.unregister("ticker-core");
+  expect(registry.newsPaneSnapshots.read(top, "news", "top:curated:articles:v2", scope)).toMatchObject([rss]);
+  expect(registry.newsPaneSnapshots.read(top, "duplicate-news-pane", "top:curated:articles:v2", scope)).toBeNull();
 });
 
 let currentRegistry: PluginRegistry | null = null;
@@ -72,6 +128,19 @@ function plugin(id: string, setup: (ctx: GloomPluginContext) => void): GloomPlug
   };
 }
 
+test("team state keeps its storage ids without registering them as plugin namespaces", async () => {
+  const registry = createRegistry();
+  const names = firstPartyTeamStorageId("team:names");
+  const brief = firstPartyTeamStorageId("team:brief");
+  expect([names, brief]).toEqual(["private-names", "team-brief"]);
+  for (const id of ["team:names", names.toUpperCase(), brief, "draft state", "notes\n"]) {
+    await expect(registry.register(plugin(id, () => {}))).rejects.toThrow("invalid or reserved");
+    await expect(registry.register({ ...plugin("example", () => {}), stateId: id })).rejects.toThrow("invalid or reserved");
+    expect(() => createPluginTeamState(id)).toThrow("invalid or reserved");
+  }
+  await registry.register({ ...plugin("example", () => {}), stateId: "example.v2" });
+});
+
 function contextMenuLabels(items: ReturnType<PluginRegistry["getContextMenuItems"]>): string[] {
   return items.flatMap((item) => item.type === "divider" || !item.label ? [] : [item.label]);
 }
@@ -84,6 +153,36 @@ afterEach(() => {
 });
 
 describe("PluginRegistry lifecycle", () => {
+  test("plugin translation disposal runs on unregister and setup failure", async () => {
+    const registry = createRegistry();
+    const previousLanguage = getLanguage();
+    const pluginId = "translation-owner";
+    const read = () => tPlugin(pluginId, "status", "Ready");
+    let dispose: (() => void) | undefined;
+    const translatedPlugin = {
+      id: pluginId,
+      name: "Translation Owner",
+      version: "1.0.0",
+      setup() { dispose = registerTranslations(pluginId, "es", { status: "Listo" }); },
+      dispose() { dispose?.(); },
+    };
+    setLanguage("es");
+    try {
+      await registry.register(translatedPlugin);
+      expect(read()).toBe("Listo");
+      registry.unregister(pluginId);
+      expect(read()).toBe("Ready");
+      await expect(registry.register({ ...translatedPlugin, setup() {
+        translatedPlugin.setup();
+        throw new Error("setup failed after translation registration");
+      } })).rejects.toThrow("setup failed after translation registration");
+      expect(read()).toBe("Ready");
+    } finally {
+      dispose?.();
+      setLanguage(previousLanguage);
+    }
+  });
+
   test("rejects retired built-in module ids", async () => {
     const registry = createRegistry();
 
@@ -269,7 +368,7 @@ describe("Market Overview's successors", () => {
       expect(registry.getConfigState(pluginId, "priceLevels")).toBe("kept");
     }
 
-    const paneIds = ["world-venue-map", "world-indices", "equity-screener", "commodities-energy", "crypto-board", "attention", "correlation"];
+    const paneIds = ["fx-matrix", "world-indices", "equity-screener", "commodities-energy", "crypto-board", "attention", "correlation"];
     const instances = paneIds.map((paneId) => createPaneInstance(paneId, { instanceId: `${paneId}:main`, binding: { kind: "none" } }));
     const layout = {
       dockRoot: null,
@@ -311,7 +410,7 @@ describe("Ticker Research's successors", () => {
       "earnings-calls": pane("earnings-calls"),
       "earnings-calls tab": tab("earnings-calls"),
       "supply-chain": pane("supply-chain"),
-      "hiring tab": tab("hiring-momentum"),
+      "jobs tab": tab("jobs"),
       attention: pane("attention"),
       backtest: pane("backtest"),
       seasonality: pane("seasonality"),
@@ -326,7 +425,7 @@ describe("Ticker Research's successors", () => {
       "earnings-calls": "macro",
       "earnings-calls tab": "macro",
       "supply-chain": "ticker-research",
-      "hiring tab": "ticker-research",
+      "jobs tab": "ticker-research",
       attention: "market-overview",
       backtest: "ticker-research",
       seasonality: "ticker-research",
@@ -341,7 +440,7 @@ describe("Ticker Research's successors", () => {
   test("hide only their own panes, and name themselves where something of theirs would open hidden", async () => {
     const registry = createRegistry();
     for (const plugin of successors) await registry.register(plugin);
-    const paneIds = ["ticker-research", "options", "holders", "fixed-income", "earnings-ripple", "supply-chain", "backtest", "econ-calendar", "world-venue-map"];
+    const paneIds = ["ticker-research", "options", "holders", "fixed-income", "earnings-ripple", "supply-chain", "backtest", "econ-calendar", "world-indices"];
     const instances = paneIds.map((paneId) => createPaneInstance(paneId, { instanceId: `${paneId}:main`, binding: { kind: "fixed", symbol: "AAPL" } }));
     const layout = {
       dockRoot: null,
@@ -354,7 +453,7 @@ describe("Ticker Research's successors", () => {
       return resolveShellVisibleLayout(layout, disabledPaneIds, registry.panes).instances.map((instance) => instance.paneId);
     };
     // The retired Ticker Research group still includes Credit & Fixed Income; Rates & Macro and Global Markets do not.
-    expect(visiblePanes(expandBuiltinPluginGroups(["ticker-research"]))).toEqual(["econ-calendar", "world-venue-map"]);
+    expect(visiblePanes(expandBuiltinPluginGroups(["ticker-research"]))).toEqual(["econ-calendar", "world-indices"]);
     expect(visiblePanes(["ownership"])).toEqual(paneIds.filter((paneId) => paneId !== "holders"));
 
     const off = (pluginId: string) => [pluginId];
@@ -481,6 +580,20 @@ describe("PluginRegistry capabilities", () => {
     });
 
     expect(registry.getEnabledCapabilities("asset-data").map((entry) => entry.sourceId)).toEqual(["source-b"]);
+  });
+
+  test("refuses a capability without an id and leaves the plugin unregistered", async () => {
+    const registry = createRegistry();
+    await expect(registry.register({
+      id: "source-plugin",
+      name: "Source Plugin",
+      version: "1.0.0",
+      capabilities: [source("source-a"), { ...source("source-b"), id: undefined } as never],
+    })).rejects.toThrow('Plugin "source-plugin" registered a capability');
+
+    expect(registry.allPlugins.has("source-plugin")).toBe(false);
+    expect(registry.getCapability("asset-data.source-a")).toBeNull();
+    expect(registry.getEnabledCapabilities("asset-data")).toEqual([]);
   });
 
   test("can skip plugin capability handlers in renderer registries", async () => {

@@ -6,6 +6,7 @@ import { takeOption } from "../tui-benchmark-harness";
 import { cacheDir } from "./browser";
 import { readPluginLock } from "./plugin-lock";
 import type { AuditElement, AuditMeasure, AuditTextRun } from "./ui-audit-measure";
+import { describeReach, type ReachMeasure } from "./reach-measure";
 import { FITTED } from "./ui-audit-report";
 
 /**
@@ -32,9 +33,10 @@ import { FITTED } from "./ui-audit-report";
  * recording did not have: the plugin's code and data are the same, so the
  * change under check made it. With no recording to compare with, a registry
  * plugin's values warn. Built-in panes and the plugins bundled by `bun.lock`
- * always fail.
+ * always fail. Research tabs that registry plugins add to a built-in pane
+ * are attributed to the contributing plugin and only warn.
  *
- *   bun run check:ui-tokens [--shard 0/4] [--only DOCS,LAY] [--widths 640,1280] [--replay <dir>]
+ *   bun run check:ui-tokens [--shard 0/2] [--only DOCS,LAY] [--widths 640,1280] [--replay <dir>]
  *                           [--record] [--out <dir>] [--web <dir>] [--no-build] [--root <checkout>]
  *   bun run check:ui-tokens --results <run>[,<run>] [--replay <dir>]    check runs already made
  *
@@ -52,7 +54,14 @@ export const PANE_INSET = 8;
 /** Subpixel layout and rounding: 7.6 is the inset, 7 is not. */
 const TOLERANCE = 0.5;
 
-export type TokenMeasure = "font size" | "font weight" | "radius" | "inset";
+export type TokenMeasure = "font size" | "font weight" | "radius" | "inset" | "reach";
+
+/**
+ * The window height each pane view is measured at once more, for content cut
+ * off with nothing to scroll it into view (reach-measure.ts): a short desktop
+ * window, about 400px of pane.
+ */
+export const REACH_HEIGHT = 480;
 
 export interface TokenViolation {
   view: string;
@@ -60,6 +69,7 @@ export interface TokenViolation {
   token: string;
   /** The plugin whose pane it is, for a plugin's view. */
   plugin?: string;
+  pluginTab?: true;
   width: number;
   measure: TokenMeasure;
   value: number;
@@ -73,9 +83,11 @@ export interface ResultLine {
   kind: "pane" | "shell";
   token: string;
   plugin?: string;
+  pluginTab?: true;
   view: string;
   width: number;
   measure: AuditMeasure;
+  reach?: ReachMeasure & { height: number };
 }
 
 export interface TokenAllowance {
@@ -118,7 +130,7 @@ export function violationsOf(result: ResultLine): TokenViolation[] {
   const found = new Map<string, TokenViolation>();
   const add = (measure: TokenMeasure, value: number, component: string, chain: string, sample: string) => {
     const key = `${measure}|${value}|${component}`;
-    if (!found.has(key)) found.set(key, { view: result.id, token: result.token, ...(result.plugin ? { plugin: result.plugin } : {}), width: result.width, measure, value, component, chain, sample });
+    if (!found.has(key)) found.set(key, { view: result.id, token: result.token, ...(result.plugin ? { plugin: result.plugin } : {}), ...(result.pluginTab ? { pluginTab: true } : {}), width: result.width, measure, value, component, chain, sample });
   };
   for (const run of result.measure.texts ?? []) {
     if (fitted(run)) continue;
@@ -134,6 +146,8 @@ export function violationsOf(result: ResultLine): TokenViolation[] {
       if (!near(radius, TOKEN_RADII)) add("radius", radius, element.component, element.chain, element.text ?? "");
     }
   }
+  // Content out of reach is one fault however far it runs: the value is 0, so a known one stays known as data moves.
+  for (const entry of result.reach?.unreachable ?? []) add("reach", 0, entry.component, entry.path, describeReach(entry));
   return [...found.values()];
 }
 
@@ -175,6 +189,7 @@ export interface TokenCheck {
 /** Whether a value off the tokens in a registry plugin's view is the plugin's own (warned) rather than the change's. */
 function pluginsOwn(violation: TokenViolation, registry: RegistryPolicy | undefined): boolean {
   if (!registry || !violation.plugin || !registry.plugins.has(violation.plugin)) return false;
+  if (violation.pluginTab) return true;
   if (!registry.known) return true;
   // A view the recording did not measure has nothing to compare with.
   if (!registry.known.views.includes(viewKey(violation.view, violation.width))) return true;
@@ -218,9 +233,13 @@ const HOW = {
   "font weight": `${TOKEN_WEIGHTS.join(" or ")} (var(--gloom-weight-regular|bold))`,
   radius: `${TOKEN_RADII.join(", ")}px (0 for bars and tables, var(--gloom-radius-sm|md|lg|full))`,
   inset: `at least ${PANE_INSET}px from the pane's left edge (var(--gloom-inset); the kit's states, rows and readers take it)`,
+  reach: "nothing cut off where it cannot scroll: a body taller than its box goes in a ScrollBox or DetailScrollBody (docs/pane-conventions.md, Stack)",
 } satisfies Record<TokenMeasure, string>;
 
 export function describe(violation: TokenViolation): string {
+  if (violation.measure === "reach") {
+    return `${violation.view} at ${violation.width}x${REACH_HEIGHT}px: ${violation.sample}; ${HOW.reach}`;
+  }
   const unit = violation.measure === "font weight" ? "" : "px";
   const sample = violation.sample ? ` "${violation.sample.slice(0, 40)}"` : "";
   return `${violation.view} at ${violation.width}px: ${violation.measure} ${violation.value}${unit} from ${violation.component || "?"}${sample} (${violation.chain.split("<").slice(0, 4).join(" < ")}); the token set is ${HOW[violation.measure]}`;
@@ -260,14 +279,16 @@ async function main(): Promise<void> {
     const widths = takeOption(args, "--widths") ?? "640,1280";
     const web = resolve(takeOption(args, "--web") ?? cacheDir("ui-tokens-web"));
     const build = !args.includes("--no-build");
+    const offlineConcurrency = takeOption(args, "--concurrency") ?? process.env.UI_TOKENS_CONCURRENCY ?? "2";
     const audit = (pass: { out: string; offline: boolean; build: boolean }) => {
       const command = [
         "bun", join(import.meta.dir, "ui-audit.ts"), "--registry", "--no-shots", "--no-report", "--themes", "white",
         "--widths", widths,
+        "--reach-height", String(REACH_HEIGHT),
         "--out", pass.out,
         "--web", web,
         "--replay", replayDir,
-        ...(pass.offline ? ["--offline"] : []),
+        ...(pass.offline ? ["--offline", "--concurrency", offlineConcurrency] : []),
         ...(pass.build ? ["--build"] : []),
         ...(shard ? ["--shard", shard] : []),
         ...(only ? ["--only", only] : []),
@@ -314,10 +335,10 @@ async function main(): Promise<void> {
     "",
     `${views.size} views of ${functions.size} functions and shell views, at ${[...new Set(results.map((result) => result.width))].join(" and ")}px.`,
     failing.length
-      ? `**${failing.length} values outside the tokens.** Use the design system's tokens (docs/pane-conventions.md, "Design system"), or add an entry with its reason to \`src/architecture/ui-tokens-allowlist.json\`:`
-      : `Every value is on the tokens or allowed (${allowed.length} allowed by \`src/architecture/ui-tokens-allowlist.json\`).`,
+      ? `**${failing.length} values outside the tokens or content out of reach.** Use the design system's tokens (docs/pane-conventions.md, "Design system") and scroll what does not fit, or add an entry with its reason to \`src/architecture/ui-tokens-allowlist.json\`:`
+      : `Every value is on the tokens or allowed (${allowed.length} allowed by \`src/architecture/ui-tokens-allowlist.json\`), and every pane's content can be scrolled to in a window ${REACH_HEIGHT}px tall.`,
     ...failing.map((violation) => `- ${describe(violation)}${violation.plugin && registry?.plugins.has(violation.plugin) ? " (a registry plugin's view: its code and data are the snapshot's, and the recording did not have this value)" : ""}`),
-    ...(warned.length ? ["", `Warnings, not failures: ${warned.length} values in registry plugins' views are the plugins' own (${recorded}). Their authors fix them in the plugins' repos:`, ...warned.map((violation) => `- ${describe(violation)}`)] : []),
+    ...(warned.length ? ["", `Warnings, not failures: ${warned.length} values in registry plugins' research tabs or views (${recorded}). Their authors fix them in the plugins' repos:`, ...warned.map((violation) => `- ${describe(violation)} (${violation.plugin})`)] : []),
     ...(failedViews.length ? ["", `Not measured (the function did not open): ${failedViews.join(", ")}.`] : []),
     ...(unused.length ? ["", `Allowlist entries nothing matched this run (an offline run draws less): ${unused.join(", ")}.`] : []),
   ];

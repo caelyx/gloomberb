@@ -7,6 +7,9 @@ import {
   reconcileAppSessionSnapshot,
   type AppSessionSnapshot,
 } from "../../../../core/state/session-persistence";
+import { withoutExcludedAccountPortfolios } from "../../../../brokers/broker-portfolio-sync";
+import { assertKeepsAnAccount } from "../../../../brokers/account-choice";
+import { peekPersistedBrokerAccounts } from "../../../../brokers/account-cache";
 import { saveConfig, watchExternalConfigChanges } from "../../../../data/config/store";
 import { pluginAutoUpdateEnabled } from "../../../../plugins/auto-update";
 import { startNodePluginAutoUpdates } from "../../../../plugins/auto-update-node";
@@ -18,6 +21,7 @@ import type { RemoteControlRequest, RemoteControlResponse } from "../../../../re
 import { installCrashReporter } from "../../../../telemetry/crash-reports";
 import { createNodeCrashReporterHost } from "../../../../telemetry/crash-reports-node";
 import { createStallClocks } from "../../../../telemetry/stall-clocks";
+import { readWindowsTimeoutClock } from "../../../../telemetry/windows-time";
 import { installStallReporter, parseStallEvent, recordStall } from "../../../../telemetry/stall-reports";
 import { createNodeStallReporterHost } from "../../../../telemetry/stall-reports-node";
 import { installUpdateFailureReporter, reviewLastUpdateAttempt } from "../../../../telemetry/update-failures";
@@ -26,7 +30,7 @@ import type { AppConfig } from "../../../../types/config";
 import { linkDesktopCommands } from "../../../../updater/command-names";
 import { debugLog } from "../../../../utils/debug-log";
 import { setStallClocks, setStallSink, startMainThreadStallMonitor } from "../../../../utils/main-thread-stall";
-import type { DesktopSharedStateSnapshot } from "../../../../types/desktop-window";
+import type { DesktopSharedStateSnapshot, DesktopWindowInfo, OtherWindowTab } from "../../../../types/desktop-window";
 import type {
   ContextMenuSelectMessage,
   DesktopBackendRequest,
@@ -59,12 +63,12 @@ import { DesktopWindowController } from "../../../desktop/window-controller";
 import { SequentialWindowHost } from "../../../desktop/sequential-window-host";
 import { createExtraWindowId, MAIN_WINDOW_ID } from "../../../desktop/screen-setup";
 import type { OpenWindowSpec } from "../../../desktop/window-host";
-import type { DesktopWindowInfo, OtherWindowTab } from "../../../../types/desktop-window";
 import { desktopScreenSetupStore } from "./screen-setup-file";
 import { handleDesktopBackendRequest } from "./backend-requests";
 import { detectDesktopInstallKind, removeUpdateAsides } from "./update";
 import { removeLegacyMacApp } from "./app-name";
 import { DesktopCapabilityBridge } from "./capability-bridge";
+import { createDeepLinkInbox } from "./deep-link-inbox";
 import { DesktopDetachedWindowManager } from "./detached-windows";
 import { handleDesktopHostRequest } from "./host-requests";
 import { handleHttpFetch } from "./http-fetch";
@@ -72,6 +76,7 @@ import { DesktopHttpStreamBridge } from "./http-stream";
 import { initializeDesktopBackend, joinDesktopBackendLaunch } from "./initialization";
 import { applyMacosDockIcon } from "./macos-dock-icon";
 import { handleDesktopPluginStateRequest } from "./plugin-state";
+import { handleDesktopViewResourceRequest } from "./view-resources";
 import { scheduleDesktopRelaunch } from "./relaunch";
 import { createDesktopRpcRegistry } from "./rpc-registry";
 import { measureRpcTraffic } from "./rpc-timing";
@@ -85,6 +90,7 @@ import {
 } from "./snapshot-commit";
 import { createDesktopWorkspace, type DesktopWorkspace } from "./workspace";
 import { handleDesktopWorkspaceRequest } from "./workspace/requests";
+import { errorMessage } from "../../../../utils/errors";
 
 export type DesktopRpc = ReturnType<typeof BrowserView.defineRPC<ElectrobunDesktopRpcSchema>>;
 
@@ -92,7 +98,6 @@ export type DesktopRpc = ReturnType<typeof BrowserView.defineRPC<ElectrobunDeskt
 const QUIT_FALLBACK_MS = 2_500;
 /** How long after the main window is up the app looks for its `gloomberb` command to add `gloom` beside it. */
 const COMMAND_LINK_DELAY_MS = 10_000;
-const MAX_PENDING_DEEP_LINKS = 20;
 
 function summarizeError(error: unknown): string {
   return error instanceof Error ? error.stack ?? error.message : String(error);
@@ -102,30 +107,17 @@ function remoteFailure(code: string, message: string): RemoteControlResponse {
   return { ok: false, error: { code, message } };
 }
 
-function isGloomberbDeepLink(rawUrl: string): boolean {
-  try {
-    return new URL(rawUrl).protocol === "gloomberb:";
-  } catch {
-    // Intentional ignore: a URL that does not parse is no gloomberb: deep link.
-    return false;
-  }
-}
-
 /**
- * Everything the desktop Bun process holds for its windows: the config and
- * services they share, the workspace that owns popped-out panes, the native
- * windows and one RPC channel per window. Request handlers read and change it
- * through this object.
+ * Everything the desktop Bun process holds for its windows: the config and services they share, the
+ * workspace that owns popped-out panes, the native windows and one RPC channel per window.
  */
 export class DesktopBackend {
   config: AppConfig | null = null;
   services: AppServices | null = null;
   workspace: DesktopWorkspace | null = null;
   /**
-   * Every window and screen goes through these: the host, which opens
-   * native windows one at a time, and the full windows' placement on the
-   * screens. `nativeWindows` is the Electrobun host under it, for the calls
-   * only this shell makes.
+   * Every window and screen goes through these: the host, which opens native windows one at a time, and
+   * the full windows' placement on the screens.
    */
   windowHost: SequentialWindowHost | null = null;
   windowController: DesktopWindowController | null = null;
@@ -168,7 +160,10 @@ export class DesktopBackend {
   private commandLinksScheduled = false;
   private remoteControlServer: RemoteControlServer | null = null;
   private stopWatchingConfig: (() => void) | null = null;
-  private readonly pendingDeepLinks: string[] = [];
+  private readonly deepLinks = createDeepLinkInbox({
+    deliver: (url) => this.deliverDeepLink(url),
+    log: (message) => console.error(message),
+  });
   private readonly contextMenuRequestRpcs = new Map<string, DesktopRpc>();
   /** Extra windows open once the main window has drawn, like popped-out panes. */
   private extraWindowsAllowed = false;
@@ -177,11 +172,7 @@ export class DesktopBackend {
   private lastOtherWindowTabs = "[]";
   private quitting = false;
 
-  /**
-   * Makes the window host, opens the main window where it was left on these
-   * screens, and starts watching them. Extra windows open once the main
-   * window has its data.
-   */
+  /** Makes the window host, opens the main window where it was left on these screens, and starts watching them. */
   startWindows(): void {
     if (this.windowHost) return;
     const shell = new ElectrobunWindowHost({
@@ -212,17 +203,12 @@ export class DesktopBackend {
       if (event.type !== "visibility" || !this.rpcs.isWindowRpcReady(event.id)) return;
       this.rpcs.getWindowRpc(event.id)?.send["desktop.windowVisibility"]({ visible: event.visible });
     });
-    // A quit from outside the app (the Dock, logging out) does not come
-    // through `quit`: where the windows are is written here. Registered
-    // before the main window opens, so it runs before the shell's own
-    // handlers wait for the windows to go.
+    // A quit from outside the app (the Dock, logging out) does not come through `quit`: where the windows are is written here.
     Electrobun.events.on("before-quit", () => {
       stopInstallCommands();
       if (!this.quitting) this.windowController?.flush();
     });
-    // The launch restores plugins that moved into their own repositories in
-    // this process, after the services are up; the main window brings each
-    // in as it lands. Its init carries where the restore was then.
+    // The launch restores plugins that moved into their own repositories in this process, after the services are up.
     subscribePluginSeed(() => {
       const seed = getPluginSeedProgress();
       if (seed) this.readyMainWindowRpc()?.send["plugins.seedProgress"]({ seed });
@@ -362,10 +348,7 @@ export class DesktopBackend {
     return windowId;
   }
 
-  /**
-   * Shows a pane wherever it is: brings its window forward, on its tab, and
-   * has that window focus it. False when no window holds it.
-   */
+  /** Shows a pane wherever it is: brings its window forward, on its tab, and has that window focus it. */
   async focusPaneAnywhere(paneId: string): Promise<boolean> {
     const workspace = this.requireWorkspace();
     const config = this.config;
@@ -400,11 +383,7 @@ export class DesktopBackend {
     this.workspace?.forgetWindow(windowId);
   }
 
-  /**
-   * Closes every window but the main one, without forgetting the extra
-   * ones, which open again at the next launch or session. Where each window
-   * is, the main one included, is written first.
-   */
+  /** Closes every window but the main one, without forgetting the extra ones, which open again at the next launch or session. */
   closeAllWindows(): void {
     this.detachedWindows.closeAll();
     const controller = this.windowController;
@@ -473,9 +452,8 @@ export class DesktopBackend {
   }
 
   /**
-   * Opens services for `nextConfig` and waits for its plugins to register
-   * before the capabilities, workspace and popped-out windows are built on
-   * them. Launch and an imported config both start this way.
+   * Opens services for `nextConfig` and waits for its plugins to register before the capabilities,
+   * workspace and popped-out windows are built on them.
    */
   async startServices(nextConfig: AppConfig): Promise<{ config: AppConfig; services: AppServices }> {
     this.setConfig(nextConfig);
@@ -486,6 +464,7 @@ export class DesktopBackend {
       config,
       ...backendPlugins,
     });
+    services.pluginRegistry.seedLegacyNewsSnapshots(nextConfig);
     this.services = services;
     await services.ready;
     this.syncConfigAccessors();
@@ -500,9 +479,8 @@ export class DesktopBackend {
   }
 
   /**
-   * A `gloom` command run beside the app writes the same config.json (an
-   * alert, a setting, a watchlist): the change is taken in and shown in every
-   * window, so no save of the app's copy writes over it.
+   * A `gloom` command run beside the app writes the same config.json (an alert, a setting, a watchlist):
+   * the change is taken in and shown in every window, so no save of the app's copy writes over it.
    */
   private watchConfigWrittenElsewhere(dataDir: string): void {
     this.stopWatchingConfig?.();
@@ -569,6 +547,7 @@ export class DesktopBackend {
     rpc = BrowserView.defineRPC<ElectrobunDesktopRpcSchema>({
       handlers: {
         requests: {
+          "runtime.clock": readWindowsTimeoutClock,
           "backend.request": async ({ method, payload }) => {
             const request = {
               method,
@@ -593,16 +572,17 @@ export class DesktopBackend {
     return rpc;
   }
 
-  openDeepLink(rawUrl: string): void {
-    if (!isGloomberbDeepLink(rawUrl)) return;
+  /** A link the OS handed the app, as it came: anything but a gloomberb: link is dropped. */
+  openDeepLink(rawUrl: unknown): void {
+    this.deepLinks.receive(rawUrl);
+  }
+
+  private deliverDeepLink(url: string): boolean {
     const rpc = this.readyMainWindowRpc();
-    if (!rpc) {
-      this.pendingDeepLinks.push(rawUrl);
-      if (this.pendingDeepLinks.length > MAX_PENDING_DEEP_LINKS) this.pendingDeepLinks.shift();
-      return;
-    }
+    if (!rpc) return false;
     this.focusWindow(MAIN_WINDOW_RPC_KEY);
-    rpc.send["desktop.deepLink"]({ url: rawUrl });
+    rpc.send["desktop.deepLink"]({ url });
+    return true;
   }
 
   trackContextMenuRequest(requestId: string, rpc: DesktopRpc): void {
@@ -709,6 +689,12 @@ export class DesktopBackend {
       getLayout: () => this.config!.layout,
       updateBrokerInstance: async (instanceId, values, options = {}) => {
         const config = this.requireConfig();
+        const current = config.brokerInstances.find((instance) => instance.id === instanceId);
+        if (current && options.excludedAccounts) {
+          // The accounts the profile shows now, as its last sync saved them.
+          const shown = peekPersistedBrokerAccounts(services.pluginRegistry.persistence.resources, current) ?? [];
+          assertKeepsAnAccount(current, shown, options.excludedAccounts);
+        }
         let found = false;
         const brokerInstances = config.brokerInstances.map((instance) => {
           if (instance.id !== instanceId) return instance;
@@ -720,14 +706,16 @@ export class DesktopBackend {
             enabled: options.enabled ?? instance.enabled,
             connectionMode: typeof nextValues.connectionMode === "string" ? nextValues.connectionMode : instance.connectionMode,
             config: nextValues,
+            ...(options.excludedAccounts ? { excludedAccounts: options.excludedAccounts } : {}),
           };
         });
         if (!found) return;
 
-        const nextConfig = {
+        const updatedConfig = {
           ...config,
           brokerInstances,
         };
+        const nextConfig = options.excludedAccounts ? withoutExcludedAccountPortfolios(updatedConfig, instanceId) : updatedConfig;
         if (this.workspace) {
           await this.commitDesktopSnapshot(this.workspace.replaceConfig(nextConfig, { layoutChanged: false }));
           return;
@@ -748,7 +736,7 @@ export class DesktopBackend {
   ): Promise<ElectrobunBackendInit> {
     const init = await initializeDesktopBackend(this, rpc, payload);
     if (init.windowKind === "main") {
-      this.flushPendingDeepLinks();
+      this.deepLinks.flush();
       void this.ensureRemoteControlServer().catch((error) => {
         console.error("[remote] desktop control endpoint failed", summarizeError(error));
       });
@@ -759,12 +747,8 @@ export class DesktopBackend {
   }
 
   /**
-   * An install from before the rename updates its bundle in place and keeps
-   * only the `gloomberb` command its installer linked, so the app adds `gloom`
-   * beside it. First, a Mac `Gloomberb.app` left beside this `Gloom.app` goes,
-   * its links moved here. That looks through PATH, which can hold a slow
-   * network folder, so it runs a while after the main window is up and never
-   * in its way.
+   * An install from before the rename updates its bundle in place and keeps only the `gloomberb` command
+   * its installer linked, so the app adds `gloom` beside it.
    */
   private scheduleCommandLinks(): void {
     if (this.commandLinksScheduled) return;
@@ -792,12 +776,6 @@ export class DesktopBackend {
     timer.unref?.();
   }
 
-  private flushPendingDeepLinks(): void {
-    if (this.pendingDeepLinks.length === 0) return;
-    const urls = this.pendingDeepLinks.splice(0);
-    for (const url of urls) this.openDeepLink(url);
-  }
-
   private async forwardRemoteControlRequest(request: RemoteControlRequest): Promise<RemoteControlResponse> {
     const rpc = this.readyMainWindowRpc();
     if (!rpc) {
@@ -811,7 +789,7 @@ export class DesktopBackend {
     } catch (error) {
       return remoteFailure(
         "remote_forward_error",
-        error instanceof Error ? error.message : String(error),
+        errorMessage(error),
       );
     }
   }
@@ -872,6 +850,7 @@ export class DesktopBackend {
       case "desktop.syncMainState":
       case "desktop.setThemePreview":
       case "desktop.replaceDetachedPaneState":
+      case "desktop.setPaneBusy":
       case "desktop.popOutPane":
       case "desktop.dockDetachedPane":
       case "desktop.closeDetachedPane":
@@ -892,7 +871,7 @@ export class DesktopBackend {
         // launch of its own: that is `init`'s.
         return joinDesktopBackendLaunch(this).then(takeExternalPluginBundles);
       case "plugins.install":
-        return desktopPluginManager.install(request.payload.ref, request.payload.pin);
+        return desktopPluginManager.install(request.payload.ref, request.payload.pin, { reviewed: request.payload.reviewed });
       case "plugins.update":
         return desktopPluginManager.update(request.payload.directory, request.payload.pin);
       case "plugins.remove":
@@ -933,14 +912,15 @@ export class DesktopBackend {
       case "ticker.save":
       case "ticker.delete":
       case "config.save":
+      case "config.claimReleaseNotes":
       case "config.resetAllData":
       case "config.export":
       case "config.import":
       case "session.set":
       case "session.delete":
-      case "resources.set":
-      case "resources.delete":
         return handleDesktopBackendRequest(this, rpc, request);
+      case "resources.sync":
+        return handleDesktopViewResourceRequest(this.requireServices(), request);
       default: {
         const exhaustive: never = request;
         throw new Error(`Unknown backend request: ${String(exhaustive)}`);

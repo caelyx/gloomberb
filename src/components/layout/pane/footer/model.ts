@@ -2,8 +2,9 @@ import type { ContextMenuItem } from "../../../../types/context-menu";
 import { t, tf } from "../../../../i18n";
 import { type CompanyFrom, companyFromLabel } from "../../../../types/company-from";
 import { displayWidth } from "../../../../utils/format";
-import { formatShortDate } from "../../../../utils/datetime-format";
+import { readerStampParts } from "../../../../utils/datetime-format";
 import { readableStatus } from "../../../../utils/reason-codes";
+import { statusLineShortenings, wordCuts } from "../../../../utils/status-line-fit";
 import { getShortcutHintWidth } from "../../../ui/shortcut-hint";
 import { KEY_HINT_GAP_PX, keycapText, keyHintCells, keyHintTitle, keyHintWords } from "../../../ui/key-hint-words";
 
@@ -11,83 +12,34 @@ export interface PaneFooterRegistration {
   order?: number;
   info?: PaneFooterSegment[];
   hints?: PaneHint[];
-  /**
-   * Extra entries for the pane menu (the "..." button, `.`), for actions that
-   * have no footer key of their own: sort a table, change a filter, close a
-   * tab. The menu already lists every hint, so do not repeat those here.
-   */
+  /** Extra pane menu entries (`.`) for actions without a footer key; do not repeat hints here. */
   menu?: ContextMenuItem[];
-  /**
-   * Keys bound while the pane is focused but not drawn in the footer, for an
-   * action that already shows its key where it sits (an empty state's button).
-   */
+  /** Keys bound while focused but omitted from the footer (e.g. shown on an empty-state button). */
   keys?: PaneHint[];
 }
 
 export interface PaneFooterSegment {
   id: string;
   parts: PaneFooterPart[];
-  /**
-   * Desktop affordance; parts retain the terminal representation. `clock` is
-   * data a source delivers late: build it with {@link delayedFooterSegment}.
-   */
+  /** Desktop/web icon; `parts` keeps the terminal form. Build `clock` via {@link delayedFooterSegment}. */
   icon?: "warning" | "clock";
-  /**
-   * The segment only dates the pane's data (`as of 2026-10-05`). A `gloomberb
-   * shot` whose status line already dates that data leaves it out, so the
-   * date is not said twice, and gives it up before its status line is cut.
-   * A segment that reads `as of <date>` is one without saying so; set it for
-   * a segment worded another way (`holdings 2026-06-30`).
-   */
+  /** Marks a date-only segment (`as of ...` is auto-detected) so `gloom shot` avoids repeating it. */
   asOf?: boolean;
-  /**
-   * The segment only says how current the pane's quotes are (`2026-10-09 ·
-   * 15m delayed`), which a `gloom shot` status line says too: a shot whose
-   * line states its data's date and delay leaves it out.
-   */
+  /** Marks a quote-currency/delay segment so `gloom shot` omits it when already in its status line. */
   quoteStatus?: boolean;
-  /**
-   * The segment says what the rows leave out (releases a filter hides), or
-   * whose they are (a receipt's company data from its home line), which a
-   * picture of the rows cannot: a `gloom shot` keeps it, as it keeps a
-   * warning.
-   */
+  /** Keep in `gloom shot` captures (e.g. hidden filter counts or cross-listing provenance). */
   capture?: boolean;
-  /**
-   * The pane's figures cannot be read without the segment: the session OMON's
-   * open interest counts are from. A row too narrow shortens it to its last
-   * variant and leaves out the segments around it first, as it does beside a
-   * warning, so it never goes while those figures show.
-   */
+  /** Essential qualifier (e.g. OMON open-interest session); narrow rows drop surrounding segments first. */
   holdsPlace?: boolean;
-  /**
-   * The notes behind a warning icon (usePaneNoticeFooter), each in full. The
-   * icon opens them in the app. A picture of the pane cannot, so it draws a
-   * segment carrying `notes` and no icon as its one note line
-   * ({@link noteLineParts}): the first note, cut after a whole word when the
-   * row is short, and how many more there are.
-   */
+  /** Full warning notes opened by the icon in-app, or printed inline in pane captures. */
   notes?: readonly string[];
-  /**
-   * The segment only says how long ago the pane's data loaded (`5m ago`,
-   * `fetched just now`), relative to the moment it is read: build it with
-   * {@link ageFooterSegment}. A row too narrow for every segment leaves it out
-   * first, whole, before anything else shortens or is cut, so the source and
-   * the date stay.
-   */
+  /** Load-age segment (`5m ago`); hidden from footers per pane conventions. */
   age?: boolean;
-  /**
-   * When the copy the pane shows was saved, on the saved-copy segment
-   * ({@link savedCopyFooterSegment}). The footer draws that segment first,
-   * wherever a pane registers it, and once: the oldest when several parts of
-   * the pane show a saved copy.
-   */
+  /** In-progress status (`loading`, `refreshing`); shown in an existing footer row, never creates one alone. */
+  progress?: boolean;
+  /** Timestamp (ms) for a saved-copy fallback; deduplicated to the oldest copy and placed first. */
   savedCopyAt?: number;
-  /**
-   * Shorter forms of `parts`, longest first. When the row is too narrow for
-   * `parts` beside the hints, it shows the first that fits, or the last, and
-   * keeps the full text as the segment's title.
-   */
+  /** Shorter forms of `parts` (longest first) for narrow rows; full text stays in `title`. */
   variants?: PaneFooterPart[][];
   label?: string;
   title?: string;
@@ -96,93 +48,63 @@ export interface PaneFooterSegment {
   disabled?: boolean;
 }
 
-/** The terminal's mark for data that arrives late, as quote ages carry it (`◷15s`). */
 const DELAYED_FOOTER_GLYPH = "◷";
 
-/**
- * The footer's one form for data a source delivers late: a yellow clock with
- * `detail` in its tooltip on the desktop and the web, and the clock with the
- * delay (`◷15m`) in the terminal, which has no tooltip, so it takes a few
- * cells rather than a phrase. The clock alone keeps the delay from repeating
- * in every pane: the status bar's delayed note spells out the account's
- * (`◷ 15m delayed`). `onPress` makes it a button, such as an upgrade.
- */
+/** Delayed-data footer segment: yellow clock + tooltip on desktop/web, `◷<delay>` in terminal. */
 export function delayedFooterSegment({
   id,
   detail,
   delay,
   onPress,
   quoteStatus,
+  showLabel,
 }: {
   id: string;
-  /** What is late and by how much, in words: the tooltip and the accessible name. */
+  /** Full delay description for tooltip and accessible name. */
   detail: string;
-  /** How late, when known (`15m`, `12h`); the terminal draws it after the clock. */
+  /** Short delay suffix for terminal (`15m`, `12h`). */
   delay?: string;
   onPress?: () => void;
   quoteStatus?: boolean;
+  showLabel?: boolean;
 }): PaneFooterSegment {
   return {
     id,
-    icon: "clock",
+    ...(showLabel ? {} : { icon: "clock" }),
     label: detail,
     title: detail,
-    parts: [{ text: `${DELAYED_FOOTER_GLYPH}${delay ?? ""}`, tone: "warning" }],
+    parts: [{ text: showLabel ? detail : `${DELAYED_FOOTER_GLYPH}${delay ?? ""}`, tone: "warning" }],
     ...(onPress ? { onPress } : {}),
     ...(quoteStatus ? { quoteStatus } : {}),
   };
 }
 
-/**
- * The footer's one form for data shown from a copy saved earlier because
- * refreshing it failed (offline, a hung or refused proxy): `saved copy from
- * 14:37`, or with its day when saved on another. It says how current the
- * pane's quotes are, so it is a quote status.
- */
-export function savedCopyFooterSegment(id: string, savedAt: number, now = Date.now()): PaneFooterSegment {
-  const saved = new Date(savedAt);
-  const time = saved.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
-  const when = saved.toDateString() === new Date(now).toDateString() ? time : `${formatShortDate(saved, { year: false })} ${time}`;
-  const text = `${t("saved copy from")} ${when}`;
+/** Formats a footer timestamp in the user's zone (`14:37` today, `20 Nov 14:37` other days). */
+export function footerTimeText(at: number, now = Date.now()): string {
+  const { day, time } = readerStampParts(at, now);
+  return day ? `${day} ${time}` : time;
+}
+
+/** Warning segment for offline/fallback cached data (`saved copy from 14:37`). */
+export function savedCopyFooterSegment(id: string, savedAt: number, now = Date.now(), refreshing = false): PaneFooterSegment {
+  const text = `${t("saved copy from")} ${footerTimeText(savedAt, now)}`;
   return {
     id,
     quoteStatus: true,
     savedCopyAt: savedAt,
-    title: `${t("Couldn't refresh")}: ${text}`,
+    title: refreshing ? text : `${t("Couldn't refresh")}: ${text}`,
     parts: [{ text, tone: "warning" }],
     variants: [[{ text: t("saved copy"), tone: "warning" }]],
   };
 }
 
-/**
- * The footer's one form for how long ago the pane's data loaded: `5m ago`,
- * or `fetched 5m ago` with a `verb`. A narrow row leaves it out first (`age`).
- */
-export function ageFooterSegment(ago: string, { id = "updated", verb, tone = "muted" }: {
-  id?: string;
-  /** Said before the age: `fetched`, `checked`, `updated`. */
-  verb?: string;
-  tone?: PaneFooterPart["tone"];
-} = {}): PaneFooterSegment {
-  return { id, age: true, parts: [{ text: verb ? `${verb} ${ago}` : ago, tone }] };
-}
-
-/**
- * The saved-copy segment of a pane showing several answers (a list and the
- * report it opens): the oldest of the copies among `savedAts` (ms), or no
- * segment when none of them is one.
- */
+/** Returns a single saved-copy segment for the oldest valid timestamp in `savedAts`. */
 export function savedCopyFooterInfo(savedAts: readonly (number | null | undefined)[], id = "saved-copy"): PaneFooterSegment[] {
   const times = savedAts.filter((at): at is number => typeof at === "number" && Number.isFinite(at));
   return times.length > 0 ? [savedCopyFooterSegment(id, Math.min(...times))] : [];
 }
 
-/**
- * The footer's one form for company data a pane shows from another listing
- * of the company: a receipt or a foreign line (SKHY, HY9H in Frankfurt) reads
- * its home line's news, filings or holders, `company data from 000660 KRX`.
- * Null when the data is the listing's own.
- */
+/** Provenance segment when company data comes from a home/primary listing rather than this listing. */
 export function companyDataFooterSegment(from: CompanyFrom | null | undefined): PaneFooterSegment | null {
   if (!from) return null;
   const listing = companyFromLabel(from);
@@ -190,24 +112,17 @@ export function companyDataFooterSegment(from: CompanyFrom | null | undefined): 
   return {
     id: "company-data",
     title: from.name ? `${text} (${from.name})` : text,
-    // A capture of the rows keeps it: the picture cannot say whose they are.
     capture: true,
     parts: [{ text, tone: "muted" }],
     variants: [[{ text: tf("from {listing}", { listing }), tone: "muted" }]],
   };
 }
 
-/** A pane whose market data is all delayed, by no one figure: the clock alone, its tooltip saying so. */
 export const DELAYED_SEGMENT: PaneFooterSegment = delayedFooterSegment({ id: "delayed", detail: "Delayed market data" });
 
-/** A status that opens with how late its data is: `15m delayed`, `mixed real-time and delayed`, `delayed`. */
 const DELAYED_LEAD = /^(\d+[smhd] delayed|mixed real-time and delayed|delayed)(?: · |$)/;
 
-/**
- * A status segment whose text opens with how late its data is (`15m delayed ·
- * as of 14:47 UTC`) as the footer's clock (see {@link delayedFooterSegment})
- * and the rest of its text; any other segment as it is.
- */
+/** Splits a leading delay prefix (`15m delayed · ...`) into a clock segment plus the remaining text. */
 export function splitDelayedStatus(segment: PaneFooterSegment): PaneFooterSegment[] {
   const [first, ...more] = segment.parts;
   const match = first ? DELAYED_LEAD.exec(first.text) : null;
@@ -246,43 +161,17 @@ export interface PaneFooterPart {
 export interface PaneHint {
   id: string;
   key: string;
-  /**
-   * What the terminal writes after `[key]`: the rest of the word when a letter
-   * key starts it (`"dd"`, `[a]dd`), a space and the words when it does not
-   * (`" remove"`, `[x] remove`), and the words after any other key (`"pick"`
-   * after `Enter`). The desktop and the web show the key in a keycap before
-   * the whole words, read from this (keyHintWords).
-   */
+  /** Terminal suffix after `[key]`: `"dd"` (`[a]dd`), `" remove"` (`[x] remove`), or `"pick"` after `Enter`. */
   label: string;
-  /**
-   * The action's full name in the pane menu. Defaults to the hint read as one
-   * word (`[a]dd` is "Add"); set it when the key is not the first letter, and
-   * when the label is a whole word right after a letter key (`[m]re-arm`), so
-   * the desktop reads "re-arm", not "mre-arm". An `id` that names the label
-   * (`id: "rearm"`) does the same for the desktop.
-   */
+  /** Full menu name when it cannot be derived from `key` + `label` (e.g. `[m]re-arm`). */
   title?: string;
   onPress?: (event?: PaneFooterPressEvent) => void;
   disabled?: boolean;
-  /**
-   * For a hint a shared component adds to whatever pane hosts it, such as a
-   * chart's `p` pin: the pane's own hints and keys come first. While another
-   * one in the pane takes the same key, this one leaves the footer and is
-   * listed in the pane menu without a key.
-   */
+  /** Shared component hint that yields its key to pane-owned hints/keys and moves to the menu keyless. */
   yieldsKey?: boolean;
-  /**
-   * For a hint a shared component adds to every pane that nests it, such as
-   * `{}` for a nested strip's views: drawn only beside the pane's own hints.
-   * With none, the pane keeps the footer it had (none, or its status alone);
-   * the component's `keys` stay bound.
-   */
+  /** Shown only alongside other non-disabled hints; never creates a footer row on its own. */
   besideOthers?: boolean;
-  /**
-   * The surface the hint answers for, as `metadata.scope` on its semantic UI
-   * node, like a kit button inside RemoteUiScope: the footer is drawn outside
-   * the pane's own tree, so it cannot inherit one.
-   */
+  /** Semantic UI `metadata.scope` for footer hints rendered outside the pane tree. */
   remoteScope?: string;
 }
 
@@ -295,27 +184,15 @@ export interface CombinedPaneFooter {
 
 export const EMPTY_FOOTER: CombinedPaneFooter = { info: [], hints: [], menu: [], keys: [] };
 
-/**
- * Status the hints leave room for, more when it is a warning: a failure must
- * stay readable. A status no longer than the warning's room is kept whole,
- * with the hints that no longer fit under More, so a status word is never cut
- * against them ("Cloud sync d [a]dd event"); a longer one gives way to the hints.
- */
+/** Minimum width reserved for status text (wider for warnings or short statuses kept whole). */
 const INFO_FLOOR_CHARS = 10;
 const WARNING_FLOOR_CHARS = 24;
 const HINT_GAP = 1;
 
-/**
- * What the footer draws between two info segments, muted, as a status draws
- * between its own parts ("Newest story Mon 14:23 · 12h delayed"): two
- * segments side by side never read as one sentence ("company data from PBR ·
- * as of 2026-06-30"). An icon (`⚠[!]`, `◷15m`) is a mark, not a phrase: a
- * column sets it apart.
- */
+/** Separator between text info segments; icon segments use a single-column gap instead. */
 export const PANE_FOOTER_SEPARATOR = " · ";
 const SEPARATOR_WIDTH = displayWidth(PANE_FOOTER_SEPARATOR);
 
-/** Whether the footer draws {@link PANE_FOOTER_SEPARATOR} between two adjacent segments, else a one-column gap. */
 export function separatesPaneFooterSegments(before: Pick<PaneFooterSegment, "icon">, after: Pick<PaneFooterSegment, "icon">): boolean {
   return !before.icon && !after.icon;
 }
@@ -324,27 +201,20 @@ function segmentGapWidth(before: PaneFooterSegment, after: PaneFooterSegment): n
   return separatesPaneFooterSegments(before, after) ? SEPARATOR_WIDTH : 1;
 }
 
-/** A hint's key as the host shows it (useShortcutLabel): `Ctrl+S` is `⌃S` on a Mac. */
 type PaneHintKeyLabel = (key: string) => string;
 
 const KEY_AS_WRITTEN: PaneHintKeyLabel = (key) => key;
 
-/** How much room hints take on a host, in cells: each hint, and the gap between two. */
 export interface PaneHintMetrics {
   width(hint: Pick<PaneHint, "key" | "label" | "title" | "id">): number;
   gap: number;
 }
 
-/** The terminal's hints: `[s]eries`, a column apart. `keyLabel` writes the key as the host shows it. */
 export function terminalHintMetrics(keyLabel: PaneHintKeyLabel = KEY_AS_WRITTEN): PaneHintMetrics {
   return { width: (hint) => getShortcutHintWidth(keyLabel(hint.key), hint.label), gap: HINT_GAP };
 }
 
-/**
- * The desktop's and the web's hints: a keycap and the whole words (KeyHint),
- * farther apart, on a grid of `cellPx` cells. The text scales with the cell
- * and the spacing does not, so pass the live cell (useUiCapabilities().cellWidthPx).
- */
+/** Desktop/web hint metrics for the current cell width (text scales with `cellPx`, gap does not). */
 export function desktopHintMetrics(cellPx: number): PaneHintMetrics {
   return {
     width: (hint) => keyHintCells(keycapText(hint.key), keyHintWords(hint), cellPx),
@@ -393,20 +263,15 @@ function stepDownTogether(info: PaneFooterSegment[], width: number): PaneFooterS
   return fitted;
 }
 
-/** A warning, an icon, a pressable segment or one marked `holdsPlace`, which a row too narrow never cuts or leaves out. */
+/** Warnings, icons, pressables, and `holdsPlace` segments are never trimmed or dropped. */
 function holdsItsPlace(segment: PaneFooterSegment): boolean {
   return !!segment.icon || !!segment.onPress || !!segment.holdsPlace || segment.parts.some((part) => part.tone === "warning" || part.tone === "negative");
 }
 
 /**
- * A trailing status cut mid-word reads as part of the hints beside it ("quote
- * 12h t[x] put"): the last segment that does not fit ends in an ellipsis (a
- * column short of the hints when it ends the row), or is left out when less
- * than half of it would show, until the row fits or only the first `keep`
- * segments are left to give way. A warning, an icon or a pressable segment
- * holds its place, clipped by the row if it must be; in the terminal
- * (`pastHeld`) the text before it gives way instead (a delay clock after the
- * count it qualifies), where the desktop stops there.
+ * Trims or drops trailing segments down to index `keep` until total width fits.
+ * Statuses shorten via `statusCut`; other segments clip at word boundaries (>=50% visible) or drop.
+ * `pastHeld` (terminal) skips over held segments to trim earlier text; desktop stops at a held tail.
  */
 function trimTrailing(info: PaneFooterSegment[], width: number, keep: number, pastHeld: boolean): PaneFooterSegment[] {
   let fitted = info;
@@ -418,50 +283,28 @@ function trimTrailing(info: PaneFooterSegment[], width: number, keep: number, pa
     const segment = fitted[index]!;
     const own = infoTextWidth([segment]);
     const room = width - (infoTextWidth(fitted) - own) - (index === fitted.length - 1 ? 1 : 0);
-    const clipped = room * 2 >= own ? clipSegment(segment, room) : null;
+    const status = statusCut(segment, room);
+    const clipped = status !== undefined ? status : room * 2 >= own ? clipSegment(segment, room) : null;
     if (clipped) return [...fitted.slice(0, index), clipped, ...fitted.slice(index + 1)];
     fitted = [...fitted.slice(0, index), ...fitted.slice(index + 1)];
   }
   return fitted;
 }
 
-/** A note line: a pane's notes said in words where nothing can open them (a pane picture), not behind its icon. */
+/** Inline notes segment used in non-interactive pane captures instead of a warning icon. */
 function isNoteLine(segment: PaneFooterSegment): boolean {
   return !segment.icon && !!segment.notes?.length;
 }
 
-/**
- * The most of a row a note line takes from the status beside it: the rest is
- * the status's, so a capture's status line still says what its data is as of.
- */
 const NOTE_LINE_SHARE = 0.6;
 
-/** Punctuation a cut note does not end on before its ellipsis: "unreconciled,…" reads "unreconciled…", "depth 1.…" "depth 1…". */
-const TRAILING_PUNCTUATION = /[\s,.;:·\-–—(]+$/u;
-
-/**
- * `text` cut after its last whole word that fits `width` with an ellipsis,
- * never inside a word; empty when not even its first word fits.
- */
-export function cutAtWord(text: string, width: number): string {
+/** Cuts `text` at a whole word (or date/qualifier boundary when `keepSpans` is true) with an ellipsis. */
+function cutAtWord(text: string, width: number, keepSpans = false): string {
   if (displayWidth(text) <= width) return text;
-  const ellipsis = "…";
-  let best = "";
-  for (const match of text.matchAll(/\s+/g)) {
-    const head = text.slice(0, match.index).replace(TRAILING_PUNCTUATION, "");
-    if (!head) continue;
-    if (displayWidth(head) + displayWidth(ellipsis) > width) break;
-    best = head;
-  }
-  return best ? `${best}${ellipsis}` : "";
+  return wordCuts(text, keepSpans).find((cut) => displayWidth(cut) <= width) ?? "";
 }
 
-/**
- * A pane's notes as one line `width` cells wide: the first note whole, or cut
- * after a whole word with an ellipsis, then how many more there are (`+3
- * more`), which the app opens from the footer's ⚠ (`!`). Where not even a
- * word of it fits, the count of notes alone.
- */
+/** Formats warning notes into one line (`first note… +N more`), falling back to `N notes`. */
 export function noteLineParts(notes: readonly string[], width: number): PaneFooterPart[] {
   const [first = "", ...rest] = notes;
   const more = rest.length ? tf("+{count} more", { count: rest.length }) : "";
@@ -472,12 +315,7 @@ export function noteLineParts(notes: readonly string[], width: number): PaneFoot
   return [{ text: notes.length === 1 ? t("1 note") : tf("{count} notes", { count: notes.length }), tone: "warning" }];
 }
 
-/**
- * Each note line in `info` at the room `width` leaves it: what the status
- * beside it does not take, and at least NOTE_LINE_SHARE of the row while its
- * first note needs that much, so a long status line gives way to its shorter
- * forms before the note is cut.
- */
+/** Sizes inline note lines to remaining room, reserving at least `NOTE_LINE_SHARE` of row width. */
 function fitNoteLines(info: PaneFooterSegment[], width: number): PaneFooterSegment[] {
   if (!info.some(isNoteLine)) return info;
   return info.map((segment, index) => {
@@ -490,29 +328,14 @@ function fitNoteLines(info: PaneFooterSegment[], width: number): PaneFooterSegme
 }
 
 /**
- * The info segments as they fit `width`: an `age` (`5m ago`) is left out
- * first, so the source and the date outlast it; then segments with `variants` step down
- * together, one variant at a time, until the row fits or none is left; beside
- * the hints, the trailing status that still does not fit is then cut or left
- * out (trimTrailing). A status after every segment with shorter forms gives
- * way first, before any of them shortens: a pane puts what goes first last
- * (an update time after a note that explains the row in hand). A note line
- * takes the room the rest leaves it (fitNoteLines).
- *
- * With no hints beside it, a pane picture's footer clips the rest, so a
- * frame that fits its own status line sees it overflow; the terminal's (a
- * pane not focused) cuts or leaves out the trailing status as it does beside
- * the hints, so no segment ends mid-word.
+ * Fits info segments into `width`: trims trailing text past variant segments, steps `variants`
+ * down together, trims/shortens remaining status text, and fits inline note lines last.
  */
 export function fitPaneFooterInfo(
   info: PaneFooterSegment[],
   width: number,
   { besideHints = true, terminal = false }: { besideHints?: boolean; terminal?: boolean } = {},
 ): PaneFooterSegment[] {
-  // How long ago the data loaded goes first, whole: a cut age (`fetched just`) says nothing.
-  if (infoTextWidth(info) > width && info.some((segment) => segment.age)) {
-    return fitPaneFooterInfo(info.filter((segment) => !segment.age), width, { besideHints, terminal });
-  }
   if (info.some(isNoteLine)) {
     // The rest fits beside the share a note line keeps; the note line then takes what they leave.
     const held = info.map((segment): PaneFooterSegment => isNoteLine(segment) ? {
@@ -525,23 +348,82 @@ export function fitPaneFooterInfo(
     return fitNoteLines(fitPaneFooterInfo(held, width, { besideHints, terminal })
       .map((segment) => notesOf.has(segment.id) ? { ...segment, notes: notesOf.get(segment.id) } : segment), width);
   }
+  const [first, ...rest] = info;
+  if (first?.savedCopyAt != null && rest.length && infoTextWidth(info) > width && infoTextWidth([first]) <= width) {
+    const room = width - infoTextWidth([first]) - PANE_FOOTER_SEPARATOR.length;
+    const remainder = room > 0 ? fitPaneFooterInfo(rest, room, { besideHints, terminal }) : [];
+    return infoTextWidth(remainder) <= room ? [first, ...remainder] : [first];
+  }
   if (!besideHints && !terminal) return stepDownTogether(info, width);
   const lastWithVariants = info.findLastIndex((segment) => (segment.variants?.length ?? 0) > 0);
   if (lastWithVariants >= 0 && lastWithVariants < info.length - 1 && infoTextWidth(info) > width) {
     const trimmed = trimTrailing(info, width, lastWithVariants + 1, terminal);
     if (infoTextWidth(trimmed) <= width) return trimmed;
   }
-  return trimTrailing(stepDownTogether(info, width), width, 1, terminal);
+  const fitted = shortenKeptStatus(trimTrailing(stepDownTogether(info, width), width, 1, terminal), width);
+  return terminal ? endOnWholeWord(fitted, width) : fitted;
+}
+
+/** Clips the last non-icon segment on a word boundary in narrow terminal rows so warnings show an ellipsis. */
+function endOnWholeWord(info: PaneFooterSegment[], width: number): PaneFooterSegment[] {
+  if (infoTextWidth(info) <= width) return info;
+  const index = info.findLastIndex((segment) => !segment.icon);
+  if (index < 0) return info;
+  const segment = info[index]!;
+  const cut = clipSegment(segment, width - (infoTextWidth(info) - infoTextWidth([segment])));
+  return cut ? [...info.slice(0, index), cut, ...info.slice(index + 1)] : info;
+}
+
+/** Applies `statusCut` to the first kept non-held segment if the row still overflows (prevents mid-date clips). */
+function shortenKeptStatus(info: PaneFooterSegment[], width: number): PaneFooterSegment[] {
+  if (infoTextWidth(info) <= width) return info;
+  const index = info.findIndex((segment) => !holdsItsPlace(segment));
+  if (index < 0) return info;
+  const segment = info[index]!;
+  const room = width - (infoTextWidth(info) - infoTextWidth([segment])) - (index === info.length - 1 ? 1 : 0);
+  const cut = statusCut(segment, room);
+  return cut ? [...info.slice(0, index), cut, ...info.slice(index + 1)] : info;
+}
+
+const sameStyle = (a: PaneFooterPart, b: PaneFooterPart) => a.tone === b.tone && a.color === b.color && a.bold === b.bold;
+
+/** Maps shortened `text` back onto styled `segment.parts`, or null if styles differ and it is not a substring. */
+function partsDrawing(segment: PaneFooterSegment, text: string): PaneFooterPart[] | null {
+  const [first] = segment.parts;
+  if (!first) return null;
+  if (segment.parts.every((part) => sameStyle(part, first))) return [{ ...first, text }];
+  const full = segment.parts.map((part) => part.text).join(" ");
+  const start = full.indexOf(text);
+  if (start < 0) return null;
+  const end = start + text.length;
+  const parts: PaneFooterPart[] = [];
+  let offset = 0;
+  for (const part of segment.parts) {
+    const from = Math.max(start, offset), to = Math.min(end, offset + part.text.length);
+    if (from < to) parts.push({ ...part, text: full.slice(from, to) });
+    offset += part.text.length + 1;
+  }
+  return parts;
 }
 
 /**
- * A segment cut after its last whole word that fits `width`, behind an
- * ellipsis, each part keeping its tone; the full text stays as its title.
- * Null when not even its first word fits: a word is never cut.
+ * Shortens a date/qualifier status via `statusLineShortenings` so dates survive before labels.
+ * Returns `undefined` when not applicable (fall back to `clipSegment`), or `null` when no form fits.
  */
+function statusCut(segment: PaneFooterSegment, width: number): PaneFooterSegment | null | undefined {
+  const full = segment.parts.map((part) => part.text).join(" ");
+  const forms = statusLineShortenings(full);
+  if (forms.length === 0) return undefined;
+  const form = forms.find((text) => displayWidth(text) <= width);
+  if (!form) return null;
+  const parts = partsDrawing(segment, form);
+  return parts ? { ...segment, title: segment.title ?? full, parts } : undefined;
+}
+
+/** Clips `segment` at a whole-word boundary with an ellipsis, preserving part tones and full `title`. */
 function clipSegment(segment: PaneFooterSegment, width: number): PaneFooterSegment | null {
   const full = segment.parts.map((part) => part.text).join(" ");
-  const clipped = cutAtWord(full, width);
+  const clipped = cutAtWord(full, width, true);
   if (!clipped) return null;
   if (clipped === full) return segment;
   const body = clipped.slice(0, -1);
@@ -576,20 +458,14 @@ export interface PaneFooterHintRow {
 }
 
 export interface PaneFooterHintRowOptions {
-  /** The terminal's row (layoutPaneFooterHintRow); the desktop's leaves it out. */
   terminal?: boolean;
-  /** What the terminal draws besides the status's own text (`[!]` after an icon). */
+  /** Extra cells the terminal draws beside status text (e.g. `[!]` after a warning icon). */
   keysWidth?: number;
 }
 
 /**
- * Hints that fit this footer row, and the rest, which a More control owns.
- * The status gives way to the hints down to its floor (INFO_FLOOR_CHARS,
- * WARNING_FLOOR_CHARS, or `iconReserve`, the cells its icons take). In the
- * terminal the status is kept whole while the first hint and More still fit
- * beside it, hints going under More from the right first, and the status and
- * the hints keep a column between them, so they never read as one
- * ("777 matchesU◷1[m]etric").
+ * Splits footer hints into visible + More overflow while preserving the status floor
+ * (or the full status in terminal while at least the first hint + More fit alongside it).
  */
 export function layoutPaneFooterHintRow(
   footer: CombinedPaneFooter,
@@ -648,9 +524,10 @@ export function paneHintTitle(hint: Pick<PaneHint, "key" | "label" | "title" | "
   return keyHintTitle(hint);
 }
 
+/** True when the footer has an enabled hint or non-progress info segment (progress alone never adds a row). */
 export function hasPaneFooterContent(footer?: CombinedPaneFooter | null): boolean {
   if (!footer) return false;
-  return footer.info.length > 0 || footer.hints.some((hint) => !hint.disabled);
+  return footer.info.some((segment) => !segment.progress) || footer.hints.some((hint) => !hint.disabled);
 }
 
 export function combinePaneFooterRegistrations(registrations: Map<string, PaneFooterRegistration>): CombinedPaneFooter {
@@ -666,7 +543,7 @@ export function combinePaneFooterRegistrations(registrations: Map<string, PaneFo
   const menu: ContextMenuItem[] = [];
   const keys: PaneHint[] = [];
   for (const [id, registration] of ordered) {
-    if (registration.info) info.push(...registration.info);
+    if (registration.info) info.push(...registration.info.filter(drawn));
     if (registration.hints) hints.push(...registration.hints);
     if (registration.keys) keys.push(...registration.keys);
     if (registration.menu?.length) {
@@ -692,13 +569,14 @@ export function combinePaneFooterRegistrations(registrations: Map<string, PaneFo
   return { info: savedCopyFirst(info.map(readableFailure)), hints: shown, menu, keys };
 }
 
+/** Skips `age` segments and blank text-only segments so empty separators are never drawn. */
+function drawn(segment: PaneFooterSegment): boolean {
+  return !segment.age && (!!segment.icon || segment.parts.some((part) => part.text.trim() !== ""));
+}
+
 const failureTone = (part: PaneFooterPart) => part.tone === "warning" || part.tone === "negative";
 
-/**
- * A failure a pane put in its footer itself, in words: a bare reason code
- * (UPSTREAM_ERROR) reads as what happened, as `loadingErrorFooterInfo` says
- * it. Only warning and negative parts, so a symbol shown as data stays.
- */
+/** Expands raw error reason codes in warning/negative parts only (leaves data values untouched). */
 function readableFailure(segment: PaneFooterSegment): PaneFooterSegment {
   const read = (parts: PaneFooterPart[]) => {
     let changed = false;
@@ -716,11 +594,7 @@ function readableFailure(segment: PaneFooterSegment): PaneFooterSegment {
   return same ? segment : { ...segment, parts, ...(variants ? { variants } : {}) };
 }
 
-/**
- * The saved-copy segment in its one place: first, so it reads the same in
- * every pane and is the last a narrow row cuts, and once, the oldest copy,
- * when a list and the report it opens each register one.
- */
+/** Deduplicates saved-copy segments to the oldest timestamp and places it first. */
 function savedCopyFirst(info: PaneFooterSegment[]): PaneFooterSegment[] {
   let oldest: PaneFooterSegment | undefined;
   for (const segment of info) {

@@ -11,11 +11,10 @@ import type { InstrumentRef } from "../market-data/request-types";
 import type { QueryEntry } from "../market-data/result-types";
 import { buildQuoteKey, instrumentFromQuoteTarget, resolveEntryData } from "../market-data/selectors";
 import { instrumentIdentityKey } from "../utils/instrument-identity";
+import { intradayQuoteMembership, usAfterHoursSessionBell } from "./chart-data";
+import { chartBarSizeSource, isIntradayResolution } from "./resolution";
 
-/**
- * A terminal chart re-rasterizes its whole bitmap for each redraw. It follows
- * the shared quote cadence but never redraws faster than this.
- */
+/** A terminal chart re-rasterizes its whole bitmap for each redraw. */
 export const LIVE_CHART_TERMINAL_FRAME_MS = 250;
 
 export function chartQuoteOverrideKeyForSource(source: SecuritySeriesSource): string {
@@ -39,13 +38,7 @@ function supportsLiveQuote(
   return isMarketFieldId(fieldId) || valuationSeriesUsesLiveQuote(fieldId);
 }
 
-/**
- * Displayed or study-required quote-sensitive instruments, deduplicated by
- * routing identity. `visible: false` marks a chart that is not on screen, so
- * its quotes arrive at the off-screen cadence. A formula priced in one
- * delivery month follows its legs' next months too (RB2 beside RB=F), so its
- * latest value is in one month between the rolls, as its settled ones are.
- */
+/** Displayed or study-required quote-sensitive instruments, deduplicated by routing identity. */
 export function getLiveChartQuoteTargets(
   chart: ChartSpec,
   priority: { selected?: boolean; visible?: boolean } = {},
@@ -80,11 +73,7 @@ export function liveChartQuoteTargetSignature(spec: ChartSpec): string {
     .join("\n");
 }
 
-/**
- * A malformed timestamp cannot outrank a usable source observation forever. A
- * stamp just ahead of the local clock is a clock difference, not a malformed
- * one; the observation check already allows the shared clock tolerance.
- */
+/** A malformed timestamp cannot outrank a usable source observation forever. */
 export function compareChartQuoteRecency(next: Quote, current: Quote): number {
   const now = Date.now();
   const sourceTime = (quote: Quote) => hasValidQuoteObservationTime(quote, now) ? quote.lastUpdated : -Infinity;
@@ -95,22 +84,32 @@ export function compareChartQuoteRecency(next: Quote, current: Quote): number {
   return receipt(next) - receipt(current);
 }
 
-function isNewerQuote(next: Quote, current: Quote | undefined): boolean {
+function isNewerQuote(next: Quote, current: Quote | undefined, completesBellPair: boolean): boolean {
   if (!current) return true;
   const order = compareChartQuoteRecency(next, current);
-  // Providers can change status while retaining the original source/receipt
-  // timestamps. At that same observation, the incoming status is authoritative.
-  // An older source observation or receipt still cannot replace newer data.
+  // Providers can change status while retaining the original source/receipt timestamps.
   return order > 0 || (order === 0 && next.lastUpdated === current.lastUpdated
-    && (next.stale === true) !== (current.stale === true));
+    && (completesBellPair || (next.stale === true) !== (current.stale === true)));
+}
+
+const bellPairs = new WeakMap<Quote, readonly [Quote, Quote]>();
+
+export function chartBellPairOf(quote: Quote | undefined): readonly [Quote, Quote] | undefined {
+  return quote && bellPairs.get(quote);
+}
+
+function formsBellPair(next: Quote, current: Quote, exchange: string | undefined): boolean {
+  const time = next.lastUpdated;
+  if (time !== current.lastUpdated || next.stale || current.stale || !hasValidQuoteObservationTime(next)) return false;
+  const nextSession = intradayQuoteMembership(next, exchange, true);
+  const currentSession = intradayQuoteMembership(current, exchange, true);
+  return (nextSession?.afterHoursStart === time && currentSession?.time === time - 1)
+    || (currentSession?.afterHoursStart === time && nextSession?.time === time - 1);
 }
 
 function hasResolutionRelevantChange(next: Quote, current: Quote | undefined): boolean {
   if (!current) return true;
-  // Bid/ask updates restamp a quote many times a second without moving its
-  // price or volume. The stamp alone matters only when it crosses into
-  // another minute, where it can open a bar at the same price.
-  // Every chart bar boundary, intraday or calendar, is a whole minute (quoteStampBucket).
+  // Bid/ask updates restamp a quote many times a second without moving its price or volume.
   return !Object.is(quoteStampBucket(next), quoteStampBucket(current))
     || next.price !== current.price
     || next.volume !== current.volume
@@ -126,27 +125,21 @@ function hasResolutionRelevantChange(next: Quote, current: Quote | undefined): b
 }
 
 /** The shared quote store, as exposed by the market data coordinator. */
-export interface ChartQuoteStore {
+interface ChartQuoteStore {
   subscribeKeys(keys: readonly string[], listener: () => void): () => void;
   getQuoteEntry(instrument: InstrumentRef): QueryEntry<Quote>;
 }
 
 export interface LiveChartQuoteObserverOptions {
-  spec: ChartSpec;
+  readSpec: () => ChartSpec;
   store: ChartQuoteStore;
   /** Latest quote per chart instrument, after any change that affects the chart. */
   onChange: (quoteOverrides: ReadonlyMap<string, Quote>) => void;
 }
 
-/**
- * Follows the chart's instruments in the shared quote store. The store is fed
- * by the one deduplicated stream every pane shares, so a chart opens no
- * connection of its own and updates at the same cadence as the rest of the app.
- * Receipt-only heartbeats keep freshness metadata current without rebuilding
- * unchanged series, studies and chart bitmaps.
- */
-export function observeLiveChartQuotes({ spec, store, onChange }: LiveChartQuoteObserverOptions): () => void {
-  const entries = getLiveChartQuoteTargets(spec).map((target) => ({
+/** Follows the chart's instruments in the shared quote store. */
+export function observeLiveChartQuotes({ readSpec, store, onChange }: LiveChartQuoteObserverOptions): () => void {
+  const entries = getLiveChartQuoteTargets(readSpec()).map((target) => ({
     key: chartQuoteOverrideKeyForTarget(target),
     instrument: instrumentFromQuoteTarget(target),
   }));
@@ -155,13 +148,23 @@ export function observeLiveChartQuotes({ spec, store, onChange }: LiveChartQuote
   let disposed = false;
   const read = () => {
     if (disposed) return;
+    const { extendedHours, resolution } = readSpec().viewport;
+    const allowBellPair = extendedHours === true && (resolution === "auto" || isIntradayResolution(chartBarSizeSource(resolution)));
     let changed = false;
     for (const { key, instrument } of entries) {
       const quote = resolveEntryData(store.getQuoteEntry(instrument));
       const previous = quoteOverrides.get(key);
-      if (!quote || quote === previous || !isNewerQuote(quote, previous)) continue;
-      quoteOverrides.set(key, quote);
-      if (hasResolutionRelevantChange(quote, previous)) changed = true;
+      if (!quote || quote === previous) continue;
+      const venue = instrument.exchange || quote.listingExchangeName || quote.exchangeName || previous?.listingExchangeName || previous?.exchangeName;
+      const heldPair = allowBellPair ? chartBellPairOf(previous) : undefined;
+      const completesBellPair = allowBellPair && !!previous && !heldPair && formsBellPair(quote, previous, venue);
+      if (!isNewerQuote(quote, previous, completesBellPair)) continue;
+      const pair = completesBellPair ? [previous!, quote] as const
+        : heldPair && usAfterHoursSessionBell(quote.lastUpdated, venue) === heldPair[0].lastUpdated ? heldPair : undefined;
+      const snapshot = pair ? { ...quote } : quote;
+      if (pair) bellPairs.set(snapshot, pair);
+      quoteOverrides.set(key, snapshot);
+      if (completesBellPair || hasResolutionRelevantChange(quote, previous)) changed = true;
     }
     if (changed) onChange(new Map(quoteOverrides));
   };
@@ -180,12 +183,7 @@ export interface LiveChartRefresher {
   dispose: () => void;
 }
 
-/**
- * Serializes chart refreshes. A slow refresh has at most one follow-up queued,
- * which runs with the latest inputs, so a quote burst never fans out into
- * overlapping resolves. `minIntervalMs` spaces refresh starts on surfaces
- * where each redraw is expensive.
- */
+/** Serializes chart refreshes. */
 export function createLiveChartRefresher(
   run: () => Promise<void> | void,
   minIntervalMs = 0,

@@ -1,12 +1,4 @@
-/**
- * Reports as flat tables, for `--csv` and `--ndjson`: the columns the text
- * view shows, one row per row it shows, and values a spreadsheet can use.
- * Numbers drop the thousands commas, compact scales and units the text draws
- * (the unit moves into the header, as table CSV exports do), times are ISO,
- * and nothing is a JSON blob. CSV writes a report with several tables as
- * stacked blocks under `# section:` lines and ends with `#` lines for the
- * source, as-of, notes and errors.
- */
+/** Flat report table export (`--csv` and `--ndjson`): unformatted numeric values, unit-annotated headers, ISO timestamps, and `#` CSV footers. */
 import { serializeCsv } from "../utils/csv";
 import {
   BLANK_DISPLAY,
@@ -17,6 +9,7 @@ import {
   type DisplayNumber,
 } from "../utils/display-number";
 import { isEpochMilliseconds, parseReportTime } from "../utils/utc-time";
+import { dayFromText, isoFromDayText } from "../utils/day-format";
 import type { ReportFreshness } from "./pane-functions/freshness";
 import {
   EXPORT_DATING_COLUMNS,
@@ -26,70 +19,48 @@ import {
   exportIdentityCells,
   exportRetrievalCell,
   exportSourceLines,
+  rowsDatedApart,
+  withRowsDatedApart,
   type ExportIdentity,
 } from "./export-source";
 
 type CliReportValue = string | number;
 
-/** One table of a report, as CSV and NDJSON write it. */
 export interface CliReportTable {
-  /** The section title; CSV names it in a `# section:` line when it writes several tables. */
   title: string;
-  /** The column names the text view shows, with the unit the cells dropped. */
   columns: string[];
-  /** Numbers, ISO times and text; an empty string for a missing value. */
   rows: CliReportValue[][];
-  /** What this table's rows are of, where it differs from the report's: one series of a chart. */
   identity?: ExportIdentity;
-  /** What each row is of where it differs from the table's: a table of metrics whose rows have different units. */
   rowIdentities?: readonly (ExportIdentity | undefined)[];
-  /**
-   * How many of the last `columns` the export gained after its fixed columns
-   * were set (a chart leg's contract, FUT's group): they follow the fixed
-   * columns and `retrieved_at`, so no column an earlier export had moves.
-   */
+  rowNotes?: readonly (string | undefined)[];
+  /** Trailing columns added after fixed identity/`retrieved_at` columns to preserve column positions. */
   appendedColumns?: number;
 }
 
 export interface CliReportTables {
   tables: CliReportTable[];
-  /** What CSV writes after the data as `#` lines: source and as-of, completeness, errors, notes. */
   footer: string[];
-  /** What the rows are of, for the fixed columns every row ends with (`EXPORT_IDENTITY_COLUMNS`). */
   identity?: ExportIdentity;
-  /**
-   * The rows are statistics dated by a period and a release: every table also
-   * ends with `period`, `released` and `retrieved` (`EXPORT_DATING_COLUMNS`),
-   * less any it has by name, with `as_of` the release.
-   */
+  /** Append `period`, `released`, and `retrieved` (`EXPORT_DATING_COLUMNS`) to every table. */
   dated?: boolean;
+  asOfScope?: "series";
 }
 
-/** A column as a report declares it: the text view draws `format(value, row)`, or the value itself. */
 export interface CliReportColumn<Row = Record<string, unknown>> {
   key: string;
-  /** The header as the text view prints it. */
   header: string;
   align?: "left" | "right" | "center";
   format?: (value: unknown, row: Row) => string;
-  /** The row field naming the unit of a number in this column; the number then exports as it is, with that unit. */
+  /** Row field holding the unit for numbers in this column. */
   unitKey?: string;
-  /**
-   * With `unitKey`: the unit always goes to a `<header> unit` column beside
-   * the figures, never into the header, so the header is the same whichever
-   * rows loaded (a market cap in one currency for some peers, in another for others).
-   */
-  unitColumn?: boolean;
-  /** CSV and NDJSON write the figure to the digits `format` draws (figureAsDrawn); JSON keeps it whole. */
+  /** Emit a dedicated `<header> unit` column (or at row end when `"last"`) instead of a header unit. */
+  unitColumn?: boolean | "last";
+  /** Export numeric values rounded to the precision `format` draws. */
   exportAsShown?: boolean;
-  /**
-   * A column the export gained after its others were set (RV's `Fwd P/E period`): it closes the row, after the
-   * fixed columns and `retrieved_at` (`appendedColumns`), so no column an earlier export had moves.
-   */
+  /** Place column after fixed identity/`retrieved_at` columns (`appendedColumns`). */
   exportLast?: boolean;
 }
 
-/** A label/value line of a report. `unit` names the unit of a numeric `value` when `formatted` cannot say it. */
 export interface CliReportEntry {
   label: string;
   value: unknown;
@@ -99,12 +70,9 @@ export interface CliReportEntry {
 }
 
 type Cell =
-  /** `unit`: what the column draws a number of this row in, so a missing figure still names its unit. */
   | { kind: "blank"; unit?: string }
   | { kind: "text"; text: string; time?: boolean }
-  /** `drawn`: the value and the number the text drew for it, whose scale the whole column decides (`columnScale`). */
   | { kind: "number"; value: number; unit: string; drawn?: { value: number; display: DisplayNumber } }
-  /** Text that may read as a number, once the whole column is known. */
   | { kind: "textual"; text: string };
 
 type ResolvedCell = Exclude<Cell, { kind: "textual" }>;
@@ -112,12 +80,10 @@ type ResolvedCell = Exclude<Cell, { kind: "textual" }>;
 interface ResolvedColumn {
   header: string;
   cells: ResolvedCell[];
-  /** The unit the column draws its numbers in, for a table with no rows to say it. */
   unit?: string;
-  /** The unit always has a column of its own (`unitColumn`). */
   unitColumn?: boolean;
-  /** The column closes the row after the fixed columns (`exportLast`). */
   last?: boolean;
+  unitLast?: boolean;
 }
 
 const BLANK = { kind: "blank" } as const;
@@ -138,11 +104,7 @@ const BARE_SCALED = /^[+-]?\d+[kKMBT]$/;
 // Beside "1Y" or "6W", "3M" is three months.
 const TENOR = /^\d+\s*[DWQY]$/i;
 
-/**
- * Some feeds store prices as float32, so 338.93 arrives as 338.929992676. A value
- * that is exactly a float32 reads as the shortest decimal that rounds back to it,
- * which leaves genuine doubles (never exactly float32 unless short) untouched.
- */
+/** Shortest decimal that round-trips through float32, or null if `value` is not an exact float32. */
 export function float32Shortest(value: number): number | null {
   if (Math.fround(value) !== value) return null;
   for (let digits = 1; digits <= 9; digits += 1) {
@@ -152,15 +114,7 @@ export function float32Shortest(value: number): number | null {
   return null;
 }
 
-/**
- * A number without binary floating-point noise (47.350000000000364, 0.0615 * 100,
- * a change of -1.8000000000000114), as the text view drops it and every export
- * writes it, JSON included: twelve significant digits, and on figures of ten
- * thousand or more eight decimals (a coin holding to the satoshi) as far as
- * fifteen significant digits, so an amount in the trillions keeps its cents.
- * Sub-penny prices, FX rates and yields keep every digit a source quotes.
- * Whole numbers stay as they are.
- */
+/** Strips binary floating-point noise for JSON/CSV/NDJSON exports while preserving integers and sub-penny precision. */
 export function exportNumber(value: number): number {
   if (!Number.isFinite(value) || Number.isInteger(value)) return Object.is(value, -0) ? 0 : value;
   const magnitude = Math.floor(Math.log10(Math.abs(value)));
@@ -194,12 +148,7 @@ function readDisplay(value: string): DisplayNumber | typeof BLANK_DISPLAY | null
   return parseDisplayNumber(trimmed);
 }
 
-/**
- * The value in the units the text drew, so a fraction drawn as 6.15% exports
- * 6.15, or null when it is not what was drawn. A column that draws the value
- * with its sign turned (a short position as a negative amount) exports it as
- * drawn, every digit, not the rounded figure read back.
- */
+/** The value in the units the text drew, so a fraction drawn as 6.15% exports 6.15, or null when it is not what was drawn. */
 function valueAsDrawn(value: number, drawn: DisplayNumber, scales: readonly number[] = SIGNED_SCALES): number | null {
   const scale = scales.find((entry) => fitsDrawn(value, drawn, entry));
   return scale === undefined ? null : exportNumber(value * scale);
@@ -213,17 +162,7 @@ function fitsDrawn(value: number, drawn: DisplayNumber, scale: number): boolean 
   return Math.abs(value * scale - Number(drawn.number)) <= drawn.step * (1 + 1e-9) + Number.EPSILON;
 }
 
-/**
- * The one scale a column's values are drawn at, decided from all of them,
- * one row's column too: a value near zero fits several (a spread of 0.0013
- * drawn "+0.1" is within a step of itself as of 100 times itself), and read
- * alone it would export at another scale than the rows beside it (0.0013
- * beside 0.8586). Of the scales most values fit, the one whose values come
- * closest to the figures drawn, in steps; the earlier in `SIGNED_SCALES` on a
- * tie. A figure drawn as 0 says nothing of the scale (0.04 drawn "0" is
- * nearer still at a hundredth of itself), so it is left out of the distance.
- * Null for a column with no value drawn as a number.
- */
+/** Picks the single scale factor that best fits all drawn numbers in a column (excluding zeros from distance). */
 function columnScale(cells: readonly Cell[]): number | null {
   const drawn = cells.flatMap((cell) => cell.kind === "number" && cell.drawn ? [cell.drawn] : []);
   let best: { scale: number; fits: number; miss: number } | null = null;
@@ -248,8 +187,10 @@ function atColumnScale(cells: Cell[]): Cell[] {
 
 function timeCell(instant: number, dateOnly: boolean, shown: string | null, raw?: string): Cell {
   if (!Number.isFinite(instant)) return shown ? { kind: "textual", text: shown } : BLANK;
-  // A date the text drew from an instant (a monthly bar) stays the date it shows.
+  // A date the text drew from an instant (a monthly bar) stays the date it shows, day first as tables write it too.
   if (shown != null && DATE_ONLY.test(shown)) return time(shown);
+  const day = shown == null ? null : dayFromText(shown);
+  if (day) return time(day);
   if (raw != null && shown == null) return time(raw);
   return time(dateOnly ? new Date(instant).toISOString().slice(0, 10) : isoInstant(instant));
 }
@@ -430,8 +371,13 @@ function assembleTable(title: string, columns: readonly ResolvedColumn[], rowCou
   const layoutOf = new Map<ResolvedColumn, LayoutColumn[]>(columns.map((column, index) => [column, columnLayout(column, index)]));
   const layout = columns.flatMap((column) => layoutOf.get(column)!);
   if (status) layout.push({ header: status.header, value: (row: number) => status.values[row] ?? "" });
-  // A column the export gained later (`exportLast`) closes the row, after the status and the fixed columns.
-  const appended = columns.flatMap((column) => column.last ? layoutOf.get(column) ?? [] : []);
+  // A column the export gained later (`exportLast`) closes the row, after the status and the fixed columns; a unit
+  // column it gained later still (`unitColumn: "last"`) comes after every one of those, so it is always the last one
+  // and none of them moves (PF's `Avg Cost unit` after an extended session's `Pre-Market Updated`).
+  const appended = [
+    ...columns.flatMap((column) => column.last ? layoutOf.get(column) ?? [] : []),
+    ...columns.flatMap((column) => !column.last && column.unitLast ? (layoutOf.get(column) ?? []).slice(1) : []),
+  ];
   const ordered = [...layout.filter((entry) => !appended.includes(entry)), ...appended];
   return {
     title,
@@ -520,20 +466,9 @@ const isMissing = (value: unknown) => value == null || (typeof value === "number
 const IDENTIFIER_KEY = /^(?:id|cik|code|cusip|figi|isin|symbol|ticker)$|(?:Id|Cik|Code|Cusip|Figi|Isin|Symbol|Ticker)$/;
 
 /**
- * A table of rows under the columns the text view draws. A figure that is
- * missing still names the unit its column draws it in, so a header is the same
- * whichever figures a symbol has. With `status`, a reason the text draws in
- * place of a missing figure (`not quoted`, `under 7d`) leaves the cell empty
- * and goes to the `status` column the table ends its own columns with, so a
- * column of figures holds only numbers. Only a row whose own value is missing,
- * in a column that draws that row's figures, has a reason: text a format draws
- * from the rest of the row (a range, N/M, ATM) stays. A table has the column
- * when one of its columns draws figures through a format, read from the
- * columns alone so it is there with or without rows, and a table of text has
- * none; beside a column of its own named Status it is `value_status`.
- * `rowUnitKey` is the row field its `currency_or_unit` cell is read from: a
- * column whose `unitKey` is that field exports its figures bare under its own
- * header (`Last`, never `Last ($)` beside a franc), each row's unit named there.
+ * Builds an export table from typed rows + columns. With `status`, text drawn in place of a
+ * missing numeric value moves into a trailing `status` (or `value_status`) column; with
+ * `rowUnitKey`, matching-unit columns export bare under their own header.
  */
 export function exportRowsTable<Row extends Record<string, unknown>>(
   title: string,
@@ -581,7 +516,8 @@ export function exportRowsTable<Row extends Record<string, unknown>>(
     const unit = units[columnIndex];
     const withUnit = unit == null ? table : { ...table, unit };
     const last = column.exportLast ? { ...withUnit, last: true } : withUnit;
-    return column.unitColumn && column.unitKey && !inRowUnit ? { ...last, unitColumn: true } : last;
+    return column.unitColumn && column.unitKey && !inRowUnit
+      ? { ...last, unitColumn: true, ...column.unitColumn === "last" ? { unitLast: true } : {} } : last;
   });
   const statusColumn = withStatus ? {
     header: columns.some((column) => column.header.trim().toLowerCase() === "status") ? "value_status" : "status",
@@ -618,15 +554,20 @@ export function exportEntriesTable(title: string, entries: readonly CliReportEnt
 export function exportTextTable(
   title: string,
   headers: readonly string[],
-  rows: ReadonlyArray<ReadonlyArray<{ text: string; instant?: string; value?: number } | undefined>>,
+  rows: ReadonlyArray<ReadonlyArray<{ text: string; instant?: string; value?: number | null; unit?: string } | undefined>>,
 ): CliReportTable {
   return assembleTable(title, headers.map((header, index) => resolveColumn(
     header,
     rows.map((row) => {
       const cell = row[index];
       if (!cell) return BLANK;
+      if (cell.unit) return cell.value == null ? { kind: "blank", unit: cell.unit }
+        : { kind: "number", value: exportNumber(cell.value), unit: cell.unit };
       // The number behind a figure drawn short (a volume of 1.18M) exports as the source gave it.
       if (cell.instant) return exportCell(cell.instant, null);
+      // A day the pane draws first (`25 Nov 2026`) exports as its ISO day, as the pane's own Export CSV writes it.
+      const day = isoFromDayText(cell.text);
+      if (day) return exportCell(null, day);
       return exportCell(cell.value != null && COMPACT_FIGURE.test(cell.text.trim()) ? cell.value : null, cell.text);
     }),
     true,
@@ -681,12 +622,7 @@ function sectionByTitle(tables: readonly CliReportTable[], wanted: string): CliR
   return starting[0];
 }
 
-/**
- * The report with a row for each listing a list left out (a pair with no options of its own, a listing abroad where
- * the data covers US listings only), added to its first table that has a Symbol and a status column: the symbol, its
- * reason in status, the figures empty, so every symbol asked for has a row, as `fn` help says a missing figure's
- * reason goes in status. A report with no such table is as it was.
- */
+/** Appends refused-symbol rows to the first table containing `symbol` + `status`/`value_status` columns. */
 export function withRefusedRows(report: CliReportTables, refused: ReadonlyArray<{ symbol: string; reason: string }> | undefined): CliReportTables {
   if (!refused?.length) return report;
   const at = report.tables.findIndex((table) => table.columns.some((column) => column.toLowerCase() === "symbol")
@@ -702,10 +638,7 @@ export function withRefusedRows(report: CliReportTables, refused: ReadonlyArray<
   return { ...report, tables };
 }
 
-/**
- * `--section`: one table, by its title or the start of it (any case), or its
- * 1-based position. Without a selector the report keeps every table.
- */
+/** `--section`: one table, by its title or the start of it (any case), or its 1-based position. */
 export function selectReportTables(report: CliReportTables, selector: string | true | undefined): CliReportTables {
   if (selector === undefined) return report;
   if (selector === true || !selector.trim()) throw new Error("--section needs a section title or number.");
@@ -728,13 +661,7 @@ function csvLine(row: readonly unknown[]): string {
   return `"${first}"${line.slice(first.length)}`;
 }
 
-/**
- * A table with the fixed columns after its own, every row naming what it is
- * and the source and as-of the footer cites. A fixed column the table already
- * has under the same name is left out, so its own per-row values stay the
- * only ones (CBR's `source` and `as_of`) and a reader keyed by name finds one
- * column. A table without columns stays empty.
- */
+/** Appends fixed identity, dating, and `retrieved_at` columns (omitting duplicates; keeping `appendedColumns` last). */
 function identifiedTable(table: CliReportTable, report: CliReportTables, freshness: ReportFreshness | undefined): CliReportTable {
   if (!freshness || table.columns.length === 0) return table;
   const identity = { ...report.identity, ...table.identity };
@@ -774,20 +701,21 @@ function identifiedTable(table: CliReportTable, report: CliReportTables, freshne
  */
 export function renderReportCsv(report: CliReportTables, freshness?: ReportFreshness): string {
   const marked = report.tables.length > 1;
-  const blocks = report.tables.map((table) => identifiedTable(table, report, freshness)).map((table) => [
+  const tables = report.tables.map((table) => identifiedTable(table, report, freshness));
+  const blocks = tables.map((table) => [
     ...(marked ? [commentLine(`section: ${table.title}`)] : []),
     ...(table.columns.length > 0 ? [[table.columns, ...table.rows].map(csvLine).join("\n")] : []),
   ].join("\n"));
-  return withCsvFooter(blocks.join("\n\n"), report.footer);
+  // Rows dated apart: the observation date is the newest row's, not each row's.
+  const asOf = tables.flatMap((table) => {
+    const at = table.columns.indexOf("as_of");
+    return at < 0 ? [] : table.rows.map((row) => String(row[at] ?? ""));
+  });
+  const footer = freshness && rowsDatedApart(asOf) ? withRowsDatedApart(report.footer, freshness, report.asOfScope) : report.footer;
+  return withCsvFooter(blocks.join("\n\n"), footer);
 }
 
-/**
- * A CSV as `withCsvFooter` writes it, split into its rows and its closing
- * lines (without their `# `): what goes to the file or pipe, where a
- * spreadsheet would read a `#` line as a row of junk, and what goes to
- * standard error beside the warnings. Every row already names its source and
- * as-of in its own columns. A section's `# section:` line stays with its rows.
- */
+/** Splits trailing `# ` footer lines from CSV output (preserving `# section:` headers and quoted newlines). */
 export function splitCsvFooter(text: string): { csv: string; footer: string[] } {
   const isComment = (line: string) => line.startsWith("# ");
   const blocks = text.split("\n\n");

@@ -7,14 +7,12 @@ import { RADIUS } from "../../theme/ui-tokens";
 import { displayWidth, truncateToDisplayWidth } from "../../utils/format";
 import { wrapTextLines } from "../../utils/text-wrap";
 import { plainUntrustedLine } from "../../utils/untrusted-text";
+import { useFocusOwningPane } from "../../state/app/context";
 import { IconButton } from "./icon";
 
 /**
- * The chip for a pane something opens: a pane shared in chat, a Gloom Wire
- * post's story or calendar, a function written in a message, a source of an
- * Ask Gloom answer. One chip for all of them, so they read as one thing and
- * open as one thing; a question Ask Gloom suggests asking next is the same
- * chip, its key in the square.
+ * The chip for a pane something opens: a pane shared in chat, a Gloom Wire post's story or calendar, a
+ * function written in a message, a source of an Ask Gloom answer.
  */
 export interface PaneLinkChipContent {
   title: string;
@@ -22,27 +20,15 @@ export interface PaneLinkChipContent {
   detail: string;
   /** The lead square: the opened pane's letter, or what ties the chip to its text (a source's number, a key). */
   icon: string;
-  /**
-   * `item` only: a line or two of what the item says, under its title. With
-   * no title it is one line: a pane's own description over its row.
-   */
+  /** `item` only: a line or two of what the item says, under its title. */
   excerpt?: string;
-  /**
-   * `item` only: what it opens is still being read. The card keeps the room
-   * most cards take (two lines over their pane's row) with its `title` (the
-   * link) on the first, so it does not jump when the share arrives.
-   */
+  /** `item` only: what it opens is still being read. */
   pending?: boolean;
 }
 
 /**
- * - `card`: a shared pane, two lines beside its square (or the picture its sender posted).
- * - `item`: a shared pane and what it was on: the item's title, a line or two
- *   of it, and under them the pane it opens as the `line` chip draws it (or
- *   beside them, the picture its sender posted). As tall as what it says, with
- *   the same gap over the pane on every card.
- * - `line`: one line, as a Wire post's story or calendar.
- * - `inline`: the height of the line of text it is written in, as a function in a message.
+ * - `card`: a shared pane, two lines beside its square (or the picture its sender posted). - `item`: a
+ * shared pane and what it was on: the item's title, a line or two of it, and under them the pane it opens as the `line` chip draws it (or beside them, the picture its sender posted).
  */
 type PaneLinkChipVariant = "card" | "item" | "line" | "inline";
 
@@ -378,6 +364,7 @@ export function TerminalPaneLinkChip({
   /** Unset: the chip says what it is, in muted text, and opens nothing. */
   onOpen?: () => void;
 }) {
+  const focusOwningPane = useFocusOwningPane();
   const icon = content.icon ? ` ${plainUntrustedLine(content.icon)} ` : " ";
   const text = truncateToDisplayWidth(
     plainUntrustedLine([content.title, content.detail].filter(Boolean).join(" · ")),
@@ -392,6 +379,7 @@ export function TerminalPaneLinkChip({
       onMouseDown={onOpen ? (event: { preventDefault?: () => void; stopPropagation?: () => void }) => {
         event.preventDefault?.();
         event.stopPropagation?.();
+        focusOwningPane();
         onOpen();
       } : undefined}
     >
@@ -409,7 +397,7 @@ const TERMINAL_ITEM_TEXT_ROWS = 2;
  * cut with an ellipsis when it does not fit. Cells, not characters: a CJK
  * character or an emoji takes two.
  */
-function clampedRows(text: string, width: number, rows: number): string[] {
+function terminalClampedRows(text: string, width: number, rows: number): string[] {
   if (rows <= 0 || !text) return [];
   const lines = wrapTextLines(text, width);
   if (lines.length <= rows) return lines;
@@ -435,12 +423,12 @@ function terminalItemCardLayout(content: PaneLinkChipContent, width: number) {
   const cardWidth = Math.max(1, Math.min(width, Math.max(displayWidth(title), displayWidth(excerpt), paneWidth - 2) + 2));
   const textWidth = Math.max(cardWidth - 2, 1);
   if (content.pending) {
-    const titleRows = clampedRows(title, textWidth, 1);
+    const titleRows = terminalClampedRows(title, textWidth, 1);
     return { cardWidth, pane, titleRows, excerptRows: Array.from({ length: TERMINAL_ITEM_TEXT_ROWS - titleRows.length }, () => "") };
   }
   const textRows = title && pane ? TERMINAL_ITEM_TEXT_ROWS : 1;
-  const titleRows = clampedRows(title, textWidth, textRows);
-  const excerptRows = clampedRows(excerpt, textWidth, title ? textRows - titleRows.length : 1);
+  const titleRows = terminalClampedRows(title, textWidth, textRows);
+  const excerptRows = terminalClampedRows(excerpt, textWidth, title ? textRows - titleRows.length : 1);
   return { cardWidth, pane, titleRows, excerptRows };
 }
 
@@ -469,6 +457,7 @@ export function TerminalPaneLinkItemCard({
   /** Unset: the card says what it is, in muted text, and opens nothing. */
   onOpen?: () => void;
 }) {
+  const focusOwningPane = useFocusOwningPane();
   const { cardWidth, pane, titleRows, excerptRows } = terminalItemCardLayout(content, width);
   const fill = leadSurface(colors.panel, colors.text);
   const titleColor = selected ? selectedTextColor : onOpen && !content.pending ? colors.textBright : colors.textMuted;
@@ -486,6 +475,7 @@ export function TerminalPaneLinkItemCard({
       onMouseDown={onOpen ? (event: { preventDefault?: () => void; stopPropagation?: () => void }) => {
         event.preventDefault?.();
         event.stopPropagation?.();
+        focusOwningPane();
         onOpen();
       } : undefined}
     >

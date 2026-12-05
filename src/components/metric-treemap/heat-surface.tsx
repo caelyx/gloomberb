@@ -42,10 +42,7 @@ export interface HeatTreemapCanvas {
 
 const NARROW_CANVAS_PX = 600;
 
-/**
- * The canvas a heat map is laid out on. The pane and the surface both build
- * the scene from this, so keyboard navigation walks the tiles the user sees.
- */
+/** The canvas a heat map is laid out on. */
 export function heatTreemapCanvas(
   width: number,
   height: number,
@@ -107,14 +104,7 @@ interface ShownScene<T> {
   scene: MetricTreemapScene<T>;
 }
 
-/**
- * The scene a heat map shows in a `width` by `height` box (cells). Each
- * layout is seeded with the scene on screen under the same `key` (a tab), so
- * a refresh nudges tiles instead of reshuffling the board. On the desktop,
- * while the box is being resized the scene on screen stretches with it and a
- * refresh's new sizes wait: the board is laid out once, at the size the box
- * settles on.
- */
+/** The scene a heat map shows in a `width` by `height` box (cells). */
 export function useHeatTreemapScene<T>(
   items: readonly MetricTreemapItem<T>[],
   width: number,
@@ -467,6 +457,8 @@ function DomHeader({ header, canvasWidth, canvasHeight }: { header: MetricTreema
       <Text
         style={{
           display: "block",
+          // A text box does not shrink by default: a sector name wider than its block ends in an ellipsis, not mid-word.
+          flexShrink: 1,
           minWidth: 0,
           overflow: "hidden",
           textOverflow: "ellipsis",
@@ -524,22 +516,25 @@ function DomTooltip<T>({ state, itemsById, otherLines }: {
         maxWidth: 400,
       }}
     >
-      {lines.map((line, index) => (
-        <Text
-          key={index}
-          style={{
-            display: "block",
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            lineHeight: 1.25,
-            fontWeight: index === 0 ? 700 : 400,
-            color: index === 0 ? colors.textBright : colors.textDim,
-          }}
-        >
-          {line}
-        </Text>
-      ))}
+      {lines.map((line, index) => {
+        const style = {
+          display: "block",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          lineHeight: 1.25,
+          fontWeight: index === 0 ? 700 : 400,
+          color: index === 0 ? colors.textBright : colors.textDim,
+        } as const;
+        if (typeof line === "string") return <Text key={index} style={style}>{line}</Text>;
+        // The end keeps its room; what comes before it gives way to its ellipsis.
+        return (
+          <Box key={index} flexDirection="row" style={{ minWidth: 0 }}>
+            <Text style={{ ...style, flex: "0 1 auto", minWidth: 0, whiteSpace: "pre" }}>{line.text.slice(0, line.text.length - line.keepEnd.length)}</Text>
+            <Text style={{ ...style, flex: "0 0 auto", whiteSpace: "pre" }}>{line.keepEnd}</Text>
+          </Box>
+        );
+      })}
     </Box>
   );
 }

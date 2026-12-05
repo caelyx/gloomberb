@@ -29,11 +29,28 @@ import {
 import type { DesktopWindowHost, NativeWindowEvent, WindowSize } from "./window-host";
 
 /**
- * A quit this soon after extra windows closed keeps them for the next launch:
- * closing every window at once (the Windows taskbar, logging out) closes
- * them one by one, maybe the main window, and so the quit, last.
+ * A quit this soon after extra windows closed keeps them for the next launch: closing every window at
+ * once (the Windows taskbar, logging out) closes them one by one, maybe the main window, and so the quit, last.
  */
 const QUIT_GRACE_MS = 1_000;
+
+/** How often the clock is read to notice the system slept: no event says so. */
+const WAKE_TICK_MS = 2_000;
+const WAKE_GAP_MS = 8_000;
+/**
+ * After a sleep the system moves windows and takes them out of maximized or full screen while its
+ * displays come back, one by one and for a few seconds.
+ */
+const RESUME_FIRST_PASS_MS = 750;
+const RESUME_SETTLE_MS = 5_000;
+
+type WindowMode = Pick<WindowPlacement, "maximized" | "fullscreen">;
+
+/** Whether the system took a window out of `mode`: a maximized or full screen window that no longer is. */
+function outOfMode(mode: WindowMode, state: { maximized: boolean; fullscreen: boolean }, canFullscreen: boolean): boolean {
+  if (mode.fullscreen && canFullscreen) return !state.fullscreen;
+  return mode.maximized && !state.maximized;
+}
 
 export interface ScreenSetupStore {
   load(): ScreenSetup;
@@ -49,10 +66,7 @@ export interface DesktopWindowControllerOptions {
   /** The main window as an older build saved it, used once when the setup has nothing for it yet. */
   legacyMainPlacement?: WindowPlacement | null;
   title?: (windowId: string) => string;
-  /**
-   * The person closed an extra window; its tabs go back to the main window.
-   * A quit that follows within `QUIT_GRACE_MS` keeps it for the next launch.
-   */
+  /** The person closed an extra window; its tabs go back to the main window. */
   onWindowClosed?: (windowId: string) => void;
   onMainWindowClosed?: () => void;
   onWindowFocused?: (windowId: string) => void;
@@ -66,13 +80,8 @@ export interface DesktopWindowControllerOptions {
 }
 
 /**
- * The full app windows on screen: where each opens, keeping where each sits
- * for the monitor arrangement in use, and putting them back when the screens
- * change. Unplugging a display folds its windows onto the displays that
- * remain, keeping their place on the screen in proportion; plugging it back
- * restores the setup saved for that arrangement. Whatever the setup says,
- * every window this side places lands on a screen that is connected: the
- * shell does not pull back a window asked to open off screen.
+ * The full app windows on screen: where each opens, keeping where each sits for the monitor
+ * arrangement in use, and putting them back when the screens change.
  */
 export class DesktopWindowController {
   private setup: ScreenSetup;
@@ -81,6 +90,14 @@ export class DesktopWindowController {
   private readonly open = new Set<string>();
   /** Each window's last frame while neither maximized nor full screen, which is what a restore returns to. */
   private readonly windowedFrames = new Map<string, Rect>();
+  /** The mode each window was last put in, by the person or by this side. */
+  private readonly modes = new Map<string, WindowMode>();
+  /** When the clock was last read awake. */
+  private awakeAt: number;
+  private wakeTimer: unknown = null;
+  /** Set from a wake until the system is done moving windows (`RESUME_SETTLE_MS`). */
+  private settling = false;
+  private resumeTimers: unknown[] = [];
   private readonly saveTimers = new Map<string, unknown>();
   private focused: string = MAIN_WINDOW_ID;
   /** Extra windows the person closed, with the setup from just before, for a quit right after. */
@@ -101,10 +118,15 @@ export class DesktopWindowController {
     this.saveDelayMs = options.saveDelayMs ?? 300;
     this.setTimer = options.setTimer ?? ((callback, ms) => setTimeout(callback, ms));
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+    this.awakeAt = this.now();
     this.disposers.push(
-      options.host.onDisplaysChanged((displays) => this.handleDisplays(displays)),
+      options.host.onDisplaysChanged((displays) => {
+        this.noteAwake();
+        this.handleDisplays(displays);
+      }),
       options.host.onWindowEvent((event) => this.handleWindowEvent(event)),
     );
+    this.scheduleWakeTick();
   }
 
   get screenSetup(): ScreenSetup {
@@ -132,11 +154,7 @@ export class DesktopWindowController {
     this.commit(withExtraWindows(this.setup, records));
   }
 
-  /**
-   * Where a window opens, always on a connected screen: what was saved for
-   * these screens; else where it last sat on other screens, moved onto
-   * these (a monitor unplugged, a new resolution); else a place of its own.
-   */
+  /** Where a window opens, always on a connected screen: what was saved for these screens. */
   placementFor(windowId: string): WindowPlacement {
     const saved = placementFor(this.setup, this.arrangement, windowId);
     if (saved) return { ...saved, frame: this.onScreen(saved.frame) };
@@ -168,16 +186,14 @@ export class DesktopWindowController {
     this.applyModes(windowId, placement);
   }
 
-  /**
-   * Closes a window from this side: its placements stay unless `forget`, for
-   * a window closed for good. Where it was last moved is saved first.
-   */
+  /** Closes a window from this side: its placements stay unless `forget`, for a window closed for good. */
   closeWindow(windowId: string, options: { forget?: boolean } = {}): void {
     const moved = this.saveTimers.has(windowId);
     this.cancelSave(windowId);
     if (moved && !options.forget) this.remember(windowId);
     if (this.open.delete(windowId)) this.options.host.closeWindow(windowId);
     this.windowedFrames.delete(windowId);
+    this.modes.delete(windowId);
     if (options.forget) this.commit(forgetWindow(this.setup, windowId));
   }
 
@@ -188,9 +204,8 @@ export class DesktopWindowController {
   }
 
   /**
-   * Writes every open window's placement now, for a quit: a window that was
-   * never moved has saved nothing yet, and opens where it is next time too.
-   * Extra windows closed just before come back with it (`QUIT_GRACE_MS`).
+   * Writes every open window's placement now, for a quit: a window that was never moved has saved
+   * nothing yet, and opens where it is next time too.
    */
   flush(): void {
     for (const windowId of [...this.saveTimers.keys()]) this.cancelSave(windowId);
@@ -205,7 +220,62 @@ export class DesktopWindowController {
 
   dispose(): void {
     for (const windowId of [...this.saveTimers.keys()]) this.cancelSave(windowId);
+    for (const timer of this.resumeTimers.splice(0)) this.clearTimer(timer);
+    if (this.wakeTimer !== null) this.clearTimer(this.wakeTimer);
+    this.wakeTimer = null;
     for (const dispose of this.disposers.splice(0)) dispose();
+  }
+
+  private scheduleWakeTick(): void {
+    this.wakeTimer = this.setTimer(() => {
+      this.noteAwake();
+      this.scheduleWakeTick();
+    }, WAKE_TICK_MS);
+    // The tick alone does not keep the process running.
+    (this.wakeTimer as { unref?: () => void } | null)?.unref?.();
+  }
+
+  /**
+   * Reads the clock, on the tick and before anything is saved or placed: a reading far later than the
+   * last means the system slept, and the windows are looked after before a move it made is taken for the person's.
+   */
+  private noteAwake(): void {
+    const now = this.now();
+    const slept = now - this.awakeAt > WAKE_TICK_MS + WAKE_GAP_MS;
+    this.awakeAt = now;
+    if (slept) this.handleResume();
+  }
+
+  /** The system woke: its moves are not saved while it settles, and the windows go back to their modes. */
+  private handleResume(): void {
+    for (const windowId of [...this.saveTimers.keys()]) this.cancelSave(windowId);
+    for (const timer of this.resumeTimers.splice(0)) this.clearTimer(timer);
+    this.settling = true;
+    this.resumeTimers = [
+      this.setTimer(() => this.restoreAfterResume(false), RESUME_FIRST_PASS_MS),
+      this.setTimer(() => this.restoreAfterResume(true), RESUME_SETTLE_MS),
+    ];
+  }
+
+  private restoreAfterResume(last: boolean): void {
+    // Screens that changed while it slept first: windows on one that is gone fold, in their modes.
+    this.handleDisplays(this.options.host.listDisplays());
+    for (const windowId of this.open) {
+      const mode = this.modes.get(windowId);
+      const state = this.options.host.getWindowState(windowId);
+      if (!mode || !state || state.minimized || !outOfMode(mode, state, this.options.host.canFullscreen)) continue;
+      this.applying += 1;
+      try {
+        this.place(windowId, { frame: this.onScreen(this.windowedFrames.get(windowId) ?? state.frame), ...mode });
+      } finally {
+        this.applying -= 1;
+      }
+    }
+    if (!last) return;
+    this.resumeTimers = [];
+    this.settling = false;
+    // In the modes just put back: a full screen window may still be on its way there.
+    for (const windowId of this.open) this.remember(windowId, this.modes.get(windowId));
   }
 
   /** A display with no window on it, for a new window; else the focused window's display. */
@@ -226,14 +296,10 @@ export class DesktopWindowController {
     return display ? cascadeFrame(anchor, display) : anchor;
   }
 
+  /** A frame on a connected screen. */
   /**
-   * A frame on a connected screen. Where the system places windows itself
-   * (Wayland), only the size is this side's, and it still fits a screen.
-   */
-  /**
-   * A frame a window can open at: at least the minimum size, as the window
-   * cannot be made smaller, and on a connected screen. On a screen smaller
-   * than the minimum it keeps its top left corner there.
+   * A frame a window can open at: at least the minimum size, as the window cannot be made smaller, and
+   * on a connected screen.
    */
   private onScreen(frame: Rect): Rect {
     const sized = this.atLeastMinimum(frame);
@@ -261,6 +327,11 @@ export class DesktopWindowController {
     return this.onScreen(frame);
   }
 
+  /** The mode a window should be in: the one it was left in, else the one it shows. */
+  private modeOf(windowId: string, state: { maximized: boolean; fullscreen: boolean }): WindowMode {
+    return this.modes.get(windowId) ?? { maximized: state.maximized, fullscreen: state.fullscreen };
+  }
+
   private liveFrame(windowId: string): Rect | null {
     const state = this.open.has(windowId) ? this.options.host.getWindowState(windowId) : null;
     if (!state) return this.windowedFrames.get(windowId) ?? null;
@@ -270,6 +341,7 @@ export class DesktopWindowController {
 
   private applyModes(windowId: string, placement: WindowPlacement): void {
     const { host } = this.options;
+    this.modes.set(windowId, { maximized: placement.maximized, fullscreen: placement.fullscreen });
     if (placement.fullscreen && host.canFullscreen) host.setFullscreen(windowId, true);
     else if (placement.maximized) host.setMaximized(windowId, true);
   }
@@ -291,9 +363,9 @@ export class DesktopWindowController {
     this.cancelSave(windowId);
     this.saveTimers.set(windowId, this.setTimer(() => {
       this.saveTimers.delete(windowId);
-      // The system moves windows off a display it lost before anything says
-      // the display is gone; those moves belong to the new arrangement and
-      // must not overwrite where the windows sat on the old one.
+      this.noteAwake();
+      if (this.settling) return;
+      // The system moves windows off a display it lost before anything says the display is gone.
       const displays = this.options.host.listDisplays();
       if (arrangementKey(displays) !== this.arrangement) {
         this.handleDisplays(displays);
@@ -303,17 +375,24 @@ export class DesktopWindowController {
     }, this.saveDelayMs));
   }
 
-  /** Records where a window is now under the arrangement in use. Nothing while it is minimized. */
-  private remember(windowId: string): void {
+  /**
+   * Records where a window is now under the arrangement in use, and its mode: `mode` when this side just
+   * put it in one, the mode it was left in while the system settles after a sleep, else the one it shows.
+   */
+  private remember(windowId: string, mode?: WindowMode): void {
     const state = this.open.has(windowId) ? this.options.host.getWindowState(windowId) : null;
     if (!state || state.minimized || !isUsableRect(state.frame)) return;
-    if (!state.maximized && !state.fullscreen) this.windowedFrames.set(windowId, state.frame);
+    const kept = mode ?? (this.settling ? this.modes.get(windowId) : undefined)
+      ?? { maximized: state.maximized && !state.fullscreen, fullscreen: state.fullscreen };
+    // A frame the system gave a maximized window it took out of that mode is not the person's.
+    if (!state.maximized && !state.fullscreen && !kept.maximized && !kept.fullscreen) this.windowedFrames.set(windowId, state.frame);
+    this.modes.set(windowId, kept);
     const frame = this.windowedFrames.get(windowId) ?? state.frame;
     const display = displayForFrame(state.frame, this.displays);
     this.commit(rememberPlacement(this.setup, this.arrangement, windowId, {
       frame,
-      maximized: state.maximized && !state.fullscreen,
-      fullscreen: state.fullscreen,
+      maximized: kept.maximized && !kept.fullscreen,
+      fullscreen: kept.fullscreen,
       ...(display ? { display: displayKey(display) } : {}),
     }, this.now()));
   }
@@ -323,9 +402,10 @@ export class DesktopWindowController {
       this.options.onOtherWindowEvent?.(event);
       return;
     }
+    this.noteAwake();
     switch (event.type) {
       case "frame":
-        if (this.applying === 0) this.scheduleSave(event.id);
+        if (this.applying === 0 && !this.settling) this.scheduleSave(event.id);
         return;
       case "focus":
         this.focused = event.id;
@@ -340,6 +420,7 @@ export class DesktopWindowController {
         this.remember(event.id);
         this.open.delete(event.id);
         this.windowedFrames.delete(event.id);
+        this.modes.delete(event.id);
         if (event.id === MAIN_WINDOW_ID) {
           this.options.onMainWindowClosed?.();
           return;
@@ -354,13 +435,7 @@ export class DesktopWindowController {
     }
   }
 
-  /**
-   * The screens changed. A setup saved for the new arrangement is put back
-   * as it was; otherwise each window whose display is gone moves onto one
-   * that remains, at the same place in proportion and in the same mode: the
-   * same screen at its new resolution, else the main window's display.
-   * Windows still on a display stay. All of them end up on screen.
-   */
+  /** The screens changed. */
   handleDisplays(nextDisplays: readonly DesktopDisplay[]): void {
     const displays = usableDisplays(nextDisplays);
     const key = arrangementKey(displays);
@@ -392,27 +467,27 @@ export class DesktopWindowController {
         const windowed = this.windowedFrames.get(windowId) ?? state.frame;
         const from = displayForFrame(windowed, previousDisplays);
         const stillThere = !!from && displays.some((display) => displayKey(display) === displayKey(from));
+        // The mode it was left in: the system may already have taken it out of it.
+        const mode = this.modeOf(windowId, state);
         if (stillThere) {
           const frame = this.onScreen(windowed);
           this.windowedFrames.set(windowId, frame);
-          if (!sameRect(state.frame, frame) && !state.maximized && !state.fullscreen && host.canPlaceWindows) {
+          if (outOfMode(mode, state, host.canFullscreen)) {
+            this.place(windowId, { frame, ...mode });
+          } else if (!sameRect(state.frame, frame) && !state.maximized && !state.fullscreen && host.canPlaceWindows) {
             host.setFrame(windowId, frame);
           }
           continue;
         }
         const target = this.foldTarget(windowId, displays) ?? displays[0]!;
-        this.place(windowId, {
-          frame: this.onScreen(relocateFrame(windowed, from, displays, target)),
-          maximized: state.maximized,
-          fullscreen: state.fullscreen,
-        });
+        this.place(windowId, { frame: this.onScreen(relocateFrame(windowed, from, displays, target)), ...mode });
       }
     } finally {
       this.applying -= 1;
     }
-    // The new arrangement starts from where the windows are now; a restored one already has its entry.
+    // The new arrangement starts from where the windows are now, in the modes they were put in; a restored one already has its entry.
     for (const windowId of this.open) {
-      if (!restored.has(windowId)) this.remember(windowId);
+      if (!restored.has(windowId)) this.remember(windowId, this.modes.get(windowId));
     }
   }
 
@@ -421,7 +496,12 @@ export class DesktopWindowController {
     const state = host.getWindowState(windowId);
     this.windowedFrames.set(windowId, placement.frame);
     if (!host.canPlaceWindows) {
-      if (state && (state.maximized !== placement.maximized)) host.setMaximized(windowId, placement.maximized);
+      this.modes.set(windowId, { maximized: placement.maximized, fullscreen: placement.fullscreen });
+      if (placement.fullscreen && host.canFullscreen) {
+        if (!state?.fullscreen) host.setFullscreen(windowId, true);
+      } else if (state && (state.maximized !== placement.maximized)) {
+        host.setMaximized(windowId, placement.maximized);
+      }
       return;
     }
     // A maximized or full screen window takes a frame only once it is back to normal.

@@ -5,11 +5,9 @@ import { useInlineTickers, type InlineTickerCatalogEntry } from "../../../state/
 import { displayWidth } from "../../../utils/format";
 import { TickerBadge } from "./index";
 import { getTickerBadgeText, type TickerBadgeStatus } from "./format";
+import { useDataTableRowMuted } from "../../ui/data-table/muted-row";
 
-/**
- * Rows scroll under the cursor, so a badge only starts resolving once its row
- * has settled in the visible range.
- */
+/** Rows scroll under the cursor, so a badge only starts resolving once its row has settled in the visible range. */
 const BADGE_LIST_SETTLE_MS = 180;
 /** Padding inside a chip; the gap to the next chip is added per badge below. */
 const BADGE_PADDING = 2;
@@ -22,20 +20,13 @@ export interface TickerBadgeListProps {
   fallbackColor?: string;
   liveQuote?: boolean;
   /**
-   * The source names these as listed tickers (an SEC filer's ticker, the
-   * pane's own symbol): each is drawn as a badge as it is, with no lookup
-   * and no quote. A lookup that fails prints a symbol as plain text, so a
-   * column of looked-up symbols can mix chips and bare words.
+   * The source names these as listed tickers (an SEC filer's ticker, the pane's own symbol): each is
+   * drawn as a badge as it is, with no lookup and no quote, so a column of them is one look.
    */
   listed?: boolean;
   /**
-   * The listing a symbol stands for when its own spelling names none: a
-   * number-only Asian listing (`2330`) reads as money, so the source's venue
-   * makes it `2330:TWSE`. The chip keeps the symbol as written and looks up,
-   * prices and opens the listing, as it does for any other ticker. `null`
-   * says the source names no listing the app can read: that symbol prints as
-   * plain text, as one whose lookup fails does, never as a chip of another
-   * look beside resolved ones. Symbols not listed here stand for themselves.
+   * The listing a symbol stands for when its own spelling names none: a number-only Asian listing
+   * (`2330`) reads as money, so the source's venue makes it `2330:TWSE`.
    */
   listings?: Readonly<Record<string, string | null>>;
   /** Opens a badge; by default the symbol is resolved and opened as a ticker link would be. */
@@ -58,13 +49,10 @@ export function TickerBadgeList({
   onOpen,
 }: TickerBadgeListProps) {
   const [hoveredSymbol, setHoveredSymbol] = useState<string | null>(null);
+  const muted = useDataTableRowMuted();
   /**
-   * A blank symbol names nothing, and a badge is a filled chip: drawing one for
-   * it puts an empty block where a reader expects a ticker, which looks like a
-   * name that failed to load rather than like a row that simply has no ticker.
-   * Filtered here so no caller has to remember that a row's ticker is optional —
-   * and typed loosely on purpose, because upstream rows do carry a null through
-   * a `string[]` in practice.
+   * A blank symbol names nothing, and a badge is a filled chip: drawing one for it puts an empty block
+   * where a reader expects a ticker, which looks like a name that failed to load rather than like a row that simply has no ticker.
    */
   const named = useMemo(
     () => symbols.filter((symbol): symbol is string => (
@@ -130,10 +118,10 @@ export function TickerBadgeList({
       {named.map((symbol, index) => {
         const key = keyOf(symbol);
         const entry = catalog[key];
-        if (entry?.status === "missing" || (!listed && listings?.[symbol] === null)) {
+        if (entry?.status === "missing" || listings?.[symbol] === null) {
           return (
             <Box key={symbol} paddingRight={1} flexShrink={0}>
-              <Text fg={fallbackColor} attributes={TextAttributes.BOLD}>{symbol}</Text>
+              <Text fg={muted ? colors.textMuted : fallbackColor} attributes={muted ? TextAttributes.NONE : TextAttributes.BOLD}>{symbol}</Text>
             </Box>
           );
         }

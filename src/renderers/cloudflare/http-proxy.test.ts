@@ -47,6 +47,7 @@ function harness(options: {
   gate?: Partial<ProxySessionGateOptions>;
   policy?: HttpProxyPolicy;
   signedOutLimit?: (request: Request) => Promise<boolean>;
+  signedOutRoutes?: Parameters<typeof handleHttpProxy>[1]["signedOutRoutes"];
 } = {}) {
   let clock = 1_000_000;
   const apiCalls: Request[] = [];
@@ -74,7 +75,7 @@ function harness(options: {
         fetchApi,
         fetchUpstream,
         hosts: HOSTS,
-        signedOutRoutes: SIGNED_OUT,
+        signedOutRoutes: options.signedOutRoutes ?? SIGNED_OUT,
         signedOutLimit: options.signedOutLimit,
         policy: options.policy,
       });
@@ -273,11 +274,11 @@ describe("proxy session check", () => {
   test("a signed-out caller reaches only the endpoints the signed-out plugins read", () => {
     const allows = (url: string, method = "GET") => signedOutRouteAllows(new URL(url), method);
     expect(allows("https://api.elections.kalshi.com/trade-api/v2/markets?limit=50")).toBe(true);
+    expect(allows("https://api.elections.kalshi.com/v1/search/series?query=fed&page_size=10")).toBe(true);
     expect(allows("https://api.elections.kalshi.com/trade-api/v2/portfolio/orders", "POST")).toBe(false);
     expect(allows("https://api.gemini.com/v1/prediction-markets/events")).toBe(true);
     expect(allows("https://api.gemini.com/v1/mytrades")).toBe(false);
-    expect(allows("https://data.pascal.trade/api/v1/markets/text-search", "POST")).toBe(true);
-    expect(allows("https://data.pascal.trade/api/v1/orders", "POST")).toBe(false);
+    expect(allows("https://services-dynarep.ddwa.finra.org/public/reporting/v2/data/group/FixedIncomeMarket/name/corporateAndAgencySecurities", "GET")).toBe(true);
     expect(allows("https://services-dynarep.ddwa.finra.org/public/reporting/v2/data/group/FixedIncomeMarket/name/corporateAndAgencySecurities", "POST")).toBe(true);
     expect(allows("https://services-dynarep.ddwa.finra.org/public/reporting/v2/data/group/FixedIncomeMarket/name/x")).toBe(false);
     expect(allows("https://www.nasdaqtrader.com/rss.aspx?feed=tradehalts")).toBe(true);
@@ -615,6 +616,43 @@ describe("proxy redirects", () => {
 
     expect(proxy.upstreamCalls[1]?.init.method).toBe("PUT");
     expect(proxy.upstreamCalls[1]?.init.body).toBe("{\"a\":1}");
+  });
+
+  // A redirect is no way around the signed-out routes: each hop is held to
+  // them, with the method it is followed with.
+  test("holds a signed-out caller to the signed-out routes on every hop", async () => {
+    const signedOutRoutes = {
+      "substack.com": [{ methods: ["GET", "HEAD"] as const, path: "/feed/" }, { methods: ["POST"] as const, path: "/search" }],
+    };
+    const upstream = (url: URL) => {
+      if (url.pathname === "/feed/old") return redirect(302, "/admin/export");
+      if (url.pathname === "/feed/moved") return redirect(301, "https://cdn.substack.com/feed/new");
+      if (url.pathname === "/search") return redirect(303, "/feed/results");
+      if (url.pathname === "/search/kept") return redirect(307, "/feed/results");
+      return Response.json({});
+    };
+    const anonymous = harness({ api: NO_SESSION, signedOutRoutes, upstream });
+    const send = (url: string, init?: Record<string, unknown>) => anonymous.send(proxyRequest({ url, init }, fromIp("198.51.100.7")));
+
+    const refused = await send("https://substack.com/feed/old");
+    expect(refused.status).toBe(502);
+    expect(await refused.json()).toMatchObject({ error: expect.stringContaining("Sign in to Gloom") });
+    expect((await send("https://substack.com/feed/moved")).status).toBe(200);
+    // A search's 303 is followed as the GET it becomes; a 307 keeps the POST, which the feed does not take.
+    expect((await send("https://substack.com/search", { method: "POST", body: "{}" })).status).toBe(200);
+    expect((await send("https://substack.com/search/kept", { method: "POST", body: "{}" })).status).toBe(502);
+    expect(anonymous.upstreamCalls.map(({ url, init }) => `${init.method} ${url.pathname}`)).toEqual([
+      "GET /feed/old",
+      "GET /feed/moved",
+      "GET /feed/new",
+      "POST /search",
+      "GET /feed/results",
+      "POST /search/kept",
+    ]);
+
+    const signedIn = harness({ signedOutRoutes, upstream });
+    expect((await signedIn.send(proxyRequest({ url: "https://substack.com/feed/old" }))).status).toBe(200);
+    expect(signedIn.upstreamCalls.map(({ url }) => url.pathname)).toEqual(["/feed/old", "/admin/export"]);
   });
 
   test("hands the redirect back when the plugin asked for manual handling", async () => {

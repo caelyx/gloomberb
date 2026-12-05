@@ -1,5 +1,6 @@
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import type { StallClockReading } from "../utils/main-thread-stall";
+import { createWindowsProcessActivity } from "./windows-process-activity";
 
 /** macOS `clock_gettime_nsec_np` clocks: awake time (stops in sleep), and this thread's CPU time. */
 const DARWIN_CLOCK_UPTIME_RAW = 8;
@@ -19,9 +20,8 @@ function processCpuMs(): number | null {
 }
 
 /**
- * Windows: QueryUnbiasedInterruptTime leaves out sleep and hibernation (the
- * clock timers read keeps counting through them), and GetThreadTimes gives
- * the calling thread's kernel and user time.
+ * Windows: QueryUnbiasedInterruptTime leaves out sleep and hibernation (the clock timers read keeps
+ * counting through them), and GetThreadTimes gives the calling thread's kernel and user time.
  */
 function windowsClocks(): PlatformClocks {
   const kernel32 = dlopen("kernel32.dll", {
@@ -78,16 +78,17 @@ function platformClocks(): PlatformClocks | null {
 }
 
 /**
- * The clocks the stall monitor reads on each check, for the thread that
- * calls this: the thread's CPU time is the caller's own. A platform whose
- * clocks cannot be loaded gives the process's CPU time alone.
+ * The clocks the stall monitor reads on each check, for the thread that calls this: the thread's CPU
+ * time is the caller's own.
  */
 export function createStallClocks(): () => StallClockReading {
   const platform = platformClocks();
+  const activity = process.platform === "win32" ? createWindowsProcessActivity() : null;
   return () => ({
     awakeMs: null,
     threadCpuMs: null,
     ...platform?.(),
     processCpuMs: processCpuMs(),
+    ...(activity ? { processActivity: activity() } : {}),
   });
 }

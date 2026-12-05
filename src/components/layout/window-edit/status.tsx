@@ -1,7 +1,9 @@
-import { Box, Text } from "../../../ui";
+import { navigationDirectionLabel, useKeybindings } from "../../../app/keybindings";
+import { getShortcutDisplayMode } from "../../../utils/shortcut-labels";
+import { Box, Text, useUiHost } from "../../../ui";
 import { colors } from "../../../theme/colors";
 import { higherContrast } from "../../../theme/color-utils";
-import { truncateToDisplayWidth } from "../../../utils/format";
+import { NATIVE_CLIP_STYLE } from "../../ui/clip-style";
 import type { FloatingResizeCorner, FloatingRect, LayoutBounds, DockGeometryOptions } from "../../../layout/pane-manager";
 import {
   windowEditHasPendingCommit,
@@ -45,12 +47,8 @@ export function resolveNativeFloatingResizeCornerRect(rect: FloatingRect, corner
 const HELP_SEPARATOR = "  ";
 const POINTER_HELP = "click a window to select it, drag to resize";
 
-/**
- * Lays the key help over the panel's help lines in order, a whole item at a
- * time. The pointer hint takes what room is left on the last line; keys that
- * still do not fit are cut from the end, which holds the least used ones.
- */
-export function wrapWindowEditHelp(items: readonly string[], width: number, lineCount: number): string[] {
+/** Lays the key help over the panel's help lines in order, a whole item at a time. */
+function wrapWindowEditHelp(items: readonly string[], width: number, lineCount: number): string[] {
   const lines: string[] = [];
   let current = "";
   for (const item of items) {
@@ -69,7 +67,7 @@ export function wrapWindowEditHelp(items: readonly string[], width: number, line
   } else if (last >= 0 && `${lines[last]}${HELP_SEPARATOR}${POINTER_HELP}`.length <= width) {
     lines[last] = `${lines[last]}${HELP_SEPARATOR}${POINTER_HELP}`;
   }
-  return lines.slice(0, lineCount).map((line) => truncateToDisplayWidth(line, width));
+  return lines.slice(0, lineCount);
 }
 
 export function NativeWindowEditStatus({
@@ -89,11 +87,12 @@ export function NativeWindowEditStatus({
   targetTitle?: string;
   zIndex: number;
 }) {
+  const directions = navigationDirectionLabel(useKeybindings(), getShortcutDisplayMode(useUiHost().kind));
   const lineWidth = Math.max(1, rect.width - 2);
   const status = windowEditStatusLine(mode, title, bounds, dockGeometryOptions, targetTitle);
   const hasPending = windowEditHasPendingCommit(mode, bounds, dockGeometryOptions);
   const pending = hasPending ? " - pending" : "";
-  const help = wrapWindowEditHelp(windowEditHelpItems(mode, hasPending), lineWidth, Math.max(0, rect.height - 1));
+  const help = wrapWindowEditHelp(windowEditHelpItems(mode, hasPending, directions), lineWidth, Math.max(0, rect.height - 1));
   const textColor = higherContrast("#ffffff", "#000000", colors.borderFocused);
 
   return (
@@ -108,11 +107,12 @@ export function NativeWindowEditStatus({
       paddingX={1}
       data-gloom-role="window-mode-status"
     >
-      <Text fg={textColor} bold selectable={false} width={lineWidth}>
-        {truncateToDisplayWidth(`${status}${pending}`, lineWidth)}
+      {/* The desktop's panel: each line ends in an ellipsis where the panel does. */}
+      <Text fg={textColor} bold selectable={false} width={lineWidth} style={NATIVE_CLIP_STYLE}>
+        {`${status}${pending}`}
       </Text>
       {help.map((line, index) => (
-        <Text key={index} fg={textColor} selectable={false} width={lineWidth}>
+        <Text key={index} fg={textColor} selectable={false} width={lineWidth} style={NATIVE_CLIP_STYLE}>
           {line}
         </Text>
       ))}

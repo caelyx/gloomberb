@@ -3,6 +3,9 @@ import { describe, expect, it } from "bun:test";
 import { createManualFrameDriver, DataFrameScheduler } from "../frame-scheduler";
 import { MarketDataCoordinator, savedCopyEntryAt } from "./index";
 import { ApiRequestError } from "../../api-client/errors";
+import { MemoryResourceStore } from "../../data/memory-resource-store";
+import { CachedQuery } from "../../data/cached-query";
+import { setSavedCopyStore } from "../../data/pane-saved-copies";
 import type { DataProvider, QuoteSubscriptionTarget } from "../../types/data-provider";
 import type { InstrumentSearchResult } from "../../types/instrument";
 import type { PricePoint, Quote } from "../../types/financials";
@@ -11,7 +14,7 @@ import { SNAPSHOT_FAILURE_RETRY_MS } from "./entries";
 import { AssetDataRouter } from "../../sources/provider-router";
 import { perpetualQuote, streamedPerpetualQuote } from "../../sources/gloomberb-cloud/perpetuals";
 import { perpetualListing } from "../../tickers/perpetual-listing";
-import { perpRow } from "../../plugins/builtin/perps/test-fixture";
+import { perpRow } from "../../plugins/builtin/crypto/perps/test-fixture";
 
 // Stream ticks apply on a data frame; these tests step that frame directly.
 const streamClock = createManualFrameDriver(0);
@@ -48,6 +51,32 @@ function createProvider(overrides: Partial<DataProvider> = {}): DataProvider {
 }
 
 describe("MarketDataCoordinator", () => {
+  it("replaces a quote opened from disk on the first refresh without waiting for the saved quote to expire", async () => {
+    const previous = setSavedCopyStore(new MemoryResourceStore());
+    const instrument = { symbol: "AAPL", exchange: "NASDAQ" };
+    const initial = new MarketDataCoordinator(createProvider());
+    const refreshed = Promise.withResolvers<Quote>();
+    let requests = 0;
+    const reopened = new MarketDataCoordinator(createProvider({ getQuote: () => { requests++; return refreshed.promise; } }));
+    try {
+      const first = await initial.loadQuote(instrument);
+      const saved = reopened.getQuoteEntry(instrument);
+      expect(saved.data?.price).toBe(100);
+      expect(savedCopyEntryAt(saved)).toBe(first.fetchedAt);
+      const load = reopened.loadQuote(instrument);
+      expect(reopened.getQuoteEntry(instrument).lastGoodData?.price).toBe(100);
+      refreshed.resolve({ ...first.data!, price: 102, lastUpdated: first.data!.lastUpdated + 1 });
+      await load;
+      expect(requests).toBe(1);
+      expect(reopened.getQuoteEntry(instrument).data?.price).toBe(102);
+      expect(savedCopyEntryAt(reopened.getQuoteEntry(instrument))).toBeNull();
+    } finally {
+      initial.destroy();
+      reopened.destroy();
+      setSavedCopyStore(previous);
+    }
+  });
+
   it("builds a ticker snapshot from the centralized stores", async () => {
     const provider = createProvider({
       getTickerFinancials: async () => createTestFinancials({
@@ -225,6 +254,38 @@ describe("MarketDataCoordinator", () => {
     expect(firstOptions.error?.reasonCode).toBe("NO_DATA");
     expect(secondOptions.error?.reasonCode).toBe("NO_DATA");
     expect(optionsCalls).toBe(1);
+  });
+
+  it("a caller that values a chain waits for a stale stored copy's refresh, joining the one the app started", async () => {
+    // The app revalidates in the background: a stored chain past its stale time answers at once while it is read again.
+    const stale = { underlyingSymbol: "AVGO", expirationDates: [1_798_675_200], calls: [], puts: [], asOf: "2026-11-27T18:15:00.000Z" };
+    const fresh = { ...stale, asOf: "2026-11-30T15:00:00.000Z" };
+    let fetches = 0;
+    let release: () => void = () => {};
+    const query = new CachedQuery({
+      read: () => ({ value: stale, fetchedAt: 1, staleAt: 2, expiresAt: Number.MAX_SAFE_INTEGER, source: "test" }),
+      fetch: async () => {
+        fetches += 1;
+        await new Promise<void>((resolve) => { release = resolve; });
+        return { value: fresh, fetchedAt: Date.now(), staleAt: Number.MAX_SAFE_INTEGER, expiresAt: Number.MAX_SAFE_INTEGER, source: "test" };
+      },
+    });
+    const provider = { ...createProvider(), revalidatesInBackground: true, getCachedQuery: () => query } as unknown as DataProvider;
+    const coordinator = new MarketDataCoordinator(provider);
+    const request = { instrument: { symbol: "AVGO", exchange: "NASDAQ" } };
+
+    const shown = await coordinator.loadOptions(request);
+    expect(shown.data?.asOf).toBe(stale.asOf);
+    expect(shown.staleAt).toBe(2);
+    const valued = coordinator.loadOptions(request, { current: true });
+    for (let tick = 0; tick < 50 && fetches === 0; tick += 1) await Promise.resolve();
+    release();
+    const current = await valued;
+    expect(current.data?.asOf).toBe(fresh.asOf);
+    expect(current.staleAt).toBe(Number.MAX_SAFE_INTEGER);
+    // One read: the valued load joined the refresh the shown one started.
+    expect(fetches).toBe(1);
+    coordinator.destroy();
   });
 
   it("force refreshes an options chain for periodic Greeks and IV updates", async () => {

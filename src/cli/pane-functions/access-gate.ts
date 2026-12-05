@@ -1,8 +1,6 @@
-/**
- * What keeps a pane from showing everything it has: a Pro lock on part of it,
- * or a wall that needs an account. Reports and screenshots name it, so a
- * failure says "locked" instead of a generic incomplete or empty.
- */
+import { joinEnglishList as listText } from "../../utils/format";
+
+/** What keeps a pane from showing everything it has: a Pro lock on part of it, or a wall that needs an account. */
 export type PaneAccessGate = "pro" | "sign-in";
 
 // A Pro-gated loader reports what is locked in its errors ("Full history requires Gloom Pro").
@@ -21,17 +19,9 @@ function errorMessages(errors: unknown): string[] {
 /** Where a free account gets Gloom Pro, as every report's Pro line ends. */
 const PRO_UPGRADE_POINTER = "gloom.sh/cloud";
 
-/** `a`, `a and b`, `a, b and c`. */
-function listText(items: readonly string[]): string {
-  return items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items.at(-1)}`;
-}
-
 /**
- * What a report's free view holds back, said once: the Pro lines its pane
- * phrases (several run on as one), else the tables it left out (`Paid funding
- * and Hourly candles need Gloom Pro`), then where to get Gloom Pro. The text
- * report prints it after `Pro:`, an export's footer after `pro:`. Null when
- * nothing is locked.
+ * What a report's free view holds back, said once: the Pro lines its pane phrases (several run on as
+ * one), else the tables it left out (`Paid funding and Hourly candles need Gloom Pro`), then where to get Gloom Pro.
  */
 export function reportGateText(locks: readonly string[], lockedTables: readonly string[] = []): string | null {
   const sentences = locks.map((lock) => lock.trim().replace(/\.+$/, "")).filter(Boolean);
@@ -40,14 +30,19 @@ export function reportGateText(locks: readonly string[], lockedTables: readonly 
   return sentences.length ? `${sentences.join(". ")} · ${PRO_UPGRADE_POINTER}` : null;
 }
 
-/** Why the output cannot be used as it is, as a clause: "some values need Gloom Cloud Pro (locked)". */
-function accessGateReason(gate: PaneAccessGate): string {
+/**
+ * Why the output cannot be used as it is, as a clause: "some values need
+ * Gloom Cloud Pro (locked)". `plan` is a partner's own plan the locks name
+ * (TheBuildout Pro), which Gloom Cloud Pro does not include.
+ */
+function accessGateReason(gate: PaneAccessGate, plan?: string | null): string {
+  if (gate === "pro" && plan) return `some values need ${plan}, a plan Gloom Cloud Pro does not include (locked)`;
   return gate === "pro" ? "some values need Gloom Cloud Pro (locked)" : "it needs a Gloom Cloud sign-in";
 }
 
 /** The reason as a sentence, for a screenshot's "Reason" row. */
-export function accessGateSentence(gate: PaneAccessGate): string {
-  const reason = accessGateReason(gate);
+export function accessGateSentence(gate: PaneAccessGate, plan?: string | null): string {
+  const reason = accessGateReason(gate, plan);
   return `${reason.charAt(0).toUpperCase()}${reason.slice(1)}.`;
 }
 

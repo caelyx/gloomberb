@@ -9,7 +9,8 @@ import type {
 } from "../../../types/desktop-window";
 import type { DesktopApplicationMenuCommand } from "../../../types/desktop-menu";
 import type { AppConfig, UpdateChannel } from "../../../types/config";
-import type { CachedResourceRecord, ResourceCacheKey } from "../../../data/resource-store";
+import type { WarmResourceRecord } from "../../../data/memory-resource-store";
+import type { ResourceSyncBatch } from "../../../data/durable-resources";
 import type { TickerRecord } from "../../../types/ticker";
 import type { ReleaseInfo, UpdateCheckResult, UpdateProgress } from "../../../updater";
 import type { CapabilityManifest } from "../../../capabilities";
@@ -18,6 +19,7 @@ import type { PluginSeedProgress } from "../../../plugins/seed-progress";
 import type { RemoteControlRequest, RemoteControlResponse } from "../../../remote/types";
 import type { HttpProxyRequestEnvelope, HttpProxyResponseEnvelope } from "../../../utils/http-proxy-response";
 import type { StallEvent } from "../../../utils/main-thread-stall";
+import type { RpcClockSample } from "../../../utils/rpc-timeout-error";
 import type { BootFrame } from "../../dom/boot-frame-page";
 
 export const ELECTROBUN_CONTEXT_MENU_ACTION = "gloom.context-menu.select";
@@ -28,8 +30,8 @@ export interface ElectrobunBackendInit {
   desktopSnapshot: DesktopSharedStateSnapshot | null;
   desktopThemePreview: DesktopThemePreviewState;
   pluginState: Record<string, Record<string, unknown>>;
-  /** Saved broker account snapshots, which the view's in-memory store starts from. */
-  savedResources?: CachedResourceRecord[];
+  /** The cached resources the view's in-memory store starts from: its most recently read, and every broker account snapshot. */
+  savedResources?: WarmResourceRecord[];
   capabilityManifests: CapabilityManifest[];
   desktopPlatform: string;
   /** The machine name, which a remote assistant sees this desktop app under. */
@@ -43,9 +45,8 @@ export interface ElectrobunBackendInit {
   /** The main window's: the tabs the other windows hold, for cloud sync. */
   otherWindowTabs?: OtherWindowTab[];
   /**
-   * The main window's: the plugins the launch is restoring in the background,
-   * to bring into its session as they land and to say what could not be
-   * installed. Later changes arrive as `plugins.seedProgress`.
+   * The main window's: the plugins the launch is restoring in the background, to bring into its session
+   * as they land and to say what could not be installed.
    */
   pluginSeed?: PluginSeedProgress;
   /** What the view needs to send crash reports and usage counts the same way the Bun process would. */
@@ -63,10 +64,7 @@ interface ElectrobunTelemetryInit {
   os: string;
   /** Replaced by `~` in reports; paths from the Bun process reach the view in plugin errors. */
   homeDir: string;
-  /**
-   * `GLOOMBERB_NO_TELEMETRY` or `DO_NOT_TRACK` in the Bun process's
-   * environment. The view reads the config switches itself, live.
-   */
+  /** `GLOOMBERB_NO_TELEMETRY` or `DO_NOT_TRACK` in the Bun process's environment. */
   optedOut: boolean;
 }
 
@@ -103,12 +101,7 @@ export interface DesktopPluginStateSetEntry {
   schemaVersion?: number;
 }
 
-/**
- * A response the view must read while it arrives, such as the Ask Gloom turn
- * stream. `http.fetch` buffers the whole body, which would hold every token
- * back until the answer finished, so the Bun process keeps the body open and
- * forwards it as `http.stream.chunk` messages keyed by `streamId`.
- */
+/** A response the view must read while it arrives, such as the Ask Gloom turn stream. */
 export interface DesktopHttpStreamOpenRequest extends HttpProxyRequestEnvelope {
   streamId: string;
 }
@@ -116,10 +109,7 @@ export interface DesktopHttpStreamOpenRequest extends HttpProxyRequestEnvelope {
 /** The response head. Its body follows as `http.stream.chunk` messages. */
 export type DesktopHttpStreamOpenResponse = Omit<HttpProxyResponseEnvelope, "body" | "bodyBase64">;
 
-/**
- * One slice of a streamed body. Exactly one terminal message ends a stream:
- * `done` when the body completed, `error` when reading it failed.
- */
+/** One slice of a streamed body. */
 interface DesktopHttpStreamChunkMessage {
   streamId: string;
   chunk?: string;
@@ -140,14 +130,7 @@ export interface DesktopCapabilitySubscribeRequest extends DesktopCapabilityInvo
   subscriptionId: string;
 }
 
-/**
- * One external plugin, compiled for the view.
- *
- * The Bun process owns the filesystem, so it reads and bundles the plugin and
- * hands the view executable module text. `error` is carried rather than thrown
- * so a single broken plugin surfaces in the marketplace instead of taking down
- * the renderer.
- */
+/** One external plugin, compiled for the view. */
 export interface DesktopExternalPluginBundle {
   id: string;
   name: string;
@@ -167,20 +150,15 @@ export interface DesktopExternalPluginBundle {
   error?: string;
   /** The Gloomberb the checkout declares it needs, when this one is older. */
   needsGloomberb?: string;
-  /**
-   * The plugin loaded but declares it does not run on the desktop. Not an
-   * error: the marketplace shows it as terminal-only rather than failed.
-   */
+  /** The plugin loaded but declares it does not run on the desktop. */
   unsupportedTarget?: "desktop";
   /** The files changed under modules the Bun process already imported; no code is sent. */
   needsRestart?: boolean;
+  /** The folder that loads in this one's place, which declares the same plugin id; `error` says so and no code is sent. */
+  duplicateOf?: string;
 }
 
-/**
- * Outcome of registering a plugin in the Bun process after startup. The
- * manifests are the full renderer-visible set afterwards, so the view can
- * replace the snapshot it took at init and reach the new capabilities.
- */
+/** Outcome of registering a plugin in the Bun process after startup. */
 export type DesktopPluginActivationResult =
   | { ok: true; pluginId: string; capabilityManifests: CapabilityManifest[] }
   | { ok: false; error: string };
@@ -207,6 +185,8 @@ interface DesktopBackendRequestMap {
     request: { paneId: string; paneState: PaneRuntimeState };
     response: null;
   };
+  /** From a popped-out pane's window: whether its pane is at work, so it keeps the window across tab changes. */
+  "desktop.setPaneBusy": { request: { busy: boolean }; response: null };
   "desktop.popOutPane": { request: { paneId: string }; response: null };
   "desktop.dockDetachedPane": {
     request: { paneId: string; edge?: "left" | "right" | "top" | "bottom" };
@@ -224,17 +204,14 @@ interface DesktopBackendRequestMap {
   "pluginState.setMany": { request: { entries: DesktopPluginStateSetEntry[] }; response: null };
   "pluginState.delete": { request: { pluginId: string; key: string }; response: null };
   "plugins.listExternal": { request: null; response: DesktopExternalPluginBundle[] };
-  "plugins.install": { request: { ref: string; pin?: PluginPin }; response: PluginOperationResult };
+  "plugins.install": { request: { ref: string; pin?: PluginPin; reviewed?: boolean }; response: PluginOperationResult };
   "plugins.update": { request: { directory: string; pin?: PluginPin }; response: PluginOperationResult };
   "plugins.remove": { request: { directory: string }; response: PluginOperationResult };
   /** Remote default-branch heads by folder, for plugins the registry does not pin. */
   "plugins.remoteHeads": { request: { directories: string[] }; response: Record<string, string> };
   /** Compiles one plugin directory, fresh, for activation in the view. */
   "plugins.bundle": { request: { directory: string }; response: DesktopExternalPluginBundle | null };
-  /**
-   * Loads and registers the plugin in the Bun process, where capabilities and
-   * brokers execute. The view registers its own copy for panes and commands.
-   */
+  /** Loads and registers the plugin in the Bun process, where capabilities and brokers execute. */
   "plugins.activate": { request: { directory: string }; response: DesktopPluginActivationResult };
   "plugins.deactivate": { request: { pluginId: string }; response: { capabilityManifests: CapabilityManifest[] } };
   "host.exit": { request: null; response: null };
@@ -280,6 +257,7 @@ interface DesktopBackendRequestMap {
   "ticker.save": { request: { ticker: TickerRecord }; response: null };
   "ticker.delete": { request: { symbol: string }; response: null };
   "config.save": { request: { config: AppConfig }; response: null };
+  "config.claimReleaseNotes": { request: { version: string }; response: boolean };
   "config.resetAllData": { request: { dataDir: string }; response: null };
   "config.export": { request: { config: AppConfig; destPath: string }; response: null };
   "config.import": { request: { dataDir: string; srcPath: string }; response: AppConfig };
@@ -288,9 +266,8 @@ interface DesktopBackendRequestMap {
     response: null;
   };
   "session.delete": { request: { sessionId: string }; response: null };
-  /** Saves or drops a broker account snapshot in the cache database; nothing else is accepted. */
-  "resources.set": { request: { record: CachedResourceRecord }; response: null };
-  "resources.delete": { request: { key: ResourceCacheKey }; response: null };
+  /** What the view's plugin and pane caches saved, dropped and read since its last batch. */
+  "resources.sync": { request: ResourceSyncBatch; response: null };
 }
 
 export type DesktopBackendRequestMethod = keyof DesktopBackendRequestMap;
@@ -318,9 +295,10 @@ export type DesktopHostRequest = DesktopBackendRequestFor<Extract<DesktopBackend
 export type DesktopCoreRequest = DesktopBackendRequestFor<
   Extract<
     DesktopBackendRequestMethod,
-    `update.${string}` | `ticker.${string}` | `config.${string}` | `session.${string}` | `resources.${string}`
+    `update.${string}` | `ticker.${string}` | `config.${string}` | `session.${string}`
   >
 >;
+export type DesktopResourceRequest = DesktopBackendRequestFor<Extract<DesktopBackendRequestMethod, `resources.${string}`>>;
 
 interface BackendRequestPayload {
   method: DesktopBackendRequestMethod;
@@ -340,11 +318,11 @@ interface DesktopStateMessage {
   snapshot: DesktopSharedStateSnapshot;
 }
 
-export interface DesktopDockPreviewMessage {
+interface DesktopDockPreviewMessage {
   preview: DesktopDockPreviewState;
 }
 
-export interface DesktopThemePreviewMessage {
+interface DesktopThemePreviewMessage {
   preview: DesktopThemePreviewState;
 }
 
@@ -405,6 +383,7 @@ export interface ElectrobunDesktopRpcSchema {
         params: BackendRequestPayload;
         response: unknown;
       };
+      "runtime.clock": { params: Record<string, never>; response: RpcClockSample | null };
     };
     messages: {
       "host.restart": DesktopRestartMessage;

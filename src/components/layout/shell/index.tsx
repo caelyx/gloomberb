@@ -1,7 +1,6 @@
-import { AsciiText, Box, useContextMenu, useUiHost, type BoxRenderable } from "../../../ui";
+import { AsciiText, Box, useContextMenu, useUiHost, type BoxRenderable, useNativeRenderer, useRendererHost, useUiCapabilities } from "../../../ui";
 import { withPluginContextMenuItems } from "../../../ui/context-menu";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNativeRenderer, useRendererHost, useUiCapabilities } from "../../../ui";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useShortcut, useViewport } from "../../../react/input";
 import { useDialogState } from "../../../ui/dialog";
 import { scheduleConfigSave } from "../../../state/config-save-scheduler";
@@ -32,7 +31,7 @@ import { paneHeaderRows } from "../pane/sizing";
 import type { PaneHeaderQuickSetting } from "../pane/header";
 import { getPaneFooter } from "../pane/footer";
 import { getShortcutDisplayMode } from "../../../utils/shortcut-labels";
-import { formatAdvertisedChord, useKeybindings } from "../../../app/keybindings";
+import { formatAdvertisedChord, matchesNavigationKey, useKeybindings } from "../../../app/keybindings";
 import { modalSurfaceOwnsKey, paneManagementAccelerators } from "./shortcuts";
 import {
   actionMenuWidth,
@@ -85,10 +84,9 @@ import {
 } from "./cursor-occlusion";
 import { requestPaneDocs } from "../../../docs/requests";
 import { DOCS_PANE_TEMPLATE_ID } from "../../../docs/content";
+import { useFullViews } from "../../../full-views/use-full-views";
+import { FullViewSurface } from "../full-view-surface";
 
-export { resolveAppHeaderHeightCells } from "./chrome";
-export { buildNativeWindowState } from "./native/window-state";
-export { resolvePaneManagementShortcut } from "./shortcuts";
 
 interface ShellProps {
   pluginRegistry: PluginRegistry;
@@ -109,6 +107,7 @@ interface TransientFocusLayoutState {
   active: boolean;
 }
 
+
 export function Shell({
   pluginRegistry,
   dataProvider,
@@ -122,7 +121,16 @@ export function Shell({
   const dispatch = useAppDispatch();
   const config = useAppSelector((state) => state.config);
   const paneState = useAppSelector((state) => state.paneState);
-  const focusedPaneId = useAppSelector((state) => state.focusedPaneId);
+  // A full view (Ask) has the window in place of the layout, which is kept
+  // as it is but not drawn: none of its panes is on screen, so none has the
+  // focus the pane keys act on, and only a pane at work stays mounted (as
+  // under a fullscreen pane). Once opened a full view stays mounted, hidden
+  // behind the layout, so what it was doing goes on.
+  const { views: fullViews, active: fullView } = useFullViews();
+  const [openedFullViewIds, setOpenedFullViewIds] = useState<readonly string[]>([]);
+  if (fullView && !openedFullViewIds.includes(fullView.id)) setOpenedFullViewIds([...openedFullViewIds, fullView.id]);
+  const layoutFocusedPaneId = useAppSelector((state) => state.focusedPaneId);
+  const focusedPaneId = fullView ? null : layoutFocusedPaneId;
   const previousFocusedPaneId = useAppSelector((state) => state.previousFocusedPaneId);
   const commandBarOpen = useAppSelector((state) => state.commandBarOpen);
   const stateRef = useAppStateRef();
@@ -163,9 +171,7 @@ export function Shell({
   hoveredMenuItemIdRef.current = hoveredMenuItemId;
   const menuStateRef = useRef(menuState);
   menuStateRef.current = menuState;
-  // The desktop menu closes on the press outside it, which re-renders before
-  // the menu button's own handler runs; remembering the close lets that same
-  // press on the button act as a toggle instead of reopening the menu.
+  // The desktop menu closes on the press outside it, which re-renders before the menu button's own handler runs.
   const lastMenuCloseRef = useRef<{ paneId: string; at: number } | null>(null);
   const closePaneMenu = useCallback(() => {
     const open = menuStateRef.current;
@@ -177,6 +183,9 @@ export function Shell({
     setHoveredMenuItemId(null);
   }, []);
   const overlayOpen = commandBarOpen || dialogOpen || !!menuState;
+  useLayoutEffect(() => {
+    if (commandBarOpen && menuStateRef.current) closePaneMenu();
+  }, [closePaneMenu, commandBarOpen]);
   useEffect(() => {
     if (commandBarOpen) setHoveredPaneId(null);
   }, [commandBarOpen]);
@@ -270,11 +279,16 @@ export function Shell({
     visibleLayout,
     width,
   });
-  const transientFocusActive = !windowMode && transientFocusLayoutState?.active === true;
+  const transientFocusActive = !fullView && !windowMode && transientFocusLayoutState?.active === true;
   const activeLayout = transientFocusActive && transientFocusLayoutState
     ? transientFocusLayoutState.layout
     : windowModeLayout;
   const transientFocusPaneId = transientFocusActive ? transientFocusLayoutState?.paneId ?? null : null;
+  // The one pane on screen, when one has the whole of it: the fullscreen
+  // pane, or a full view's, which is in no layout, so every pane of the
+  // layout is off screen under it.
+  const soloActive = transientFocusActive || !!fullView;
+  const soloPaneId = fullView ? fullView.paneId : transientFocusPaneId;
 
   useEffect(() => {
     if (!windowMode || !transientFocusLayoutState) return;
@@ -299,7 +313,7 @@ export function Shell({
     dragFloatingRect: live.get().floating,
     nativePaneChrome,
     overlayOpen,
-    transientFocusActive,
+    transientFocusActive: soloActive,
     visibleFloatingPanes,
     width,
   }), [
@@ -307,7 +321,7 @@ export function Shell({
     live,
     nativePaneChrome,
     overlayOpen,
-    transientFocusActive,
+    soloActive,
     visibleFloatingPanes,
     width,
   ]);
@@ -456,9 +470,7 @@ export function Shell({
     setTransientFocusLayout(null);
   }, [closePaneMenu, setTransientFocusLayout]);
 
-  // Fullscreen shows one pane. When focus or the layout moves anywhere else
-  // (Tab, a layout switch, a pane opened from the command bar), leave it, so
-  // the keyboard never lands on a pane that is not on screen.
+  // Fullscreen shows one pane.
   useEffect(() => {
     const current = transientFocusLayoutStateRef.current;
     if (!current?.active) return;
@@ -492,22 +504,18 @@ export function Shell({
 
   const dockLeafLayouts = useMemo(() => getDockLeafLayouts(activeLayout, bounds, dockGeometryOptions), [activeLayout, bounds, dockGeometryOptions]);
   const dockDividerLayouts = useMemo(() => getDockDividerLayouts(activeLayout, bounds, dockGeometryOptions), [activeLayout, bounds, dockGeometryOptions]);
-  // What is on screen. In fullscreen that is one pane filling the content
-  // area, while the layout above still holds the tiled and floating rects it
-  // returns to. Everything drawn, hit tested or cut out over the panes (the
-  // focus border, the pointer, kitty image occluders) reads these, or it lands
-  // on cells the fullscreen pane now owns.
+  // What is on screen.
   const fullscreenRect = useMemo(() => ({ x: 0, y: 0, width, height: contentHeight }), [contentHeight, width]);
   const screenDockLeafLayouts = useMemo(() => (
-    transientFocusActive
-      ? dockLeafLayouts.filter((leaf) => leaf.instanceId === transientFocusPaneId).map((leaf) => ({ ...leaf, rect: fullscreenRect }))
+    soloActive
+      ? dockLeafLayouts.filter((leaf) => leaf.instanceId === soloPaneId).map((leaf) => ({ ...leaf, rect: fullscreenRect }))
       : dockLeafLayouts
-  ), [dockLeafLayouts, fullscreenRect, transientFocusActive, transientFocusPaneId]);
+  ), [dockLeafLayouts, fullscreenRect, soloActive, soloPaneId]);
   const screenFloatingPanes = useMemo(() => (
-    transientFocusActive
-      ? visibleFloatingPanes.filter(({ pane }) => pane.instance.instanceId === transientFocusPaneId).map((entry) => ({ ...entry, rect: fullscreenRect }))
+    soloActive
+      ? visibleFloatingPanes.filter(({ pane }) => pane.instance.instanceId === soloPaneId).map((entry) => ({ ...entry, rect: fullscreenRect }))
       : visibleFloatingPanes
-  ), [fullscreenRect, transientFocusActive, transientFocusPaneId, visibleFloatingPanes]);
+  ), [fullscreenRect, soloActive, soloPaneId, visibleFloatingPanes]);
   // Docked panes whose title bar a floating window hides: Tab passes them by,
   // so focus never lands where it cannot be seen.
   const titleCoveredPaneIds = useMemo(() => resolveTitleCoveredPaneIds(
@@ -519,13 +527,13 @@ export function Shell({
   titleCoveredRef.current = titleCoveredPaneIds;
   useEffect(() => registerCoveredPaneSource(() => titleCoveredRef.current), []);
   const screenDockedPanes = useMemo(() => (
-    transientFocusActive
-      ? dockedPanes.filter((pane) => pane.instance.instanceId === transientFocusPaneId)
+    soloActive
+      ? dockedPanes.filter((pane) => pane.instance.instanceId === soloPaneId)
       : dockedPanes
-  ), [dockedPanes, transientFocusActive, transientFocusPaneId]);
+  ), [dockedPanes, soloActive, soloPaneId]);
   const screenDividerLayouts = useMemo(
-    () => (transientFocusActive ? [] : dockDividerLayouts),
-    [dockDividerLayouts, transientFocusActive],
+    () => (soloActive ? [] : dockDividerLayouts),
+    [dockDividerLayouts, soloActive],
   );
   const externalDockPreview = useMemo(
     () => resolveExternalDockPreview(desktopDockPreview, bounds),
@@ -630,7 +638,7 @@ export function Shell({
     askAboutFocusedPane,
     cancelActiveDrag,
     closeAllFloatingPanes,
-    closeFocusedFloatingPane: transientFocusActive ? () => false : closeFocusedFloatingPane,
+    closeFocusedFloatingPane: soloActive ? () => false : closeFocusedFloatingPane,
     closeFocusedPane,
     closeFocusedPaneOnEscape,
     copyFocusedPaneScreenshot,
@@ -642,7 +650,8 @@ export function Shell({
     openFocusedPaneMenu,
     openFocusedPaneSettings,
     openLayoutGallery,
-    overlayOpen,
+    // Under a full view no pane of the layout is there for these keys to act on.
+    overlayOpen: overlayOpen || !!fullView,
     popOutFocusedPane,
     shareFocusedPane,
     showAdjacentStackTab,
@@ -774,9 +783,7 @@ export function Shell({
   openPaneMenuRef.current = openPaneMenu;
 
 
-  // The open pane menu owns the keyboard, ahead of any pane however late it
-  // mounted, and over a text field it was opened from. The desktop kit menu
-  // moves and chooses on its own; the terminal menu is driven here.
+  // The open pane menu owns the keyboard, ahead of any pane however late it mounted, and over a text field it was opened from.
   useShortcut((event) => {
     const menu = menuStateRef.current;
     if (!menu || !modalSurfaceOwnsKey(event, keybindings)) return;
@@ -792,8 +799,8 @@ export function Shell({
     const index = Math.max(0, choices.findIndex((item) => item.id === hoveredMenuItemIdRef.current));
     const last = choices.length - 1;
     let next: number | null = null;
-    if (name === "down" || name === "j" || (name === "tab" && !event.shift)) next = index >= last ? 0 : index + 1;
-    else if (name === "up" || name === "k" || (name === "tab" && event.shift)) next = index <= 0 ? last : index - 1;
+    if (matchesNavigationKey(keybindings, "down", event, { allowEditable: true, defaultMatches: name === "down" || name === "j" }) || (name === "tab" && !event.shift)) next = index >= last ? 0 : index + 1;
+    else if (matchesNavigationKey(keybindings, "up", event, { allowEditable: true, defaultMatches: name === "up" || name === "k" }) || (name === "tab" && event.shift)) next = index <= 0 ? last : index - 1;
     else if (name === "home" || name === "pageup") next = 0;
     else if (name === "end" || name === "pagedown") next = last;
     if (next !== null) {
@@ -855,7 +862,8 @@ export function Shell({
     selectWindowModePane,
     setHoveredMenuItemId,
     setMenuState,
-    transientFocusActive,
+    shellRef,
+    transientFocusActive: soloActive,
     updateWindowModePreviewLayout,
     visibleFloatingPanes: screenFloatingPanes,
     visibleLayout,
@@ -879,6 +887,7 @@ export function Shell({
       height={nativePaneChrome ? undefined : contentHeight}
       position={nativePaneChrome ? "relative" : undefined}
       overflow="hidden"
+      data-gloom-role="workspace"
       {...(!nativePaneChrome
         ? {
           onMouseDown: handleMouse,
@@ -899,7 +908,7 @@ export function Shell({
       )}
       {/* Behind the panes, where nothing is docked: the desktop's gap between
           docked panes would show slivers of it. */}
-      {screenDockLeafLayouts.length === 0 && (
+      {screenDockLeafLayouts.length === 0 && !fullView && (
         <Box
           position="absolute"
           left={0}
@@ -976,13 +985,24 @@ export function Shell({
         startNativeFloatingDrag={startNativeFloatingDrag}
         startNativeFloatResize={startNativeFloatResize}
         startNativeTabDrag={startNativeTabDrag}
-        transientFocusActive={transientFocusActive}
-        transientFocusPaneId={transientFocusPaneId}
+        transientFocusActive={soloActive}
+        transientFocusPaneId={soloPaneId}
         visibleFloatingPanes={visibleFloatingPanes}
         width={width}
         windowModeDockResizePathKey={windowModeDockResizePathKey}
         windowModePaneId={windowMode?.paneId ?? null}
       />
+
+      {fullViews.filter((view) => view === fullView || openedFullViewIds.includes(view.id)).map((view) => (
+        <FullViewSurface
+          key={view.id}
+          view={view}
+          active={view === fullView}
+          pluginRegistry={pluginRegistry}
+          width={width}
+          height={contentHeight}
+        />
+      ))}
 
       <ShellWindowModeOverlays
         bounds={bounds}

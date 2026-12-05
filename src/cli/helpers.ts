@@ -4,6 +4,7 @@ import {
   formatCurrencyCode,
   formatNumber,
   formatPercentRaw,
+  formatTradeSize,
 } from "../utils/format";
 import { formatMarketChangeWithCurrency, formatMarketPriceRange, formatMarketPriceWithCurrency, type MarketFormatOptions } from "../market-data/market/format";
 import { changeBasisLabel, changeBasisNote, printPredatesChangeBasis, quoteChangeBasis } from "../market-data/market/change-basis";
@@ -16,6 +17,7 @@ import type { Watchlist, TickerRecord } from "../types/ticker";
 import { isFiniteNumber } from "../utils/guards";
 import { formatUtcTime } from "../utils/utc-time";
 import { findNamedCollection } from "../portfolio/collection-name";
+import { formatBasisPoints } from "../utils/basis-points";
 
 /** A signed amount with its sign ($), or with `code` its code (+12.50 CAD) as a report for another base currency writes it. */
 export function formatSignedCurrency(value: number, currency: string, code = false): string {
@@ -42,8 +44,10 @@ export function quoteChangeText(
   const basis = quoteChangeBasis(quote, { terms });
   // A print older than what its move is from (a coin's before 00:00 UTC) has no move as of now, as `quote` says.
   if (printPredatesChangeBasis(quote, basis, now)) return "—";
+  if (options.yieldIndex && !isFiniteNumber(session.change)) return "—";
   const move = colorBySign(
-    `${formatMarketChangeWithCurrency(session.change, quote.currency ?? "USD", options, session.price)} (${formatPercentRaw(session.changePercent)})`,
+    options.yieldIndex ? formatBasisPoints(session.change!, 1)
+      : `${formatMarketChangeWithCurrency(session.change, quote.currency ?? "USD", options, session.price)} (${formatPercentRaw(session.changePercent)})`,
     session.change,
   );
   if (!basis) return move;
@@ -52,6 +56,11 @@ export function quoteChangeText(
 }
 
 // Text-table cell formats. They leave missing values blank; CSV and JSON keep the raw numbers.
+
+/** A percent rounded to two decimals, as CLI tables print it; null for non-finite values. */
+export function roundedPercent(value: number | null | undefined): number | null {
+  return isFiniteNumber(value) ? Number(value.toFixed(2)) : null;
+}
 
 /** A change already in percent: 1.23 becomes +1.23%, colored by sign. */
 export function formatChangePercentCell(value: unknown): string {
@@ -133,7 +142,7 @@ export function formatBidAsk(
   if (bid == null && ask == null) return "—";
   // A zero size is the vendor's placeholder outside the session, not a quoted size.
   const side = (price: number | undefined, size: number | undefined) => price != null
-    ? `${formatMarketPriceWithCurrency(price, currency, options)}${size ? ` x ${formatNumber(size, 0)}` : ""}`
+    ? `${formatMarketPriceWithCurrency(price, currency, options)}${size ? ` x ${formatTradeSize(size)}` : ""}`
     : "—";
   return `${side(bid, bidSize)} / ${side(ask, askSize)}`;
 }

@@ -1,11 +1,8 @@
 import type { FloatingRect, LayoutBounds } from "../../../../layout/pane-manager";
 
 /**
- * Magnets: while a floating pane moves or resizes, an edge that comes within
- * `catch` of another pane's edge (floating or docked), or of the edge of the
- * area, jumps to it, and stays there until it is pulled more than `release`
- * away. Distances are in cells per axis (the desktop's 8px and 12px, one and
- * two cells in the terminal).
+ * Magnets: while a floating pane moves or resizes on the desktop, an edge that comes within `catch` of
+ * another pane's edge (floating or docked), or of the edge of the area, jumps to it, and stays there until it is pulled more than `release` away.
  */
 export interface MagnetDistances {
   catchX: number;
@@ -30,42 +27,29 @@ export interface MagnetLatch {
 
 export const NO_LATCH: MagnetLatch = { x: null, y: null };
 
-/** Desktop magnets, in px: an edge this close jumps to a line, and lets go this far from it. */
+/** The magnets, in px: an edge this close jumps to a line, and lets go this far from it. */
 const MAGNET_CATCH_PX = 8;
 const MAGNET_RELEASE_PX = 12;
-/** Terminal magnets, in cells: the next cell catches, two let go. */
-const TERMINAL_MAGNETS: MagnetDistances = { catchX: 1, catchY: 1, releaseX: 2, releaseY: 2 };
 
 /**
- * Past this pointer speed, in catch distances a second (300 px/s on the
- * desktop, 37.5 cells in the terminal), a release lands the pane where the
- * pointer puts it, its magnets left out.
+ * Past this pointer speed, in catch distances a second (300 px/s), a release
+ * lands the pane where the pointer puts it, its magnets left out.
  */
 const MAGNET_TRAVEL_SPEED = 300 / MAGNET_CATCH_PX;
 /**
- * Below this pointer speed (60 px/s, about a px a frame) the pointer is
- * placing the pane, and it is drawn where its magnets hold it; faster, it is
- * drawn under the pointer. Drawing the magnets at a hand's usual speed held
- * the pane on each line it crossed, then jumped it up to 18 px (three cells
- * in the terminal), which read as a drag that lags and stutters.
+ * Below this pointer speed (60 px/s, about a px a frame) the pointer is placing the pane, and it is
+ * drawn where its magnets hold it.
  */
 const MAGNET_PLACE_SPEED = 60 / MAGNET_CATCH_PX;
 /**
- * How fast the drawn pane glides between the pointer's place and the
- * magnets', 1/s: a critically damped spring that settles in about 0.17 s and
- * moves it at most about a fifth of the distance in a 60 Hz frame.
+ * How fast the drawn pane glides between the pointer's place and the magnets', 1/s: a critically
+ * damped spring that settles in about 0.17 s and moves it at most about a fifth of the distance in a 60 Hz frame.
  */
 const GLIDE_RATE = 35;
 /** How far back the pointer's speed is read, ms: a few frames. */
 const SPEED_WINDOW_MS = 64;
 /** How long the pointer rests before the magnets catch where it stopped, ms. */
-export const MAGNET_REST_MS = 80;
-/**
- * The same in the terminal, which hears from the pointer only as it enters
- * another cell: a hand placing a window there crosses five or so a second, so
- * a pause shorter than that is still a drag.
- */
-export const TERMINAL_MAGNET_REST_MS = 200;
+const MAGNET_REST_MS = 80;
 
 /** Where the pointer was during a move, in cells, and when (ms). */
 interface PointerSample {
@@ -81,28 +65,11 @@ function trackPointer(track: PointerSample[], sample: PointerSample): void {
   while (track.length > 2 && track[1]!.t <= oldest) track.shift();
 }
 
-/**
- * When a moving pane's magnets act, over one drag. `travelling`
- * takes each move and says whether the pointer is on its way somewhere; while
- * it is, a release lands the pane where the pointer puts it, and `rest` (the
- * move run again) is set to run once the pointer has stopped for
- * MAGNET_REST_MS, so the magnets catch where it stopped. `placing` says
- * whether the magnets are drawn. Any later move drops that check, travelling or not:
- * run after a slower move, it would put the pane back where the pointer was.
- * The check runs at the start of a frame, after the moves that frame brings,
- * so a page drawing fewer frames than 1 / MAGNET_REST_MS still sees a
- * pointer that moves on every frame as travelling.
- */
+/** When a moving pane's magnets act, over one drag. */
 export interface MagnetPace {
   travelling(sample: PointerSample, distances: MagnetDistances, rest?: () => void): boolean;
   /** Whether the pointer, as of `now`, moves slowly enough to be placing the pane: its magnets are drawn. */
   placing(now: number, distances: MagnetDistances): boolean;
-  /**
-   * Runs `onRest` once the pointer has stopped for `ms`, unless another event
-   * of the drag comes first: the terminal, which draws only when an event
-   * comes, draws the magnets that catch where it stopped.
-   */
-  rest(onRest: () => void, ms: number): void;
   /** Drops the rest check: another event of the drag came first. */
   cancel(): void;
   /** Forgets the pointer's path, for a new drag. */
@@ -119,7 +86,7 @@ export function createMagnetPace(): MagnetPace {
     rest = null;
     frame = null;
   };
-  const restThen = (onRest: () => void, ms = MAGNET_REST_MS) => {
+  const restThen = (onRest: () => void) => {
     cancel();
     rest = setTimeout(() => {
       rest = null;
@@ -128,7 +95,7 @@ export function createMagnetPace(): MagnetPace {
         frame = null;
         onRest();
       });
-    }, ms);
+    }, MAGNET_REST_MS);
   };
   return {
     travelling(sample, distances, onRest) {
@@ -141,7 +108,6 @@ export function createMagnetPace(): MagnetPace {
       return true;
     },
     placing: (now, distances) => pointerSpeed(track, now, distances) < MAGNET_PLACE_SPEED,
-    rest: restThen,
     cancel,
     reset() {
       cancel();
@@ -151,10 +117,8 @@ export function createMagnetPace(): MagnetPace {
 }
 
 /**
- * How fast the pointer moves as of `now`: how far it went over the last few
- * frames, in catch distances a second; still since then, none. A move with
- * nothing before it (the first of a drag) is as fast as can be, so a pane
- * leaves its spot without catching the lines it sits on.
+ * How fast the pointer moves as of `now`: how far it went over the last few frames, in catch distances
+ * a second; still since then, none.
  */
 function pointerSpeed(track: readonly PointerSample[], now: number, distances: MagnetDistances): number {
   const latest = track[track.length - 1];
@@ -181,20 +145,16 @@ export interface GlideOffset {
 export const NO_GLIDE: GlideOffset = { x: 0, y: 0 };
 
 /**
- * Desktop: where a moving pane is drawn, as an offset from where the pointer
- * puts it, gliding toward `target` (where its magnets hold it, or nothing):
- * a catch or a release moves it over a few frames instead of in one, and it
- * comes to rest exactly on `target`, so it rests and lands where it would
- * have without the glide.
+ * Desktop: where a moving pane is drawn, as an offset from where the pointer puts it, gliding toward
+ * `target` (where its magnets hold it, or nothing): a catch or a release moves it over a few frames instead of in one, and it comes to rest exactly on `target`, so it rests and lands where it would have without the glide.
  */
 export interface MagnetGlide {
   step(now: number, target: GlideOffset): GlideOffset;
   /** Whether it rests on `target`. */
   settled(target: GlideOffset): boolean;
   /**
-   * Draws the pane now with `draw`, and on each frame after until `draw`
-   * says it rests: the frames that carry a glide on once the pointer stops.
-   * A later `draw` takes over from an earlier one.
+   * Draws the pane now with `draw`, and on each frame after until `draw` says it rests: the frames that
+   * carry a glide on once the pointer stops.
    */
   follow(draw: () => boolean): void;
   /** Back under the pointer, with no frame to come: a drag ended or began. */
@@ -267,14 +227,10 @@ export function createMagnetGlide(): MagnetGlide {
   };
 }
 
-/**
- * The magnets in cells: the desktop's px over its cell size (`cell`), or the
- * terminal's whole cells, also for a cell size not measured yet (zero), which
- * would otherwise catch at any distance.
- */
-export function magnetDistancesFor(cell: { width: number; height: number } | null): MagnetDistances {
+/** The magnets in cells, for cells of `cell` px. */
+export function magnetDistancesFor(cell: { width: number; height: number } | null): MagnetDistances | null {
   if (!cell || !(cell.width > 0) || !(cell.height > 0) || !Number.isFinite(cell.width) || !Number.isFinite(cell.height)) {
-    return TERMINAL_MAGNETS;
+    return null;
   }
   return {
     catchX: MAGNET_CATCH_PX / cell.width,
@@ -292,10 +248,8 @@ function near(a: Span, b: Span, slack: number): boolean {
 }
 
 /**
- * The lines an edge can hold to on one axis: the area's two edges, and the
- * near and far edge of every target that sits beside the rect across the
- * axis (overlapping it there, or within the catch distance), so a pane lines
- * up with its neighbours, not with something across the screen.
+ * The lines an edge can hold to on one axis: the area's two edges, and the near and far edge of every
+ * target that sits beside the rect across the axis (overlapping it there, or within the catch distance), so a pane lines up with its neighbours, not with something across the screen.
  */
 function axisLines(axis: "x" | "y", rect: LayoutBounds, targets: readonly LayoutBounds[], area: LayoutBounds, slack: number): number[] {
   const across: Span = axis === "x"
@@ -313,12 +267,7 @@ function axisLines(axis: "x" | "y", rect: LayoutBounds, targets: readonly Layout
   return lines;
 }
 
-/**
- * Where one axis of the rect snaps: the latch it keeps or takes, or null.
- * `sides` are the edges allowed to move: both for a move, the dragged one for
- * a resize. A latch holds while its edge stays within `release` of a line
- * still there; otherwise the closest edge-to-line pair within `catch` wins.
- */
+/** Where one axis of the rect snaps: the latch it keeps or takes, or null. */
 function resolveAxis(
   edges: Record<Side, number>,
   sides: readonly Side[],
@@ -381,10 +330,8 @@ function clampStart(start: number, length: number, areaStart: number, areaLength
 }
 
 /**
- * A floating rect being resized by the edges in `edges` (-1 the left or top
- * one, 1 the right or bottom one, 0 neither), with each of those pulled onto
- * the lines nearby. The other edges stay put, and neither axis goes under
- * its minimum.
+ * A floating rect being resized by the edges in `edges` (-1 the left or top one, 1 the right or bottom
+ * one, 0 neither), with each of those pulled onto the lines nearby.
  */
 export function snapResizedRect(
   rect: FloatingRect,

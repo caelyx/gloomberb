@@ -20,7 +20,7 @@ const QUIET_MAX_WAIT_MS = 8_000;
  * The instruments a saved layout would show if switched to, in the order its
  * panes appear, resolved the same way the live layout resolves them.
  */
-export function collectSavedLayoutInstruments(
+function collectSavedLayoutInstruments(
   config: AppConfig,
   tickers: Map<string, TickerRecord>,
   limit = MAX_WARM_INSTRUMENTS,
@@ -68,11 +68,8 @@ function whenMainThreadQuiet(signal: { cancelled: boolean }): Promise<void> {
 }
 
 /**
- * After startup settles, warms the snapshot and baseline chart of the
- * instruments the other saved layouts would show, so switching layouts lands
- * on cached data. Runs once per process, only while the app is active, and
- * waits for a quiet main thread first so it never competes with the first
- * paint or the user's first keystrokes.
+ * After startup settles, warms the snapshot and baseline chart of the instruments the other saved
+ * layouts would show, so switching layouts lands on cached data.
  */
 export function useSavedLayoutWarmup({
   appActive,
@@ -99,10 +96,7 @@ export function useSavedLayoutWarmup({
     void (async () => {
       await whenMainThreadQuiet(signal);
       if (signal.cancelled) return;
-      // Waiting for a quiet main thread is the point of this effect, so the
-      // sample measures the work only. Reporting the wait as elapsed time
-      // filed a multi-second entry in the perf log on every launch and buried
-      // the sections that really did hold the thread.
+      // Waiting for a quiet main thread is the point of this effect, so the sample measures the work only.
       const collectStartedAt = performance.now();
       const { config: currentConfig, tickers: currentTickers } = latest.current;
       const instruments = collectSavedLayoutInstruments(currentConfig, currentTickers);

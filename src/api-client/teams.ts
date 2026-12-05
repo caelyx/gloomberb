@@ -3,6 +3,7 @@ import type { CloudApiSocket } from "./socket";
 import type {
   ChatChannel,
   TeamAccentColor,
+  TeamActivityItem,
   TeamInviteLink,
   TeamMember,
   TeamNotification,
@@ -11,7 +12,6 @@ import type {
   TeamSentInvitation,
   TeamSummary,
   TeamUpdatedEvent,
-  TeamUsernameInvitation,
 } from "./types";
 import type { CloudApiRequest } from "./request";
 type TeamNotificationListener = (notification: TeamNotification) => void;
@@ -49,17 +49,12 @@ export class CloudTeamsApi {
     );
   }
 
-  async inviteTeamMemberByUsername(
-    teamId: string,
-    username: string,
-  ): Promise<TeamUsernameInvitation> {
-    return this.options.request<TeamUsernameInvitation>(
-      `/teams/${encodeURIComponent(teamId)}/invitations`,
-      {
-        method: "POST",
-        body: JSON.stringify({ username }),
-      },
+  /** The team's feed, newest first: joins and what was shared. */
+  async listTeamActivity(teamId: string): Promise<TeamActivityItem[]> {
+    const body = await this.options.request<{ items: TeamActivityItem[] }>(
+      `/teams/${encodeURIComponent(teamId)}/activity`,
     );
+    return body.items;
   }
 
   async listTeamInviteLinks(teamId: string): Promise<TeamInviteLink[]> {

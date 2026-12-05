@@ -8,7 +8,7 @@ const EIGHTHS = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"];
 /** A track's tint of the bar colour, where that already stands off the page. */
 const TRACK_TINT = 0.16;
 /** The lightness (L*) a track keeps from the page, so the bar's scale reads alike on every theme. */
-export const TRACK_MIN_SEPARATION = 8;
+const TRACK_MIN_SEPARATION = 8;
 const TRACK_MAX_TINT = 0.5;
 const TRACK_TINT_STEP = 0.02;
 
@@ -16,7 +16,7 @@ const TRACK_TINT_STEP = 0.02;
  * The unfilled length of a bar: the page tinted by the bar's colour, tinted
  * further where that would barely stand off the page, never past half the colour.
  */
-export function ratioBarTrack(page: string, color: string): string {
+function ratioBarTrack(page: string, color: string): string {
   let tint = TRACK_TINT;
   let track = blendHex(page, color, tint);
   const separation = (color: string) => Math.abs(perceivedLightness(color) - perceivedLightness(page));
@@ -30,19 +30,11 @@ export function ratioBarTrack(page: string, color: string): string {
 export interface RatioBarGlyphOptions {
   /** `end` grows the bar from the right, as the left half of a two-sided chart. */
   align?: "start" | "end";
-  /**
-   * The partial cell's step. Only a bar that grows from the start can use
-   * eighths: a right-aligned bar has nothing finer than a right half block.
-   */
+  /** The partial cell's step. */
   resolution?: "half" | "eighth";
 }
 
-/**
- * A ratio as terminal block glyphs: whole cells and one partial cell, rounded
- * to the nearest step and capped at the width. A ratio above zero keeps at
- * least one step, as the desktop bar keeps a 2px sliver, so a small value
- * never reads as none.
- */
+/** A ratio as terminal block glyphs: whole cells and one partial cell, rounded to the nearest step and capped at the width. */
 export function ratioBarGlyphs(ratio: number, width: number, { align = "start", resolution = "half" }: RatioBarGlyphOptions = {}): string {
   const cells = Math.max(0, Math.floor(width));
   if (!(ratio > 0) || cells === 0) return "";

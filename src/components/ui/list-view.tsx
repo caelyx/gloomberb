@@ -1,7 +1,7 @@
+import { getDefaultKeybindings, matchesNavigationKey, type ResolvedKeybindings } from "../../app/keybindings";
 import { useThemeColors } from "../../theme/theme-context";
-import { Box, ScrollBox, Text, useUiHost } from "../../ui";
+import { Box, ScrollBox, Text, useUiHost, TextAttributes, type ScrollBoxRenderable } from "../../ui";
 import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { TextAttributes, type ScrollBoxRenderable } from "../../ui";
 import { hoverBg, inactiveSelectedText } from "../../theme/colors";
 import { useSelectionFill } from "./selection-fill";
 import { t } from "../../i18n";
@@ -24,11 +24,7 @@ export interface ListViewItem {
   disabled?: boolean;
   /** Tints the label, e.g. a status in its tone; the words carry the meaning. */
   color?: string;
-  /**
-   * Artwork before the label on the desktop and the web, such as a broker's
-   * logo (`LogoMark`). It is decoration: the terminal does not draw it, and
-   * automation and screen readers read only `label`.
-   */
+  /** Artwork before the label on the desktop and the web, such as a broker's logo (`LogoMark`). */
   leading?: ReactNode;
 }
 
@@ -48,9 +44,8 @@ export interface ListViewProps {
   getRowBackgroundColor?: (item: ListViewItem, state: ListRowState, index: number) => string | undefined;
   showSelectedDescription?: boolean;
   /**
-   * Desktop and web: every row sets its `description` on a second line under
-   * its label, and is two rows tall unless `rowHeight` says otherwise. The
-   * terminal keeps one line per row, with `detail` at its end.
+   * Desktop and web: every row sets its `description` on a second line under its label, and is two rows
+   * tall unless `rowHeight` says otherwise.
    */
   rowDescriptions?: boolean;
   emptyMessage?: string;
@@ -60,29 +55,19 @@ export interface ListViewProps {
   rowGap?: number;
   rowHeight?: number;
   surface?: "framed" | "plain";
-  /**
-   * Desktop and web: how the chosen row shows. `frame`, the default, rings it
-   * in the accent as well as filling it (a list a dialog's keyboard walks);
-   * `fill` fills it alone, as the command bar's and a table's rows do.
-   */
+  /** Desktop and web: how the chosen row shows. */
   selection?: "frame" | "fill";
   height?: number;
   flexGrow?: number;
   scrollable?: boolean;
   /**
-   * Terminal: false scrolls without a scrollbar, so each row runs to the
-   * list's edge and a press on its last column picks it, as in a short
-   * suggestion drawer. The wheel and the keys still scroll it.
+   * Terminal: false scrolls without a scrollbar, so each row runs to the list's edge and a press on its
+   * last column picks it, as in a short suggestion drawer.
    */
   scrollbar?: boolean;
   selectOnHover?: boolean;
   autoScrollToIndex?: boolean;
-  /**
-   * The rows are checkboxes (ToggleList), or choices a dialog asks beside its
-   * buttons. A focused desktop row toggles or picks on Space and leaves Enter
-   * to the surface around the list, the way a checkbox leaves Enter to its
-   * dialog's default button.
-   */
+  /** The rows are checkboxes (ToggleList), or choices a dialog asks beside its buttons. */
   checkboxRows?: boolean;
   onMouseScroll?: (event: any) => void;
   remoteRole?: string;
@@ -100,11 +85,7 @@ function isDisabledRow(item: ListCursorItem | undefined): boolean {
   return !!item && "disabled" in item && item.disabled === true;
 }
 
-/**
- * The row `steps` enabled rows away in `direction`, or the last enabled row
- * before the end. With `wrap`, a step past one end continues from the other.
- * Disabled rows are never landed on.
- */
+/** The row `steps` enabled rows away in `direction`, or the last enabled row before the end. */
 export function stepListCursor(
   items: readonly ListCursorItem[],
   index: number,
@@ -131,17 +112,16 @@ export function stepListCursor(
 export type ListCursorMove = (items: readonly ListCursorItem[], index: number) => number;
 
 /**
- * How a key moves a list cursor: up/down and k/j one row, PageUp/PageDown a
- * page, Home/End to the first or last row, always skipping disabled rows.
- * Null for any other key, so the caller handles it.
+ * How a key moves a list cursor: up/down and k/j one row, PageUp/PageDown a page, Home/End to the
+ * first or last row, always skipping disabled rows.
  */
-export function listCursorMove(event: KeyboardModifierEventLike, pageSize: number): ListCursorMove | null {
+export function listCursorMove(event: KeyboardModifierEventLike & { targetEditable?: boolean }, pageSize: number, bindings: ResolvedKeybindings = getDefaultKeybindings()): ListCursorMove | null {
   const page = Math.max(1, Math.floor(pageSize));
   const move = (direction: -1 | 1, steps?: number): ListCursorMove => (items, index) => (
     stepListCursor(items, index, direction, steps ?? items.length)
   );
-  if (isPlainKey(event, "up", "k")) return move(-1, 1);
-  if (isPlainKey(event, "down", "j")) return move(1, 1);
+  if (matchesNavigationKey(bindings, "up", event, { allowEditable: true })) return move(-1, 1);
+  if (matchesNavigationKey(bindings, "down", event, { allowEditable: true })) return move(1, 1);
   if (isPlainKey(event, "pageup")) return move(-1, page);
   if (isPlainKey(event, "pagedown")) return move(1, page);
   if (isPlainKey(event, "home")) return move(-1);
@@ -335,8 +315,8 @@ export function ListView({
   const syncScrollBar = useCallback(() => {
     const sb = scrollRef.current;
     if (!scrollable || !sb?.verticalScrollBar) return;
-    sb.verticalScrollBar.visible = items.length * rowStride - terminalRowGap > (sb.viewport?.height ?? 0);
-  }, [items.length, rowStride, scrollable, terminalRowGap]);
+    sb.verticalScrollBar.visible = scrollbar && items.length * rowStride - terminalRowGap > (sb.viewport?.height ?? 0);
+  }, [items.length, rowStride, scrollable, scrollbar, terminalRowGap]);
   useEffect(syncScrollBar, [syncScrollBar, height, flexGrow]);
   // A list that mounts before its first layout has no viewport height to
   // compare yet, which would leave a scroll bar on rows that all fit.

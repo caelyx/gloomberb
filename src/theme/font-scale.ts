@@ -1,18 +1,5 @@
-/**
- * Font scaling for the DOM renderer.
- *
- * Every web measurement — pane geometry, table rows, floating windows, the
- * command bar — is expressed in grid cells, so the whole app scales by resizing
- * the cell in step with the root font size rather than by restyling each pane.
- * `WEB_CELL_WIDTH` / `WEB_CELL_HEIGHT` are live bindings: importers read the
- * current value, and a re-render after `syncFontScale()` picks up the new grid.
- * The kit's Box and Text skip a render while their props stay the same, so a
- * box sized in cells would keep the old grid's pixels; the DOM host providers
- * follow `subscribeCellGrid` and re-render every kit element when the grid
- * changes (dom-host-providers.tsx).
- *
- * The terminal renderer owns no font (the emulator does), so this no-ops there.
- */
+/** Font scaling for the DOM renderer. */
+import { createListenerSet } from "../utils/listeners";
 
 const BASE_FONT_SIZE_PX = 12;
 export const MIN_FONT_SIZE_PX = 10;
@@ -27,7 +14,7 @@ export let WEB_CELL_HEIGHT: number = BASE_CELL_HEIGHT_PX;
 let appliedFontSizePx = BASE_FONT_SIZE_PX;
 let appliedToDocument = false;
 let cellGrid = 0;
-const cellGridListeners = new Set<() => void>();
+const cellGridListeners = createListenerSet();
 
 /** A number that changes whenever the cell size does. */
 export function cellGridRevision(): number {
@@ -35,12 +22,7 @@ export function cellGridRevision(): number {
 }
 
 /** Calls `listener` after the cell size changes. Returns the unsubscribe. */
-export function subscribeCellGrid(listener: () => void): () => void {
-  cellGridListeners.add(listener);
-  return () => {
-    cellGridListeners.delete(listener);
-  };
-}
+export const subscribeCellGrid = cellGridListeners.subscribe;
 
 export function clampFontSize(value: unknown): number {
   const numeric = typeof value === "number" && Number.isFinite(value) ? value : BASE_FONT_SIZE_PX;
@@ -51,10 +33,7 @@ function roundToHundredth(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
-/**
- * Applies a font size to the document grid. Returns true when the grid changed,
- * so callers can force dependent measurements to refresh.
- */
+/** Applies a font size to the document grid. */
 export function syncFontScale(fontSizePx: unknown): boolean {
   const size = clampFontSize(fontSizePx);
   if (size === appliedFontSizePx && appliedToDocument) return false;
@@ -88,7 +67,7 @@ export function syncFontScale(fontSizePx: unknown): boolean {
 
 function notifyCellGrid(): void {
   cellGrid += 1;
-  for (const listener of cellGridListeners) listener();
+  cellGridListeners.notify();
 }
 
 /**

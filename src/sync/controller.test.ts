@@ -1138,6 +1138,44 @@ test("another device's layout never replaces this device's view", async () => {
   expect(state.paneState["portfolio-list:main"]?.pluginState?.jobs?.["jobs:open"]).toBe("AMD");
 });
 
+test("the launch's early read is the first sync's pull, and only for the session that asked for it", async () => {
+  let identity: object | null = {};
+  let pulls = 0;
+  const applied: unknown[] = [];
+  const transport: SyncTransport = {
+    id: "early-read",
+    isAvailable: () => identity !== null,
+    pullSnapshot: async () => {
+      pulls += 1;
+      return { snapshot: remoteSnapshot("test.data", { read: pulls }, "2026-10-01T00:00:00.000Z"), revision: pulls, updatedAt: null };
+    },
+    pushSnapshot: async () => ({ revision: 9, updatedAt: "2026-10-01T00:00:01.000Z" }),
+  };
+  const contributor: SyncContributor = {
+    id: "test.data", schemaVersion: 1,
+    collect: () => applied.at(-1) ?? null,
+    apply: (payload) => { applied.push(payload); },
+  };
+  const controller = startController({ transport, contributors: [contributor], getSessionIdentity: () => identity });
+
+  controller.prefetchPull();
+  controller.prefetchPull();
+  expect(controller.hasEarlyPullInHand()).toBe(false);
+  await Bun.sleep(0);
+  expect(controller.hasEarlyPullInHand()).toBe(true);
+  await controller.requestSync({ reason: "startup" });
+  expect(pulls).toBe(1);
+  expect(applied).toEqual([{ read: 1 }]);
+  expect(controller.hasEarlyPullInHand()).toBe(false);
+
+  // Read for a session that has since been replaced: never applied.
+  controller.prefetchPull();
+  await Bun.sleep(0);
+  identity = {};
+  await controller.requestSync({ reason: "session-verified", force: true });
+  expect(applied).toEqual([{ read: 1 }, { read: 3 }]);
+});
+
 test("pulls remote changes on later syncs instead of only once per session", async () => {
   const applied: unknown[] = [];
   const contributor: SyncContributor = {
@@ -1265,6 +1303,13 @@ function createSharedCloud() {
   let revision = 0;
   return {
     config: () => snapshot?.contributors["core.config"]?.payload as AppState["config"] | undefined,
+    updateConfig: (update: (config: AppState["config"]) => AppState["config"]) => {
+      const contributor = snapshot!.contributors["core.config"]!;
+      snapshot = { ...snapshot!, contributors: { ...snapshot!.contributors, "core.config": {
+        ...contributor, payload: update(contributor.payload as AppState["config"]),
+      } } };
+      revision += 1;
+    },
     transport: (device: { online: boolean; duringPull?: () => void; beforePush?: () => Promise<void> }): SyncTransport => ({
       id: "shared-cloud",
       isAvailable: () => true,
@@ -1334,6 +1379,57 @@ function createDevice(cloud: ReturnType<typeof createSharedCloud>, name: string,
 }
 
 const DEFAULT_LAYOUT_NAMES = createDefaultConfig("/devices/defaults").layouts.map((layout) => layout.name);
+
+test("legacy news refreshes on either device do not change the synced workspace", async () => {
+  const cloud = createSharedCloud();
+  const current = createDevice(cloud, "current");
+  const homeTicker = current.state.config.layout.instances.find((pane) => pane.paneId === "ticker-research")!;
+  const monitorTop = current.state.config.layouts.find((entry) => entry.name === "Monitor")!
+    .layout.instances.find((pane) => pane.paneId === "news-top")!;
+  const tickerKey = "articles:AAPL::v2";
+  const topKey = "top:curated:articles:v2";
+  const tickerState = (title: string) => ({ pluginState: { "ticker-research": { [tickerKey]: [{ title }] } } });
+  const monitorState = { pluginState: { news: { [topKey]: [{ title: "Monitor headline" }] } } };
+  current.dispatch({ type: "UPDATE_PANE_STATE", paneId: homeTicker.instanceId, patch: { activeTabId: "news" } });
+  await current.sync("startup");
+  let pushes = 0;
+  current.beforePush = async () => { pushes += 1; };
+  cloud.updateConfig((config) => ({
+    ...config, layouts: config.layouts.map((saved) => ({ ...saved, paneState: {
+      ...(saved.name === "Home" ? { [homeTicker.instanceId]: tickerState("Remote ticker headline") } : {}),
+      ...(saved.name === "Monitor" ? { [monitorTop.instanceId]: monitorState } : {}),
+    } })),
+  }));
+  const { layout, layouts, activeLayoutIndex } = current.state.config;
+  const local = current.state.paneState[homeTicker.instanceId];
+  await current.sync("poll");
+  expect(current.state.config.layout).toBe(layout);
+  expect(current.state.config.layouts).toBe(layouts);
+  expect(current.state.paneState[homeTicker.instanceId]).toBe(local);
+  expect(pushes).toBe(0);
+
+  for (const title of ["Local ticker headline", "Next local headline"]) {
+    current.dispatch({ type: "UPDATE_PANE_STATE", paneId: homeTicker.instanceId, patch: tickerState(title) });
+    expect(current.state.config.layouts[activeLayoutIndex]?.paneState?.[homeTicker.instanceId])
+      .toMatchObject(tickerState(title));
+    await current.sync("state-change");
+    expect(pushes).toBe(0);
+  }
+
+  const help = createPaneInstance("help", { instanceId: "help:monitor" });
+  cloud.updateConfig((config) => ({
+    ...config, layouts: config.layouts.map((saved) => saved.name === "Monitor" ? { ...saved, layout: {
+      ...saved.layout,
+      instances: [...saved.layout.instances, help],
+      floating: [...saved.layout.floating, { instanceId: help.instanceId, x: 4, y: 3, width: 55, height: 17 }],
+    } } : saved),
+  }));
+  await current.sync("poll");
+  const monitor = current.state.config.layouts.find((saved) => saved.name === "Monitor")!;
+  expect(current.state.config.activeLayoutIndex).toBe(activeLayoutIndex);
+  expect(monitor.layout.instances).toContainEqual(help);
+  expect(monitor.paneState?.[monitorTop.instanceId]).toBeUndefined();
+});
 
 function cloudLayoutNames(cloud: ReturnType<typeof createSharedCloud>): string[] | undefined {
   return cloud.config()?.layouts.map((layout) => layout.name);

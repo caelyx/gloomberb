@@ -27,6 +27,7 @@ import { usePlotWheel } from "./panel-surface/plot-wheel";
 import { useValueAxisGestures } from "./panel-surface/value-axis-gestures";
 import { DESKTOP_PLOT_PICK_STYLE, DESKTOP_PLOT_STYLE, PanelPlotSurface, PanelValueAxis } from "./panel-surface/panel-cursor";
 import { PanelLevelLabels } from "./panel-surface/level-labels";
+import { compositeAxisLabelColor } from "./panel-labels";
 
 /** The grab strip over the line between two panels: the line and a few pixels either side of it. */
 const PANEL_DIVIDER_STYLE = {
@@ -47,12 +48,7 @@ const PANEL_RULE_STYLE = {
   pointerEvents: "none",
 } as const;
 
-/**
- * One panel of a composite chart: its plot between its value axes, and what
- * draws over them. The hooks in `panel-surface/` own its parts: the tool's
- * readout, the levels, the overlays, the axis labels and tags, and the
- * pointer's gestures on the plot and on the axes.
- */
+/** One panel of a composite chart: its plot between its value axes, and what draws over them. */
 export function CompositePanelSurface({
   panel,
   scene,
@@ -102,9 +98,7 @@ export function CompositePanelSurface({
   const { cellHeightPx = 18, cellWidthPx = 8, fractionalViewport = false } = useUiCapabilities();
   const renderer = useNativeRenderer();
   const plotRef = useRef<BoxRenderable | null>(null);
-  // The pointer's height over the plot, 0 at the top and 1 at the bottom. It
-  // moves with the pointer without rendering the panel: only what draws the
-  // crosshair reads it.
+  // The pointer's height over the plot, 0 at the top and 1 at the bottom.
   const [pointerY] = useState(() => createValueStore<number | null>(null));
   const [toolDrag, setToolDrag] = useState<ChartToolDrag | null>(null);
   // A pointer drag owns the plot while it lasts; otherwise a tool placed from
@@ -172,6 +166,9 @@ export function CompositePanelSurface({
       : panel.axes.left?.manual && leftAxisWidth > 0 ? "left"
         : rightAxisWidth > 0 ? "right" : leftAxisWidth > 0 ? "left" : null;
   const manualLabel = (manualSide === "left" ? leftAxisWidth : rightAxisWidth) >= 4 ? "Auto" : "A";
+  // Every axis past the chart's first is labelled in its lines' colour.
+  const leftAxisColor = compositeAxisLabelColor(scene, panel, "left", colors.textDim);
+  const rightAxisColor = compositeAxisLabelColor(scene, panel, "right", colors.textDim);
 
   return (
     <Box
@@ -247,7 +244,7 @@ export function CompositePanelSurface({
             height={panel.height}
             cursorColor={colors.crosshair}
             cursorBackgroundColor={colors.background}
-            axisColor={colors.textDim}
+            axisColor={leftAxisColor}
             extraMarkers={leftAxisMarkers}
             measuredPixelHeight={plotSize.height * cellHeightPx}
             gestures={leftAxisGestures}
@@ -262,6 +259,7 @@ export function CompositePanelSurface({
         bitmap={bitmap}
         crosshairColor={colors.crosshair}
         textColor={colors.text}
+        fallColor={colors.negative}
         textFallback={!isDesktopWeb && showTextFallback}
         plotWidth={plotWidth}
         projectedLevels={projectedLevels}
@@ -322,7 +320,7 @@ export function CompositePanelSurface({
             height={panel.height}
             cursorColor={colors.crosshair}
             cursorBackgroundColor={colors.background}
-            axisColor={colors.textDim}
+            axisColor={rightAxisColor}
             extraMarkers={rightAxisMarkers}
             measuredPixelHeight={plotSize.height * cellHeightPx}
             gestures={rightAxisGestures}

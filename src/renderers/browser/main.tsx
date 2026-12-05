@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "../../app";
 import { loadConfig } from "../../data/config/store";
 import { applyLanguageFromConfig } from "../../i18n";
+import { setReaderClockZone } from "../../utils/utc-time";
 import { getBrowserPlugins } from "../../plugins/catalog-browser";
 import { DomErrorBoundary, DomHostProviders } from "../dom/dom-host-providers";
 import { installFocusScopeRelease } from "../dom/host/focus-scope";
@@ -12,6 +13,7 @@ import { installDomMarketDataFrames } from "../dom/data-frames";
 import { webNativeRenderer } from "../dom/native-renderer";
 import { releaseBootFrameWhenDrawn, startBootFrameRecorder } from "../dom/boot-frame";
 import { BROWSER_STORAGE_KEYS } from "../../data/json-storage";
+import { openBrowserResources } from "./resource-db";
 import { createBrowserAppServices } from "./app-services";
 import {
   installBrowserFetchTransports,
@@ -35,11 +37,11 @@ import {
   readOrCreateBrowserInstallId,
 } from "../../telemetry/crash-reports-dom";
 import { currentTelemetryConfig } from "../../telemetry/live-config";
-import { installAttentionCounter } from "../../telemetry/attention-counts";
 import { installUsageCounter, recordRestoredFunctions, usageCountsEnabled } from "../../telemetry/usage-counts";
 import { installWindowUsageFlush } from "../../telemetry/usage-counts-dom";
 import type { AppConfig } from "../../types/config";
 import { logFailure } from "../../utils/log-failure";
+import { errorMessage } from "../../utils/errors";
 
 // Declared here rather than sniffed: the desktop view and the hosted browser
 // app are both browser contexts but differ in what plugins may do.
@@ -77,7 +79,6 @@ async function boot(): Promise<void> {
     getInstallId: () => readOrCreateBrowserInstallId(),
     officialPluginIds: loadOfficialPluginIds,
   });
-  installAttentionCounter({ allowed: () => !browserDoNotTrack(), launchConfig: () => loadedConfig });
   // A document reload does not unmount React. Flush both config and session
   // timers while localStorage is still available, including background tabs.
   window.addEventListener("pagehide", () => { void flushPendingPersistence(); });
@@ -97,6 +98,8 @@ async function boot(): Promise<void> {
   // here must not stop the app: the built-in catalog is enough to run on, and
   // the marketplace reports what broke.
   const bundledPlugins = loadWebBundledPlugins().catch(logFailure("web-plugins", "Could not load the bundled plugins", []));
+  // The saved copies the panes open on, read while the session is restored.
+  const savedResources = openBrowserResources();
   // A Gloom session is optional here: the workspace opens either way, and an
   // unexpected failure (not "no session" or "API unreachable") is reported.
   await restoreBrowserCloudSession(undefined, (error) => reportCrash(error, { kind: "unhandled-rejection" }));
@@ -104,7 +107,11 @@ async function boot(): Promise<void> {
   // Nothing was restored on a first visit, only the starter workspace shown.
   if (!savedLayout) recordRestoredFunctions([]);
   applyLanguageFromConfig(config);
+  // News times and a footer's saved time read on the zone `config set timezone` names, from the first frame.
+  setReaderClockZone(config.timezone);
   const externalPlugins = await bundledPlugins;
+  // Its writes join the pending persistence the page flushes when it is hidden or left.
+  const resources = await savedResources;
   const deepLinkBridge = createBrowserDeepLinkBridge();
   installBrowserAppBadgeHost();
   setAppActive(isBrowserAppActive());
@@ -112,14 +119,14 @@ async function boot(): Promise<void> {
     <DomErrorBoundary label="Browser renderer crashed" fallback={(error) => (
       <div className="gloom-fatal">
         <h1>Gloom crashed</h1>
-        <pre>{error instanceof Error ? error.message : String(error)}</pre>
+        <pre>{errorMessage(error)}</pre>
         <button onClick={() => window.location.reload()}>Reload</button>
       </div>
     )}>
       <DomHostProviders ui={browserUiHost} renderer={browserRendererHost}>
         <App
           config={config}
-          servicesFactory={createBrowserAppServices}
+          servicesFactory={(options) => createBrowserAppServices(options, resources)}
           externalPlugins={externalPlugins}
           plugins={getBrowserPlugins(externalPlugins)}
           desktopDeepLinkBridge={deepLinkBridge}
@@ -147,7 +154,7 @@ async function boot(): Promise<void> {
 
 void boot().catch((error) => {
   reportCrash(error, { kind: "uncaught" });
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   releaseBootFrame();
   root.render(<div className="gloom-fatal"><h1>Gloom failed to start</h1><pre>{message}</pre></div>);
 });

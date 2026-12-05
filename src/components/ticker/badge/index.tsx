@@ -1,5 +1,4 @@
-import { Box, Text, useTickerContextMenu, useUiCapabilities } from "../../../ui";
-import { TextAttributes } from "../../../ui";
+import { Box, Text, useTickerContextMenu, useUiCapabilities, TextAttributes } from "../../../ui";
 import { colors, priceColor } from "../../../theme/colors";
 import { getSharedRegistry } from "../../../plugins/registry";
 import type { Quote } from "../../../types/financials";
@@ -8,6 +7,8 @@ import { getTickerBadgeHoverText, getTickerBadgeText, tickerBadgeColors, type Ti
 import { displayWidth, padTo } from "../../../utils/format";
 import { tf } from "../../../i18n";
 import { usePaneLinkMenuEntry } from "../../ui/external-link";
+import { useDataTableRowMuted } from "../../ui/data-table/muted-row";
+import { CompanyLogoMark } from "../../company-logo";
 
 export interface TickerBadgeProps {
   symbol: string;
@@ -23,6 +24,8 @@ export interface TickerBadgeProps {
   trailingGap?: boolean;
   /** A move in percent the chip says and takes its tone from, instead of the day's change. */
   move?: number;
+  /** Draws the company's logo icon inside the chip on desktop and web. */
+  showLogo?: boolean;
   onHoverStart?: () => void;
   onHoverEnd?: () => void;
   onOpen: (symbol: string) => void;
@@ -30,12 +33,8 @@ export interface TickerBadgeProps {
 
 /** The one chip (display.tsx Badge): 16px in an 18px row, the small-mark radius. */
 const NATIVE_CHIP_STYLE = { height: "calc(100% - 2px)", borderRadius: "var(--gloom-radius-sm)", position: "relative" };
-/**
- * Desktop and web: under the pointer the resting text stays in the flow,
- * unseen, and the price is laid over it. The chip keeps the width its resting
- * text gives it, whatever the font draws the price with, and the pointer stays
- * over the same element, so nothing re-lays out and hover does not flicker.
- */
+const NATIVE_LOGO_CHIP_STYLE = { height: "calc(100% - 2px)", borderRadius: "var(--gloom-radius-sm)", position: "relative", alignItems: "center", gap: "var(--gloom-space-xs)" };
+/** Desktop and web: under the pointer the resting text stays in the flow, unseen, and the price is laid over it. */
 const NATIVE_RESTING_TEXT_UNDER_PRICE = { color: "transparent" };
 const NATIVE_PRICE_OVER_RESTING_TEXT = { position: "absolute", inset: 0, overflow: "hidden", pointerEvents: "none" };
 
@@ -49,6 +48,7 @@ export function TickerBadge({
   maxTextWidth,
   trailingGap = true,
   move,
+  showLogo = false,
   onHoverStart,
   onHoverEnd,
   onOpen,
@@ -65,7 +65,11 @@ export function TickerBadge({
   });
   const quoteForDisplay = liveQuote ? quote : null;
   const shownMove = liveQuote && move != null && Number.isFinite(move) ? move : null;
-  const tone = status === "ready" && shownMove != null
+  // A badge in a muted table row reads as the row does: muted, plain, no tone of its move.
+  const muted = useDataTableRowMuted();
+  const weight = muted ? TextAttributes.NONE : TextAttributes.BOLD;
+  const tone = muted ? colors.textMuted
+    : status === "ready" && shownMove != null
     ? priceColor(shownMove)
     : status === "ready" && quoteForDisplay
     ? priceColor(quoteForDisplay.changePercent)
@@ -80,12 +84,13 @@ export function TickerBadge({
   return (
     <Box paddingRight={trailingGap ? 1 : 0} flexShrink={0} justifyContent={nativePaneChrome ? "center" : undefined}>
       <Box
+        flexDirection="row"
         paddingX={1}
         backgroundColor={backgroundColor}
         // A chip as tall as its row runs into the one below in a column of
         // badges; the desktop leaves a hairline of row above and below.
         justifyContent={nativePaneChrome ? "center" : undefined}
-        style={nativePaneChrome ? NATIVE_CHIP_STYLE : undefined}
+        style={nativePaneChrome ? (showLogo ? NATIVE_LOGO_CHIP_STYLE : NATIVE_CHIP_STYLE) : undefined}
         role="button"
         aria-label={symbol}
         data-gloom-context-menu-surface="true"
@@ -113,18 +118,27 @@ export function TickerBadge({
       >
         {nativePaneChrome ? (
           <>
-            <Text fg={color} attributes={TextAttributes.BOLD} style={price ? NATIVE_RESTING_TEXT_UNDER_PRICE : undefined}>
+            {showLogo ? (
+              <CompanyLogoMark
+                symbol={key}
+                exchange={ticker?.metadata?.exchange}
+                assetCategory={ticker?.metadata?.assetCategory}
+                name={ticker?.metadata?.name ?? symbol}
+                size="row"
+              />
+            ) : null}
+            <Text fg={color} attributes={weight} style={price ? NATIVE_RESTING_TEXT_UNDER_PRICE : undefined}>
               {text}
             </Text>
             {price ? (
               <Box flexDirection="row" justifyContent="center" alignItems="center" style={NATIVE_PRICE_OVER_RESTING_TEXT}>
-                <Text fg={color} attributes={TextAttributes.BOLD}>{price}</Text>
+                <Text fg={color} attributes={weight}>{price}</Text>
               </Box>
             ) : null}
           </>
         ) : (
           // Cells are exact: the price, centred in the resting text's cells, takes as many.
-          <Text fg={color} attributes={TextAttributes.BOLD}>
+          <Text fg={color} attributes={weight}>
             {price ? padTo(price, displayWidth(text), "center") : text}
           </Text>
         )}

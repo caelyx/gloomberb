@@ -5,12 +5,12 @@ import {
   getPaneFunctionCapability,
   normalizeCapabilityOptions,
 } from "../cli/pane-functions/capabilities";
-import { CHART_SPEC_SETTING_KEY, parseChartSpec } from "../plugins/builtin/chart-composer/chart-spec";
+import { CHART_SPEC_SETTING_KEY, parseChartSpec } from "../plugins/builtin/equities/chart-composer/chart-spec";
 import {
   getSelectedBuiltinStudies,
   setBuiltinStudies,
   type BuiltinStudySelection,
-} from "../plugins/builtin/chart-composer/studies";
+} from "../plugins/builtin/equities/chart-composer/studies";
 import type { PaneRuntimeState } from "../core/state/app/types";
 import { materializeMarketplaceLayout } from "../shares/portable-layout";
 import {
@@ -27,17 +27,11 @@ import { resolveTickerInstrumentKind } from "../tickers/instrument-kind";
 import { DESK_KEYS, type DeskKey } from "./desk-keys";
 
 /**
- * Desks: ready-made layout tabs for one kind of trading, offered when the app
- * first runs ("What do you trade most?") and later with DESK. A desk is a list of
- * functions as the command bar takes them, built through the same pane
- * templates, so each tile is what typing the function opens. Only functions
- * that show real data signed out and on Free go in a desk; a Pro-only function
- * waits in the desk's Pro row, added when the account has Pro. The Rates and
- * Options desks grew out of the Rates and Volatility desks in the layout
- * gallery.
+ * Desks: ready-made layout tabs for one kind of trading, offered when the app first runs ("What do you
+ * trade most?") and later with DESK.
  */
 
-export { DESK_KEYS, type DeskKey };
+export { type DeskKey };
 
 /** In an argument, the company the desk is built around. */
 const DESK_COMPANY = "{company}";
@@ -173,39 +167,6 @@ export const DESKS: readonly Desk[] = [
   },
 ];
 
-/**
- * Desks DESK offers that the first-run question does not: a workspace around
- * one dataset rather than a kind of trading. TheBuildout's starts from its
- * theme board, and every other pane follows the company selected there; the
- * map-first desk is the same panes with the facilities map given the room.
- */
-export const MORE_DESKS: readonly Desk<"buildout" | "buildout-map">[] = [
-  {
-    key: "buildout",
-    label: "AI buildout",
-    name: "Buildout",
-    panes: [
-      { fn: "TBO" },
-      { fn: "TBOC", follows: 1 },
-      { fn: "MAP", arg: "facilities", follows: 1 },
-      { fn: "TBOC", options: { tab: "signals" }, follows: 1 },
-    ],
-    dock: row(0.5, pane(1), column(0.54, pane(2), row(0.5, pane(3), pane(4)))),
-  },
-  {
-    key: "buildout-map",
-    label: "AI buildout, map first",
-    name: "Buildout Map",
-    panes: [
-      { fn: "TBO" },
-      { fn: "MAP", arg: "facilities", follows: 1 },
-      { fn: "TBOC", follows: 1 },
-      { fn: "TBOC", options: { tab: "signals" }, follows: 1 },
-    ],
-    dock: row(0.6, column(0.6, pane(2), pane(1)), column(0.55, pane(3), pane(4))),
-  },
-];
-
 export function getDesk(key: DeskKey): Desk {
   return DESKS.find((desk) => desk.key === key)!;
 }
@@ -242,7 +203,7 @@ export function deskFunctions(desk: Desk<string>): string[] {
 }
 
 /** What the app's registry offers a desk to be built from. */
-export interface DeskCatalog {
+interface DeskCatalog {
   panes: ReadonlyMap<string, PaneDef>;
   paneTemplates: ReadonlyMap<string, PaneTemplateDef>;
 }
@@ -251,7 +212,7 @@ export interface DeskCatalog {
 const TEMPLATE_PREFIXES: Readonly<Record<string, string>> = { DES: "T" };
 
 /** The pane template a desk function opens, by its exact mnemonic. */
-export function deskTemplate(catalog: DeskCatalog, fn: string): PaneTemplateDef | null {
+function deskTemplate(catalog: DeskCatalog, fn: string): PaneTemplateDef | null {
   const prefix = TEMPLATE_PREFIXES[fn] ?? fn;
   for (const template of catalog.paneTemplates.values()) {
     if (template.shortcut?.prefix === prefix) return template;

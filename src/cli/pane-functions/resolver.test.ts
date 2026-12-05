@@ -1,37 +1,86 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { apiClient } from "../../api-client";
+import type { CatalystEvent, CatalystResponse } from "../../api-client/catalysts";
+import type { EarningsHistoryPayload } from "../../api-client/earnings";
+import { ApiRequestError } from "../../api-client/errors";
+import { THEME_PERIODS } from "../../api-client/themes";
 import { getLoadablePlugins } from "../../plugins/catalog";
-import { centralBankRatesModule } from "../../plugins/builtin/central-bank-rates";
-import { futuresCurveModule } from "../../plugins/builtin/futures-curve";
-import { cryptoBoardModule } from "../../plugins/builtin/crypto-board";
-import { volatilityModule } from "../../plugins/builtin/volatility";
-import { chartComposerModule } from "../../plugins/builtin/chart-composer";
-import { creditBoardsModule } from "../../plugins/builtin/credit-boards";
-import { ivHistoryModule } from "../../plugins/builtin/iv-history";
-import { volSurfaceModule } from "../../plugins/builtin/vol-surface";
-import { earningsCallsHeadless } from "../../plugins/builtin/earnings-calls/headless";
-import { ipoCalendarPlugin } from "../../plugins/builtin/ipo-calendar";
-import { ratePathModule } from "../../plugins/builtin/rate-path";
-import { paneSchemas } from "../../plugins/builtin/chart-composer/headless-schema";
+import { buildEventRows, nextCatalystOf, nextCatalystQuery } from "../../plugins/builtin/equities/research/event-model";
+import { earningsQuarters } from "../../plugins/builtin/equities/research/event-charts";
+import { QUARTER_TEXT_COLUMNS, loadEventSources, quarterTextRows, supplementEventEarnings } from "../../plugins/builtin/equities/research/event-sources";
+import { historyRows } from "../../plugins/builtin/equities/earnings/history-model";
+import { historyColumns, renderHistoryCell } from "../../plugins/builtin/equities/earnings/history-table";
+import { fetchCatalysts } from "../../plugins/builtin/filings/catalysts/client";
+import { centralBankRatesModule } from "../../plugins/builtin/macro/central-bank-rates";
+import { futuresCurveModule } from "../../plugins/builtin/commodities/futures-curve";
+import { fxMatrixHeadless } from "../../plugins/builtin/markets/fx-matrix/headless";
+import { cryptoBoardModule } from "../../plugins/builtin/crypto/crypto-board";
+import { volatilityModule } from "../../plugins/builtin/macro/volatility";
+import { chartComposerModule } from "../../plugins/builtin/equities/chart-composer";
+import { creditBoardsModule } from "../../plugins/builtin/credit/credit-boards";
+import { ivHistoryModule } from "../../plugins/builtin/derivatives/iv-history";
+import { volSurfaceModule } from "../../plugins/builtin/derivatives/vol-surface";
+import { earningsCallsHeadless } from "../../plugins/builtin/equities/earnings-calls/headless";
+import { ipoCalendarPlugin } from "../../plugins/builtin/markets/ipo-calendar";
+import { ratePathModule } from "../../plugins/builtin/macro/rate-path";
+import { ratePathHeadless } from "../../plugins/builtin/macro/rate-path/headless";
+import { ratePathDateRange, ratePathMixedDatesNotice } from "../../plugins/builtin/macro/rate-path/model";
+import { assessPaneScreenshot, chartNodePlottedCount } from "./screenshot-assessment";
+import { themesHeadless } from "../../plugins/builtin/markets/themes/headless";
+import { marketMoversModule } from "../../plugins/builtin/markets/market-movers";
+import { buildSessionMoverColumns, renderSessionMoverCell } from "../../plugins/builtin/markets/market-movers/session-table";
+import type { CloudSessionMoverItem } from "../../api-client/market-movers";
+import { dataTableDisplayColumns } from "../../components/ui/data-table/display-columns";
+import { paneSchemas } from "../../plugins/builtin/equities/chart-composer/headless-schema";
 import { createDefaultConfig } from "../../types/config";
-import { createTestDataProvider, createTestQuote } from "../../test-support/data-provider";
+import { createTestCliContext } from "../../test-support/cli-context";
+import { createTestDataProvider, createTestFinancials, createTestQuote } from "../../test-support/data-provider";
+import type { CorporateActionsData } from "../../types/financials";
 import type { HeadlessPaneDefinition, PaneDef, PaneTemplateDef } from "../../types/plugin";
 import type { MarketContext } from "../types";
-import { buildPaneCatalogEntries, type PaneFunctionCatalog } from "./catalog";
+import { buildPaneCatalogEntries, findFunctionCode, type PaneFunctionCatalog } from "./catalog";
 import { createPaneCatalog } from "./discovery";
 import { buildFunctionReport } from "./report";
+import { runPaneFunction } from "./index";
+import { serializeCliResult } from "../result";
+import { renderReportCsv } from "../report-tables";
+import type { CliGlobalOptions } from "../options";
+import { setCliColorEnabledOverride, setCliPlainOverride } from "../../utils/cli-output";
 import { buildCreateOptions, parsePaneFunctionArgs } from "./options";
-import { applyListingArgument, findPaneFunction, parsePaneFunctionArgsFor, resolvePaneFunction, UnknownPaneFunctionError, withTickerList } from "./resolver";
+import { assessPaneScreenshot } from "./screenshot-assessment";
+import { deriveHeadlessFreshness } from "./freshness";
+import { cotHeadless } from "../../plugins/builtin/commodities/cot/headless";
+import type { CotContractPayload } from "../../api-client/cot";
+import { reportCoverage, reportGaps } from "./headless";
+import { applyListingArgument, findPaneFunction, parsePaneFunctionArgsFor, resolvePaneFunction, UnknownPaneFunctionError, withRenamedTickers, withTickerList } from "./resolver";
+import { appCommandPointer } from "../known-gaps";
+import { createMovedSymbolsProvider } from "../../test-support/moved-symbols";
+import type { CliListing } from "../listing-arg";
 import { getHeadlessPaneDefinition } from "./capabilities";
-import { tickerDetailModule } from "../../plugins/builtin/ticker-detail";
-import { catalystsModule } from "../../plugins/builtin/catalysts";
-import { earningsModule } from "../../plugins/builtin/earnings";
-import { dividendYieldModule } from "../../plugins/builtin/dividend-yield";
-import { portfolioRiskHeadless } from "../../plugins/builtin/analytics/risk-headless";
+import { tickerDetailModule } from "../../plugins/builtin/equities/ticker-detail";
+import { catalystsModule } from "../../plugins/builtin/filings/catalysts";
+import { earningsModule } from "../../plugins/builtin/equities/earnings";
+import { researchModule } from "../../plugins/builtin/equities/research";
+import { dividendYieldModule } from "../../plugins/builtin/equities/dividend-yield";
+import { portfolioRiskHeadless } from "../../plugins/builtin/portfolio/analytics/risk-headless";
 import { capabilityPluginState } from "./capabilities";
-import { newsWireModule } from "../../plugins/builtin/news/wire";
+import { tickerNewsEmptyCopy } from "../../plugins/builtin/markets/news";
+import { newsWireModule } from "../../plugins/builtin/markets/news/wire";
+import { holdersHeadless } from "../../plugins/builtin/filings/holders/headless";
+import type { HkCcassStockPayload } from "../../api-client/hk-ccass";
 import { shortStoryId, storyIdMatches } from "../../news/story-id";
+import { storyPageExtras } from "../../plugins/builtin/markets/news/wire/news/story-evidence";
 import type { SeriesSource } from "../series-search";
+
+test("FXC converts large amounts at the rate in its text and structured reports", async () => {
+  const report = await fxMatrixHeadless.load({ argument: "2500000 EUR/USD", options: { currencies: "EUR,USD" } } as Parameters<typeof fxMatrixHeadless.load>[0], {
+    marketData: createTestDataProvider({ getExchangeRate: async () => 1.0841284 }),
+    signal: new AbortController().signal,
+  } as Parameters<typeof fxMatrixHeadless.load>[1]);
+  const row = report.rows.find(({ pair }) => pair === "EUR/USD")!;
+  expect(row).toMatchObject({ rate: 1.08413, converted: 2_710_325 });
+  expect(fxMatrixHeadless.compact!(report).rows.find(({ pair }) => pair === "EUR/USD")).toMatchObject({ rate: 1.08413, converted: 2_710_325 });
+});
 
 const pane = (id: string): PaneDef => ({ id, name: id, component: () => null, defaultPosition: "right" });
 const template = (prefix: string, paneId: string, headless: HeadlessPaneDefinition): PaneTemplateDef => ({
@@ -57,6 +106,220 @@ const context = { config: createDefaultConfig("/tmp/gloomberb-resolver-test") } 
 const fn = (args: string[], tableSection = true) => resolvePaneFunction(
   registry, context, parsePaneFunctionArgs(args), { strictHeadlessOptions: true, tableSection },
 );
+
+test("earnings label mixed EPS figures independently and preserve revenue without a matched statement", () => {
+  const rows = buildEventRows({ symbol: "VEEV", splits: [], dividends: [], earnings: [
+    { date: "2027-03-10", dateStatus: "projected", fiscalPeriod: "2027-01", epsEstimate: 2.31, epsAnalysts: 24, epsBasis: "adjusted", currency: "USD" },
+    { date: "2026-12-03", dateType: "announcement", dateStatus: "reported", fiscalPeriod: "2026-10", epsActual: 1.79, epsEstimate: 1.68,
+      epsBasis: "street", currency: "USD", reportedRevenue: { amount: 953_436_000, currency: "USD", source: "press-release", periodKind: "quarter", fiscalPeriod: "2026-10" } },
+    { date: "2026-08-26", dateStatus: "reported", fiscalPeriod: "2026-07", epsActual: 2.05, epsEstimate: 2.01,
+      epsBasis: "adjusted", epsActualSource: "press-release", currency: "USD" },
+    { date: "2026-06-03", dateStatus: "reported", fiscalPeriod: "2026-04", epsActual: 1.59, epsEstimate: 1.55, currency: "USD" },
+  ] }, null, null, "USD");
+  const report = quarterTextRows(earningsQuarters(rows, "2026-12-04"));
+  expect(QUARTER_TEXT_COLUMNS.find((column) => column.key === "eps")?.header).toBe("EPS");
+  expect(report).toMatchObject([
+    { basis: "", estimateBasis: "adjusted" },
+    { basis: "street", estimateBasis: "unknown", revenue: "953.44M USD" },
+    { basis: "adjusted", estimateBasis: "adjusted" },
+    { basis: "unknown", estimateBasis: "unknown" },
+  ]);
+});
+
+test("ERN, DES and EVT use the same upcoming EPS basis even when quarter revenue is already available", async () => {
+  const ticker = "BASIS";
+  const today = "2026-12-04";
+  const next = "2027-03-10";
+  const actions: CorporateActionsData = { providerId: "gloomberb-cloud", symbol: ticker, dividends: [], splits: [], earnings: [
+    { date: next, dateStatus: "projected", fiscalPeriod: "2027-01", epsEstimate: 2.31, epsAnalysts: 24, currency: "USD" },
+    { date: "2026-12-03", dateType: "announcement", dateStatus: "reported", fiscalPeriod: "2026-10", epsActual: 1.79,
+      epsBasis: "street", currency: "USD", reportedRevenue: { amount: 953_436_000, currency: "USD", source: "press-release", periodKind: "quarter", fiscalPeriod: "2026-10" } },
+  ] };
+  const payload: EarningsHistoryPayload = { symbol: ticker, name: null, asOf: `${today}T16:00:00Z`, consensusBasis: "adjusted", reports: [
+    { symbol: ticker, name: null, date: next, dateStatus: "projected", fiscalPeriod: "2027-01", timing: "amc", timingSource: "history",
+      reportedAt: null, marketCap: null, epsEstimate: 2.31, epsAnalysts: 24, epsActual: null, revenueEstimate: null, revenueAnalysts: null,
+      revenueActual: null, implied: null, realized: null },
+  ] };
+  const quote = createTestQuote({ symbol: ticker, listingExchangeName: "NYSE" });
+  const provider = createTestDataProvider({ getQuote: async () => quote, getTickerFinancials: async () => createTestFinancials({ quote }),
+    getCorporateActions: async () => actions, getEarningsCalendar: async () => [] });
+  const market = { config: context.config, dataProvider: provider, store: { loadTicker: async () => null } } as unknown as MarketContext;
+  const modules = [researchModule, earningsModule];
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map(modules.flatMap((module) => module.panes ?? []).map((entry) => [entry.id, entry])),
+    paneTemplates: new Map(modules.flatMap((module) => module.paneTemplates ?? []).map((entry) => [entry.id, entry])),
+    destroy: () => {},
+  };
+  const history = spyOn(apiClient, "getCloudEarningsHistory").mockResolvedValue(payload);
+  const catalysts = spyOn(apiClient, "getCloudCatalysts").mockRejectedValue(new ApiRequestError("Sign in required", 401));
+  setSystemTime(new Date(payload.asOf));
+  try {
+    const sources = await loadEventSources(provider, ticker, today);
+    expect(sources.actions?.earnings[1]?.reportedRevenue?.amount).toBe(953_436_000);
+    expect(earningsQuarters(buildEventRows(sources.actions, null, sources.financials, "USD"), today)[0]).toMatchObject({ date: next, estimateBasis: "adjusted" });
+    const otherEstimate = { ...actions, earnings: [{ ...actions.earnings[0]!, epsAnalysts: 25 }, actions.earnings[1]!] };
+    expect(supplementEventEarnings(otherEstimate, payload, today, null).earnings[0]?.epsBasis).toBeUndefined();
+    const rows = historyRows(payload, today, null);
+    const basis = historyColumns(160, rows).find((column) => column.id === "basis")!;
+    expect(renderHistoryCell(rows[0]!, basis).text).toBe("–/adj");
+    for (const args of [["ERN", ticker], ["EVT", ticker]]) {
+      const resolved = await resolvePaneFunction(catalog, market, parsePaneFunctionArgs(args), { command: "fn" });
+      const report = await buildFunctionReport(resolved, market, ticker, catalog);
+      const json = JSON.parse(JSON.stringify(report.data));
+      expect(json.rows.find((row: { date: string }) => row.date === next)?.epsEstimateBasis, args[0]).toBe("adjusted");
+      const csv = renderReportCsv(report.tables!, report.data.freshness).split("\n");
+      const basisIndex = csv.find((line) => line.includes("Est basis"))!.split(",").indexOf("Est basis");
+      expect(basisIndex).toBeGreaterThan(0);
+      expect(csv.find((line) => line.startsWith(`${next},`))?.split(",")[basisIndex], args[0]).toBe("adjusted");
+    }
+  } finally {
+    history.mockRestore();
+    catalysts.mockRestore();
+    setSystemTime();
+  }
+});
+
+test.each([undefined, 400, 422])("next catalyst excludes collaborators when the server ignores or rejects sponsoredClinical (%s)", async (status) => {
+  const ticker = "VEEV";
+  const today = "2026-12-04";
+  const event = (id: string, date: string, role: string) => ({
+    id, revisionId: `${id}:1`, title: id, type: "clinical", status: "scheduled", deadlineDate: date, announcedDate: null,
+    effectiveDate: null, observedAt: `${today}T16:00:00Z`, datePrecision: { deadline: "day" }, changes: [],
+    sourceUrl: "https://clinicaltrials.gov/", confidence: 1, parties: [{ name: ticker, ticker, role },
+      { name: "Other issuer", ticker: "OTHER", role: "lead sponsor" }],
+  }) as CatalystEvent;
+  const response = {
+    events: [event("Collaborator only", "2026-12-08", "collaborator"), event("Issuer-sponsored trial", "2026-12-09", "lead sponsor")],
+    total: 2, limit: 20, offset: 0, filters: { symbol: ticker, upcoming: true },
+    facets: { types: [], agencies: [], countries: [], sectors: [], statuses: [] },
+  } as CatalystResponse;
+  const requested: Array<boolean | undefined> = [];
+  const result = await fetchCatalysts(nextCatalystQuery(ticker), { async getCloudCatalysts(query) {
+    requested.push(query?.sponsoredClinical);
+    if (status && query?.sponsoredClinical) throw new ApiRequestError("Unknown query parameter", status);
+    return response;
+  } });
+  expect(requested).toEqual(status ? [true, undefined] : [true]);
+  expect(nextCatalystOf(result, today, ticker)).toEqual({ date: "2026-12-09", label: "Issuer-sponsored trial" });
+  expect(nextCatalystOf({ ...result, events: result.events.slice(0, 1) }, today, ticker)).toBeNull();
+});
+
+test.each([
+  { view: "afterhours", sessionDate: "2026-11-27", usable: true },
+  { view: "afterhours", sessionDate: "2026-11-25", usable: false },
+  { view: "afterhours", sessionDate: null, usable: false },
+  { view: "premarket", sessionDate: "2026-11-27", usable: false },
+] as const)("strict MOST $view on $sessionDate accepts blank RVOL: $usable", async ({ view, sessionDate, usable }) => {
+  const movers = marketMoversModule.panes![0]!;
+  const moverTemplate = marketMoversModule.paneTemplates![0]!;
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map([[movers.id, movers]]),
+    paneTemplates: new Map([[moverTemplate.id, moverTemplate]]),
+    destroy: () => {},
+  };
+  const resolved = await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["MOST", "--list", view]), { command: "shot" });
+  const columns = buildSessionMoverColumns(view, 100, { sessionDate });
+  const items = ["AAPL", "MSFT", "NVDA"].map((symbol, index): CloudSessionMoverItem => ({
+    rank: index + 1, symbol, name: symbol, exchange: "NASDAQ", currency: "USD",
+    price: 102, referenceClose: 100, change: 2, changePercent: 2,
+    volume: 240_000, relativeVolume: null, floatShares: 1_000_000, catalysts: [],
+    gapPercent: null, open: null, vwap: null, vwapPercent: null, lastUpdated: Date.parse("2026-11-28T00:00:00Z"),
+  }));
+  const renderCell = (item: CloudSessionMoverItem, column: typeof columns[number]) => renderSessionMoverCell(item, column, false);
+  const shown = dataTableDisplayColumns({ columns, items, renderCell, isSelected: () => false });
+  expect(shown.some((column) => column.id === "relativeVolume")).toBe(!usable);
+  expect(columns.some((column) => column.id === "relativeVolume")).toBe(true);
+  const rows = items.map((item, rowIndex) => ({
+    tableIndex: 0, rowIndex, selected: false,
+    cells: shown.flatMap((column) => {
+      const { text } = renderCell(item, column);
+      return text ? [{ columnId: column.id, columnLabel: column.label, text }] : [];
+    }),
+  }));
+  const shot = assessPaneScreenshot(resolved, {
+    config: context.config, paneId: movers.id, widthCells: 100, heightCells: 24, widthPx: 800, heightPx: 480,
+    tickers: [], financials: [], intradayHistories: [], optionsChains: {}, valuationSeries: [], statSeries: [], paneState: {},
+  }, {
+    visibleText: rows.flatMap((row) => row.cells.map((cell) => cell.text)).join(" "), rows,
+    semanticUi: [], truncated: false, truncationReasons: [], loadingStateDetected: false,
+    errorStateDetected: false, errorStateMarkers: [], emptyStateDetected: false, emptyStateMarkers: [],
+  }, "", "most.png");
+  expect(shot.usable).toBe(usable);
+  expect(shot.unusableReason).toBe(usable ? null : "The RVOL column is blank in every row.");
+});
+
+test.each([
+  ["verified and shown", "+20.00%", "+20.00%", "1.00", true],
+  ["verified but missing", "+20.00%", "—", "1.00", false],
+  ["verified but omitted", "+20.00%", null, "1.00", false],
+  ["verified but wrong", "+20.00%", "+25.00%", "1.00", false],
+  ["verified non-meaningful", "N/M", "N/M", "-1.00", true],
+  ["not comparable", null, "—", "1.00", true],
+  ["no consensus", null, "—", null, true],
+] as const)("strict EVT quarter comparison: %s", async (_case, expected, surprise, estimate, usable) => {
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map(researchModule.panes!.map((entry) => [entry.id, entry])),
+    paneTemplates: new Map(researchModule.paneTemplates!.map((entry) => [entry.id, entry])),
+    destroy: () => {},
+  };
+  const resolved = await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["EVT", "DWSN"]), { command: "shot" });
+  const key = "earn:2026-02-13";
+  const shot = assessPaneScreenshot(resolved, {
+    config: context.config, paneId: resolved.instance.instanceId, widthCells: 80, heightCells: 24, widthPx: 720, heightPx: 480,
+    tickers: [], financials: [], intradayHistories: [], optionsChains: [], valuationSeries: [], statSeries: [], paneState: {},
+  }, {
+    visibleText: `DWSN Q4 FY2025 1.20 ${estimate ?? "no consensus"} ${surprise ?? ""}`,
+    rows: [{ tableIndex: 0, rowIndex: 0, key, selected: false, cells: [
+      { columnId: "period", columnLabel: "QUARTER", text: "Q4 FY2025" },
+      { columnId: "eps", columnLabel: "EPS", text: "1.20" },
+      { columnId: "estimate", columnLabel: "EST", text: estimate ?? "—", ...(estimate == null ? { mayBeBlank: true } : {}) },
+      ...(surprise == null ? [] : [{ columnId: "surprise", columnLabel: "SURPRISE", text: surprise, ...(expected == null ? { mayBeBlank: true as const } : {}) }]),
+    ] }],
+    semanticUi: [{ id: "comparisons", role: "earnings-quarter-comparisons", actions: [], metadata: { surprises: expected == null ? {} : { [key]: expected } } }],
+    truncated: false, truncationReasons: [], loadingStateDetected: false,
+    errorStateDetected: false, errorStateMarkers: [], emptyStateDetected: false, emptyStateMarkers: [],
+  }, "DWSN", "evt.png");
+  expect(shot.usable).toBe(usable);
+  expect(shot.semanticMismatch).toBe(!usable);
+});
+
+test("THEM explains a partial basket without treating its published return as missing", async () => {
+  const definition = themesHeadless;
+  const asOf = "2026-12-02T15:00:00Z";
+  const args = { rawArgument: "", argument: null, options: {}, symbols: [] };
+  for (const covered of [7, 8]) {
+    const aggregate = { value: 2, covered: 8, total: 8 };
+    const result = await definition.load(args, {
+      config: context.config, marketData: createTestDataProvider(), signal: new AbortController().signal,
+      apiClient: { getCloudThemes: async () => ({ asOf, snapshotId: "fixture", stale: false, themes: [{
+        id: "example", name: "Example", description: "Fixture", keywords: [], memberCount: 8, present: 8, stale: false,
+        returns: { ...Object.fromEntries(THEME_PERIODS.map((period) => [period, aggregate])), changePercent: { ...aggregate, covered } },
+        breadth: aggregate, best: null, worst: null,
+      }] }) } as Parameters<typeof definition.load>[1]["apiClient"],
+    });
+    const loaded = { definition, args, result };
+    expect(reportCoverage(loaded).complete).toBe(covered === 8);
+    const gap = reportGaps(loaded, deriveHeadlessFreshness(definition, result, Date.parse(asOf)));
+    if (covered === 7) expect(gap).toContain("7 of 8 members");
+    else expect(gap).toBeNull();
+  }
+});
+
+test("weekly positioning reports date observations by the report, never by its ingestion", async () => {
+  const asOf = "2026-11-24";
+  const publishedAt = "2026-11-30T20:30:00.000Z";
+  const observedAt = "2026-11-30T21:01:44.358Z";
+  const contract: CotContractPayload & { observedAt: string } = {
+    source: "CFTC", scope: "futures-only", reportFamily: "disaggregated", asOf, publishedAt, observedAt,
+    fetchedAt: observedAt, generatedAt: "2026-12-03T12:00:00Z", status: "available", gaps: [], classes: [],
+    contract: null, sourceUrl: null, openInterest: 200, positions: [], history: [{ reportDate: asOf, openInterest: 200, positions: [] }],
+  };
+  const result = await cotHeadless.load({ rawArgument: "ZC", argument: "ZC", options: { report: "disaggregated" }, symbols: [] }, {
+    config: context.config, marketData: createTestDataProvider(), signal: new AbortController().signal,
+    apiClient: { getCloudCotContract: async () => contract } as Parameters<typeof cotHeadless.load>[1]["apiClient"],
+  });
+  expect(deriveHeadlessFreshness(cotHeadless, result, Date.parse(contract.generatedAt))).toMatchObject({ asOf, publishedAt });
+});
 
 test("--section picks a report table, unless the function has a section option of its own", async () => {
   const board = await fn(["WEI", "--section", "Europe"]);
@@ -94,6 +357,41 @@ test("--limit and --tail pick the report's rows of a function with no such optio
     .rejects.toThrow("CRV does not support --limit");
 });
 
+test("a finished fn report keeps its styles and prints external values as text", async () => {
+  const sample = "Sample\u001b[35m name\u0084";
+  const curve: HeadlessPaneDefinition<"bundle"> = {
+    shape: "bundle", argument: { kind: "none" }, options: [],
+    load: () => ({ sections: [{ title: "Contracts", rows: [{ name: sample }] }, { title: "Terms", entries: [{ label: "Unit", value: sample }] }] }),
+  };
+  const printReport = async (format: CliGlobalOptions["format"]) => {
+    const cli = createTestCliContext({ config: context.config, dataProvider: createTestDataProvider(),
+      persistence: { close: () => {}, pluginState: { get: () => null } } }, { format });
+    cli.context.plugins = [{ id: "sample-cli", name: "Sample CLI", version: "0.0.0", panes: [pane("curve")],
+      paneTemplates: [template("SAMPLECLI", "curve", curve)] }];
+    await runPaneFunction(["SAMPLECLI"], cli.context);
+    const { result, options } = cli.printed[0]!;
+    return serializeCliResult(result, cli.context.cliOptions, options);
+  };
+  setCliColorEnabledOverride(true);
+  setCliPlainOverride(false);
+  try {
+    const text = await printReport("text");
+    expect(text).toContain("\u001b[1;33mContracts\u001b[0m");
+    expect(text).toContain("\u001b[1mName\u001b[0m");
+    expect(text).toMatch(/\u001b\[90mUnit *\u001b\[0m +Sample\[35m name/);
+    expect(text.match(/Sample\[35m name/g)).toHaveLength(2);
+    expect(text).not.toMatch(/\u001b\[35m|\u0084/);
+
+    const json = await printReport("json");
+    expect(JSON.parse(json).data.sections[0].rows[0].name).toBe(sample);
+    expect(await printReport("csv")).toContain(sample);
+    expect(await printReport("ndjson")).toContain(JSON.stringify(sample));
+  } finally {
+    setCliColorEnabledOverride(null);
+    setCliPlainOverride(null);
+  }
+});
+
 test("a pair option reads the words after its flag, and a refused option is named as it was typed", async () => {
   const args = ["MARS", "book", "--view", "stress", "--fx-shift", "TRY", "-20,", "EUR", "5", "--asset-shift", "BTC-USD", "-30"];
   const parsed = parsePaneFunctionArgsFor(registry, args);
@@ -110,7 +408,7 @@ test("a pair option reads the words after its flag, and a refused option is name
     .catch((error: Error) => error.message);
   expect(refused).toBe("WEI does not support --fx-shift. It has no options.");
   await expect(fn(["MARS", "book", "--fx-shfit", "TRY"])).rejects.toThrow(
-    "MARS does not support --fx-shfit. Supported options: --view, --since, --weights, --evidence, --equity-shift, --rate-shift, --vol-shift, --fx-shift, --asset-shift.",
+    "MARS does not support --fx-shfit. Did you mean --fx-shift? Supported options: --view, --since, --weights, --evidence, --equity-shift, --rate-shift, --vol-shift, --fx-shift, --asset-shift.",
   );
   await expect(resolvePaneFunction(registry, context, parsePaneFunctionArgsFor(registry, ["MARS", "--fx-shift", "USD", "10"]), { strictHeadlessOptions: true }))
     .rejects.toThrow("--fx-shift moves a currency against USD");
@@ -141,6 +439,30 @@ test("a rendered view that takes only its declared options refuses any other, an
   const inventories = await open(["FUT", "--tab", "inventories"]);
   expect(inventories.instance.settings).toEqual({ workspaceTab: "inventories" });
   expect(capabilityPluginState(inventories.capability, inventories.options)).toEqual({ "board-state": { "board:tab": "inventories" } });
+});
+
+test("fn refuses a flag a rendered view neither declares nor has a setting for, naming the option it is a slip from", async () => {
+  // OMON's shape: declared options, one with an alias, and a settings dialog.
+  const chain: PaneDef = { ...pane("chain"), reportOptions: [
+    { key: "expiration", aliases: ["expiry"], type: "string", description: "Expiry", settingKey: "expiration" },
+    { key: "strikes", aliases: ["delta"], type: "string", description: "Strikes" },
+  ], settings: () => ({ title: "Chain", fields: [{ key: "chainRefreshMinutes", label: "Refresh", type: "select", options: [] }] }) };
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map([["chain", chain]]),
+    paneTemplates: new Map([["chain-pane", { id: "chain-pane", paneId: "chain", label: "OMON", description: "OMON", shortcut: { prefix: "OMON", argPlaceholder: "ticker", argKind: "ticker" } }]]),
+    destroy: () => {},
+  };
+  const open = (args: string[]) => resolvePaneFunction(catalog, context, parsePaneFunctionArgs(args), { strictHeadlessOptions: true, strictRenderedOptions: true });
+  await expect(open(["OMON", "FXY", "--foo", "bar"])).rejects
+    .toThrow("OMON does not support --foo. Supported options: --expiration, --strikes. Pane state can be set with --state.<key> value.");
+  await expect(open(["OMON", "FXY", "--expirtion", "2026-12-18"])).rejects.toThrow("OMON does not support --expirtion. Did you mean --expiration?");
+  // The alias reads as the option; typed beside it, it is the same option given twice.
+  expect((await open(["OMON", "FXY", "--expiry", "2026-12-18"])).instance.settings).toMatchObject({ expiration: "2026-12-18" });
+  await expect(open(["OMON", "FXY", "--expiry", "2026-12-18", "--expiration", "2027-01-15"])).rejects.toThrow("--expiry is --expiration; give one of them.");
+  // Its own settings and raw pane state stay flags it takes; a capture still takes any pane setting.
+  expect((await open(["OMON", "FXY", "--chainRefreshMinutes", "5", "--state.view", "puts"])).instance.settings).toMatchObject({ chainRefreshMinutes: 5 });
+  expect((await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["OMON", "FXY", "--foo", "bar"]), { command: "shot" })).instance.settings)
+    .toMatchObject({ foo: "bar" });
 });
 
 test("a bar size under a minute points at GIP's 1-minute bars for the ticker asked about", async () => {
@@ -225,6 +547,23 @@ test("a bank figure typed as a function (NIM, one slip from NI) is pointed at th
     .toBe('Unknown function or pane "NIX". Did you mean NI (Topic News)?');
 });
 
+test("an app command's code (MCP, one slip from CMP) says where the app opens it and where its setup is, not CMP", async () => {
+  const compare: PaneTemplateDef = { ...template("CMP", "comparison", indices), label: "Comparison Chart" };
+  const withCompare: PaneFunctionCatalog = {
+    ...registry,
+    panes: new Map([...registry.panes, ["comparison", pane("comparison")]]),
+    paneTemplates: new Map([...registry.paneTemplates, ["comparison-pane", compare]]),
+  };
+  const error = await resolvePaneFunction(withCompare, context, parsePaneFunctionArgs(["mcp"]), { command: "shot" })
+    .then(() => null, (failure: unknown) => failure as UnknownPaneFunctionError);
+  expect(error?.message).toBe("MCP opens Connect an AI assistant (MCP) in the app; it is not a function the command line runs.");
+  expect(error?.details.split("\n")).toEqual(["Open it: run gloom and type MCP in the command bar (Ctrl+P).",
+    "Read its setup and the command for each client: gloom fn DOCS MCP"]);
+  expect(appCommandPointer("MCP")).toContain("gloom fn DOCS MCP");
+  expect((await resolvePaneFunction(withCompare, context, parsePaneFunctionArgs(["CPM", "NVDA"])).catch((failure: Error) => failure))?.message)
+    .toBe('Unknown function or pane "CPM". Did you mean CMP (Comparison Chart)?');
+});
+
 test("shot hands CDX, SOVR (or its alias WCDS) and IPO their argument as the params their pane opens on, never as a ticker", async () => {
   const templates = [...creditBoardsModule.paneTemplates ?? [], ...ipoCalendarPlugin.paneTemplates ?? []];
   const boards: PaneFunctionCatalog = {
@@ -260,6 +599,11 @@ test("the story pane opens on the story id typed, whole or short, never read as 
   // An id from another source is printed and matched whole.
   expect(shortStoryId("rss:abc123")).toBe("rss:abc123");
   expect(storyIdMatches("rss:abc123", "rss:abc")).toBe(false);
+  // Opened by id the pane is titled Story, not with the headline a list titles it with: `fn story 6067684e --plain`
+  // printed neither the headline nor where the story is published, which only the title bar and the footer held.
+  const story = { title: "Google Plans $17 Billion Investment in New Georgia Data Center", url: "https://example.com/google-georgia" };
+  expect(storyPageExtras(story, (await open(id)).title)).toEqual({ headline: true, link: "URL: https://example.com/google-georgia" });
+  expect(storyPageExtras({ ...story, url: " " }, ` ${story.title} `)).toEqual({ headline: false, link: null });
 });
 
 test("an implied-vol word that is no code (IVOL, OVOL, IV) names HIVG and OVDV and runs each on the argument", async () => {
@@ -354,6 +698,24 @@ test("a pane no template opens goes by its command-bar code, in the error that s
   }
 });
 
+test("a function with no report is pointed at the command that works, by fn and by its code typed as a command alike", async () => {
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map([["data-catalog", pane("data-catalog")]]),
+    paneTemplates: new Map([["data-catalog-pane", { id: "data-catalog-pane", paneId: "data-catalog", label: "Data Catalog", description: "Data Catalog",
+      shortcut: { prefix: "CAT", argPlaceholder: "query", argKind: "text" } }]]),
+    destroy: () => {},
+  };
+  // `cat pmi` names `gloom catalog pmi`, never a `gloom fn CAT` that only says to run it.
+  expect(findFunctionCode(catalog, "cat")!.noReport("CAT", "pmi")).toEqual({
+    command: "gloom catalog pmi",
+    message: "CAT is the in-app data catalog, so it has no report. Search it from the terminal with `gloom catalog pmi`.",
+  });
+  const resolved = await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["CAT", "pmi"]));
+  await expect(buildFunctionReport(resolved, context, "pmi")).rejects.toThrow("Search it from the terminal with `gloom catalog pmi`.");
+  // A function with a report runs under fn.
+  expect(findFunctionCode(registry, "WEI")!.noReport("WEI", "")).toBeNull();
+});
+
 test("CMP of one ticker says it needs two or more and how to ask, before any chart is built", async () => {
   const charts: PaneFunctionCatalog = {
     panes: new Map((chartComposerModule.panes ?? []).map((entry) => [entry.id, entry])),
@@ -411,13 +773,6 @@ test("every function the catalog lists with no argument refuses one, a rendered 
     }
     expect(await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["HALT", "DHI"])).catch((error: Error) => error.message))
       .toBe("HALT does not accept an argument. Run: gloom fn HALT");
-    // A rendered view that reads its argument with no shortcut declares it, so the catalog lists it and fn passes it on.
-    const feed = entries.find((entry) => entry.templateId === "twitter-feed-pane");
-    expect(feed?.argPlaceholder).toBe("query");
-    const feedQuery = await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["twitter-feed-pane", "nvda"]));
-    expect(feedQuery.instance.params?.query).toBe("nvda");
-    // An X query may be a ticker, and is read as one: only an id the pane opens (the story pane's) is not.
-    expect(feedQuery.instance.binding).toEqual({ kind: "fixed", symbol: "NVDA" });
     // A pane opened by its id stands for its templates, which take a ticker: it is not one of the catalog's functions.
     const byPaneId = await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["realized-vol", "DHI"]));
     expect(byPaneId.instance.binding).toEqual({ kind: "fixed", symbol: "DHI" });
@@ -452,4 +807,253 @@ test("only a template that opens on a list takes one as symbols: shot DVD KO JNJ
   expect((await resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["DVD", "KO"]), { command: "shot" })).createOptions?.symbols).toBeUndefined();
   const many = Array.from({ length: 26 }, (_, index) => `T${index}`).join(",");
   await expect(resolvePaneFunction(catalog, context, parsePaneFunctionArgs(["DVD", many]), { command: "shot" })).rejects.toThrow("DVD accepts at most 25 symbols.");
+});
+
+test("shot opens EE on its Reported view and ERN or EVTS on the board's Reported view, and fn takes the same flags", async () => {
+  const modules = [researchModule, earningsModule];
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map(modules.flatMap((module) => module.panes ?? []).map((entry) => [entry.id, entry])),
+    paneTemplates: new Map(modules.flatMap((module) => module.paneTemplates ?? []).map((entry) => [entry.id, entry])),
+    destroy: () => {},
+  };
+  const shot = (args: string[]) => resolvePaneFunction(catalog, context, parsePaneFunctionArgs(args), { command: "shot" });
+  expect((await shot(["EE", "AAPL", "--view", "reported"])).instance.settings).toMatchObject({ view: "reported" });
+  expect((await shot(["ERN", "--week", "this", "--kind", "reported"])).instance.settings).toMatchObject({ week: "this", kind: "reported" });
+  expect((await shot(["EVTS", "--kind", "upcoming"])).instance.settings).toMatchObject({ kind: "upcoming" });
+  // EE's --kind filters the rows and is no view; a view neither pane has is refused by name.
+  await expect(shot(["EE", "AAPL", "--view", "upcoming"])).rejects.toThrow('Invalid --view value "upcoming"');
+  await expect(shot(["ERN", "--kind", "estimates"])).rejects.toThrow('Invalid --kind value "estimates"');
+  // fn, which refuses a flag its report does not declare, takes both.
+  const report = (args: string[]) => resolvePaneFunction(catalog, context, parsePaneFunctionArgs(args), { strictHeadlessOptions: true });
+  expect((await report(["EE", "AAPL", "--view", "reported"])).options).toMatchObject({ view: "reported" });
+  expect((await report(["ERN", "--kind", "reported"])).options).toMatchObject({ kind: "reported" });
+});
+
+test("a moved ticker whose new symbol cannot be resolved is read by that symbol alone, never on the old symbol's listing", async () => {
+  // DINO has no quote here, so it resolves to no listing; HFC's listing must not ride along under it.
+  const context = { config: createDefaultConfig("/tmp/gloom-renamed-ticker-fixture"), dataProvider: createMovedSymbolsProvider() } as unknown as MarketContext;
+  const hfc = { key: "HFC", symbol: "HFC", request: { symbol: "HFC", exchange: "" } } as unknown as CliListing;
+  const args = { ...parsePaneFunctionArgs(["QQ", "HFC"]), listing: hfc };
+  const renamed = await withRenamedTickers(context, args, { headless: { argument: { kind: "ticker" } } } as never, false);
+  expect(renamed).toMatchObject({ arg: "DINO", listingNotes: ["HFC became DINO on 2022-03-15; showing DINO."] });
+  expect(renamed).not.toHaveProperty("listing");
+});
+
+test("HDS on an HKEX line no 13F filing reports answers with its CCASS custody, and --view ccass asks for it outright", async () => {
+  // `fn HDS 0017:HKEX` exited 1 on "No holders on record" while `fn CCASS 0017:HKEX` listed 27 Nov's custody.
+  const holding = (partId: string, name: string, bucket: HkCcassStockPayload["holdings"][number]["bucket"], shares: number, pct: number, deltaShares: number, deltaPct: number) => (
+    { partId, ccassId: partId, name, bucket, shares, pct, prevShares: shares - deltaShares, deltaShares, deltaPct, lastChanged: "2026-11-27" });
+  const payload = {
+    code: "0017", symbol: "0017.HK", stockName: "NEW WORLD DEVELOPMENT CO LTD", asOfDate: "2026-11-27", ccassPct: 64.89, totalHoldings: 3,
+    holdings: [
+      holding("C00010", "CITIBANK N.A.", "foreign_custodian", 201_700_000, 8.01, 12_240_000, 0.49),
+      holding("C00019", "THE HONGKONG AND SHANGHAI BANKING", "foreign_custodian", 406_160_000, 16.14, 5_520_000, 0.22),
+      holding("B01451", "GOLDMAN SACHS (ASIA) SECURITIES LTD", "foreign_broker", 108_670_000, 4.32, -931_000, -0.04),
+    ],
+  } as HkCcassStockPayload;
+  const custody = spyOn(apiClient, "getHkCcassStock").mockResolvedValue(payload);
+  try {
+    const dataProvider = createTestDataProvider({
+      getHolders: async () => { throw new Error("NO_DATA"); },
+      getQuote: async () => createTestQuote({ symbol: "0017", currency: "HKD", price: 1.835, exchangeName: "HKEX", listingExchangeName: "HKEX", instrumentType: "EQUITY" }),
+    });
+    const hk = { ...context, dataProvider } as MarketContext;
+    const catalog: PaneFunctionCatalog = { ...registry, panes: new Map([["holders", pane("holders")]]),
+      paneTemplates: new Map([["holders-pane", template("HDS", "holders", holdersHeadless)]]) };
+    const run = async (args: string[]) => buildFunctionReport(
+      await resolvePaneFunction(catalog, hk, parsePaneFunctionArgs(args), { strictHeadlessOptions: true, tableSection: true }), hk, args[1]!);
+    const report = await run(["HDS", "0017:HKEX"]);
+    expect(report.text).toContain("No SEC 13F filing reports 0017:HKEX. Its CCASS custody follows");
+    expect(report.tables.tables[0]!.rows.map((row) => row.slice(0, 4))).toEqual([
+      ["C00019", "THE HONGKONG AND SHANGHAI BANKING", "Custodian", 406_160_000],
+      ["C00010", "CITIBANK N.A.", "Custodian", 201_700_000],
+      ["B01451", "GOLDMAN SACHS (ASIA) SECURITIES LTD", "Global PB", 108_670_000],
+    ]);
+    expect(report.text).toMatch(/C00010 +CITIBANK N\.A\. +Custodian +201\.70M +8\.01% +\+12\.24M +\+0\.49% +27 Nov 2026/);
+    expect(report.unavailableSymbols ?? []).toEqual([]);
+    expect(custody).toHaveBeenCalledWith("0017", expect.objectContaining({ limit: 25 }));
+    const asked = await run(["HDS", "0017:HKEX", "--view", "ccass", "--limit", "1"]);
+    expect(asked.text).not.toContain("No SEC 13F filing");
+    expect(asked.tables.tables[0]!.rows.map((row) => row[0])).toEqual(["C00019"]);
+    await expect(run(["HDS", "AAPL", "--view", "ccass"])).rejects.toThrow("CCASS custody covers HKEX listings");
+  } finally {
+    custody.mockRestore();
+  }
+});
+
+test("FA quarterly CSV drops heading-only section rows while text keeps them, and TUI Buzz states indices are not covered by CN", async () => {
+  const statements = [
+    { date: "2026-09-30", period: "Q3", currency: "EUR", totalRevenue: 75.28e9, grossProfit: 10.2e9, operatingIncome: -5.86e9, netIncome: -4.41e9, eps: -8.8, dilutedShares: 501_295_263 },
+    { date: "2026-06-30", period: "Q2", currency: "EUR", totalRevenue: 80.60e9, grossProfit: 12.1e9, operatingIncome: 2.95e9, netIncome: 1.34e9, eps: 2.6, dilutedShares: 501_295_263 },
+  ];
+  const dataProvider = createTestDataProvider({
+    getTickerFinancials: async () => ({
+      symbol: "VOW3", exchange: "XETRA",
+      quote: createTestQuote({ symbol: "VOW3", currency: "EUR", exchangeName: "XETRA", listingExchangeName: "XETRA" }),
+      quarterlyStatements: statements, annualStatements: [], priceHistory: [],
+      fundamentals: { financialCurrency: "EUR" },
+    }),
+  });
+  const catalog: PaneFunctionCatalog = {
+    panes: new Map((tickerDetailModule.panes ?? []).map((entry) => [entry.id, entry])),
+    paneTemplates: new Map((tickerDetailModule.paneTemplates ?? []).map((entry) => [entry.id, entry])),
+    destroy: () => {},
+  };
+  const ctx = { ...context, dataProvider, store: { loadTicker: async () => null } } as unknown as MarketContext;
+  const resolved = await resolvePaneFunction(catalog, ctx, parsePaneFunctionArgs(["FA", "VOW3:XETRA", "--period", "quarterly"]), { strictHeadlessOptions: true, tableSection: true });
+  const report = await buildFunctionReport(resolved, ctx, "VOW3:XETRA");
+  expect(report.text).toContain("Margins");
+  expect(report.text).toContain("Per Share");
+  const exportedLines = report.tables.tables[0]!.rows.map((row) => row[0]);
+  expect(exportedLines).not.toContain("Margins");
+  expect(exportedLines).not.toContain("Per Share");
+  expect(exportedLines).toContain("Gross Margin (%)");
+  expect(exportedLines).toContain("Avg Diluted Shares (mn)");
+
+  // Index Buzz empty state displays plain ^GDAXI and states not covered by CN.
+  const daxCopy = tickerNewsEmptyCopy(
+    { metadata: { ticker: "^GDAXI:XETRA", exchange: "XETRA", assetCategory: "INDEX" } as never },
+    "", 0, 0,
+  );
+  expect(daxCopy).toEqual({ title: "No news for ^GDAXI", hint: "^GDAXI is not covered by CN." });
+  const stockCopy = tickerNewsEmptyCopy(
+    { metadata: { ticker: "VOW3:XETRA", exchange: "XETRA", assetCategory: "EQUITY" } as never },
+    "", 0, 0,
+  );
+  expect(stockCopy).toEqual({ title: "No news for VOW3:XETRA", hint: "Stories appear as sources publish them." });
+});
+
+test("WIRP surfaces mixed estimate dates in headline range, notes, freshness, and meeting table priority", async () => {
+  const payload = {
+    asOf: "2026-12-03",
+    fetchedAt: "2026-12-05T01:06:31.505Z",
+    stale: false,
+    status: "available" as const,
+    probabilityAssumption: "Conditional two-outcome",
+    current: {
+      effr: { value: 3.89, asOf: "2026-12-03", percentile: 98, samples: 251, source: "policy", stale: false },
+      targetLower: { value: 3.75, asOf: "2026-12-04", percentile: 88, samples: 366, source: "policy", stale: false },
+      targetUpper: { value: 4.0, asOf: "2026-12-04", percentile: 88, samples: 366, source: "policy", stale: false },
+    },
+    meetings: [
+      { date: "2026-12-09", impliedRate: 4.14, targetMidpoint: 4.125, changeBps: 25, percentile: 95, samples: 251, asOf: "2026-12-03", probabilities: [], method: "ff", reason: null },
+      { date: "2027-01-27", impliedRate: 4.14, targetMidpoint: 4.125, changeBps: 25, percentile: 95, samples: 251, asOf: "2026-12-04T22:00:00.000Z", probabilities: [], method: "ff", reason: null },
+    ],
+    fedFunds: [
+      { symbol: "ZQZ26", month: "2026-12", price: 95.86, impliedRate: 4.14, percentile: 95, samples: 251, asOf: "2026-12-04T22:00:00.000Z", status: "available" as const, stale: false },
+    ],
+    sofr: [],
+    slope: { valueBps: 0, percentile: 50, asOf: "2026-12-04" },
+    dotPlot: { asOf: "2026-09-16", points: [] },
+    schedule: { source: "fomc", meetings: ["2026-12-09", "2027-01-27"] },
+    ghosts: [],
+    gaps: [],
+  };
+
+  expect(ratePathDateRange(payload)).toEqual({
+    newest: "2026-12-04T22:00:00.000Z",
+    oldest: "2026-12-03",
+    mixed: true,
+  });
+  expect(ratePathMixedDatesNotice(payload)).toContain("09 Dec 2026");
+  expect(ratePathMixedDatesNotice(payload)).toContain("03 Dec 2026");
+  expect(ratePathMixedDatesNotice(payload)).toContain("rest as of 04 Dec 2026 22:00");
+
+  // When a contract also lags (Dec 2 contract, Dec 3 next meeting, Dec 4 later meetings),
+  // report the full date range rather than misdating the Dec 2 contract as Dec 4.
+  const laggingContractNotice = ratePathMixedDatesNotice({
+    ...payload,
+    fedFunds: [
+      { symbol: "ZQF27", month: "2027-01", price: 95.86, impliedRate: 4.14, percentile: 95, samples: 251, asOf: "2026-12-02", status: "available" as const, stale: false },
+      ...payload.fedFunds,
+    ],
+  });
+  expect(laggingContractNotice).toBe("Mixed estimate dates: estimates span 02 Dec 2026 to 04 Dec 2026 22:00.");
+  expect(laggingContractNotice).not.toContain("rest as of");
+
+  // When remaining same-day observations disagree at displayed timestamp precision (18:00 vs 22:00),
+  // report the range instead of attributing the 18:00 observation to 22:00.
+  const mixedSameDayTimesNotice = ratePathMixedDatesNotice({
+    ...payload,
+    meetings: [
+      payload.meetings[0]!,
+      { ...payload.meetings[1]!, asOf: "2026-12-04T18:00:00.000Z" },
+      { ...payload.meetings[1]!, date: "2027-03-17", asOf: "2026-12-04T22:00:00.000Z" },
+    ],
+  });
+  expect(mixedSameDayTimesNotice).toBe("Mixed estimate dates: estimates span 03 Dec 2026 to 04 Dec 2026 22:00.");
+  expect(mixedSameDayTimesNotice).not.toContain("rest as of");
+
+  const loaded = await ratePathHeadless.load(
+    { argument: "", options: {} },
+    {
+      refresh: true,
+      apiClient: { getCloudRatePath: async () => payload } as never,
+    } as never,
+  );
+  expect(loaded.notes?.some((note) => note.includes("03 Dec 2026"))).toBe(true);
+  expect(loaded.freshness?.observations?.some((obs) => obs.asOf === "2026-12-03")).toBe(true);
+  const meetingsSection = loaded.sections.find((section) => section.title === "FOMC meetings");
+  const asOfCol = meetingsSection?.columns.find((col) => col.key === "asOf");
+  expect(asOfCol?.stackPriority).toBe(1);
+  expect(asOfCol?.stackRows).toBeUndefined();
+});
+
+test("strict screenshot assessment recognises chart-composer projectedPointCount and still flags empty charts", () => {
+  expect(chartNodePlottedCount({
+    role: "chart-data",
+    label: "Chart",
+    metadata: { kind: "chart-composer", ready: true, projectedPointCount: 261 },
+  } as never)).toBe(261);
+  expect(chartNodePlottedCount({
+    role: "chart-data",
+    label: "Chart",
+    metadata: { kind: "chart-composer", ready: true, projectedPointCount: 0 },
+  } as never)).toBe(0);
+  expect(chartNodePlottedCount({
+    role: "chart-data",
+    label: "Chart",
+    metadata: { baseSeries: [{ pointCount: 120 }] },
+  } as never)).toBe(120);
+
+  const resolved = {
+    token: "DES",
+    pane: { id: "new-ticker-detail-pane", name: "Ticker Detail" },
+    template: { id: "new-ticker-detail-pane", paneId: "new-ticker-detail-pane", label: "Ticker Detail" },
+    capability: { id: "new-ticker-detail-pane", screenshotReadiness: "live-dom" },
+    options: { tab: "chart" },
+  } as never;
+  const payload = { financials: [], options: { tab: "chart" } } as never;
+  const baseRender = {
+    rows: [],
+    visibleKeyValues: [],
+    visibleText: "TLT:TSXV 5Y",
+    loadingStateDetected: false,
+    errorStateDetected: false,
+    emptyStateDetected: false,
+    accessGate: null,
+    partnerLock: null,
+    surfaces: [],
+  };
+  const populated = assessPaneScreenshot(
+    resolved,
+    payload,
+    { ...baseRender, semanticUi: [{ role: "chart-data", label: "Chart", metadata: { kind: "chart-composer", ready: true, projectedPointCount: 261 } }] } as never,
+    "TLT:TSXV",
+    "/tmp/out.png",
+  );
+  expect(populated.rowCount).toBe(261);
+  expect(populated.empty).toBe(false);
+  expect(populated.usable).toBe(true);
+
+  const empty = assessPaneScreenshot(
+    resolved,
+    payload,
+    { ...baseRender, semanticUi: [{ role: "chart-data", label: "Chart", metadata: { kind: "chart-composer", ready: true, projectedPointCount: 0 } }] } as never,
+    "TLT:TSXV",
+    "/tmp/out.png",
+  );
+  expect(empty.rowCount).toBe(0);
+  expect(empty.empty).toBe(true);
+  expect(empty.usable).toBe(false);
 });

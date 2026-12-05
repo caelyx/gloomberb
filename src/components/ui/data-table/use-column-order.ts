@@ -17,11 +17,11 @@ import {
   sameIds,
 } from "./column-order";
 import type { DataTableColumn, DataTableColumnReorder } from "./types";
+import { unfittedTableColumns } from "../table-layout";
 
 /**
- * A pane's column list to write, or undefined where it is the pane's own default
- * list, so the pane's setting goes and columns later added to its defaults still
- * reach it.
+ * A pane's column list to write, or undefined where it is the pane's own default list, so the pane's
+ * setting goes and columns later added to its defaults still reach it.
  */
 function listOrDefault(order: string[], defaultOrder: readonly string[] | undefined): string[] | undefined {
   return defaultOrder && sameIds(order, defaultOrder) ? undefined : order;
@@ -33,6 +33,12 @@ const ID_SEPARATOR = "\u0000";
 export interface DataTableColumnOrder<C extends DataTableColumn> {
   /** The columns in the order the reader left them. */
   columns: C[];
+  unfittedColumns: readonly C[];
+  /**
+   * Another list of the table's columns (what a pane exports, drawn or not) in the order the reader left
+   * the table's: the columns they share keep that order, and one the table does not draw stays after the one it follows in the list.
+   */
+  order: (columns: readonly C[]) => C[];
   /** Moves a column to an index of `columns`; absent where the order is fixed. */
   onColumnMove?: (columnId: string, toIndex: number) => void;
   anchoredColumns: number;
@@ -41,14 +47,7 @@ export interface DataTableColumnOrder<C extends DataTableColumn> {
   reset: () => void;
 }
 
-/**
- * A table's columns in the order its pane remembers, the move a header drag
- * makes, and Reset Columns. The order is kept in the pane's settings, so it is
- * saved and synced with the layout, per pane; a pane whose settings already
- * order its columns passes them as `control` and the drag rewrites those
- * instead. With `menu`, Reset Columns goes in the pane menu while the order
- * is the reader's own; `DataTableView` lists it with the table's sort instead.
- */
+/** A table's columns in the order its pane remembers, the move a header drag makes, and Reset Columns. */
 export function useDataTableColumnOrder<C extends DataTableColumn>(
   columns: readonly C[],
   reorder: false | DataTableColumnReorder | undefined,
@@ -60,9 +59,14 @@ export function useDataTableColumnOrder<C extends DataTableColumn>(
   const anchored = Math.min(columns.length, options?.anchored ?? rowAnchorColumnCount(columns));
   // Kept under the column that names the row, so a mark before it that comes and goes with the width keeps the order.
   const key = options?.key ?? columns[anchored - 1]?.id ?? columns[0]?.id ?? "";
-  const enabled = options !== null && (control !== undefined || paneId !== null) && columns.length - anchored >= 2;
+  const canRemember = options !== null && (control !== undefined || paneId !== null);
+  const enabled = canRemember && columns.length - anchored >= 2;
+  const unfitted = unfittedTableColumns(columns);
+  const anchoredOption = options?.anchored;
+  const unfittedAnchored = Math.min(unfitted.length, anchoredOption ?? rowAnchorColumnCount(unfitted));
+  const remembersUnfitted = canRemember && unfitted.length - unfittedAnchored >= 2;
   const savedText = useAppSelector((state) => {
-    if (!enabled || control || !paneId) return null;
+    if ((!enabled && !remembersUnfitted) || control || !paneId) return null;
     const ids = readColumnOrders(findPaneInstance(state.config.layout, paneId)?.settings?.[COLUMN_ORDER_SETTING])[key];
     return ids ? ids.join(ID_SEPARATOR) : null;
   });
@@ -75,6 +79,12 @@ export function useDataTableColumnOrder<C extends DataTableColumn>(
     () => enabled ? orderColumns(columns, saved, anchored) : columns,
     [anchored, columns, enabled, saved],
   );
+  const unfittedColumns = useMemo(() => unfitted === columns ? ordered
+    : remembersUnfitted ? orderColumns(unfitted, saved, unfittedAnchored) : unfitted,
+  [columns, ordered, remembersUnfitted, saved, unfitted, unfittedAnchored]);
+  const order = useCallback((others: readonly C[]): C[] => (enabled
+    ? [...orderColumns(others, saved, Math.min(others.length, anchoredOption ?? rowAnchorColumnCount(others)))]
+    : [...others]), [anchoredOption, enabled, saved]);
   const updateSetting = useOptionalPaneSettingUpdater(paneId, COLUMN_ORDER_SETTING);
   const latest = useRef({ columns, ordered, control, key, anchored });
   latest.current = { columns, ordered, control, key, anchored };
@@ -127,6 +137,8 @@ export function useDataTableColumnOrder<C extends DataTableColumn>(
 
   return {
     columns: ordered as C[],
+    unfittedColumns,
+    order,
     onColumnMove: enabled ? onColumnMove : undefined,
     anchoredColumns: anchored,
     customized,

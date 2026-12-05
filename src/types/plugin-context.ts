@@ -6,7 +6,7 @@ import type { SeriesDefinition } from "../series/types";
 import type { SyncContributor, SyncTransport } from "../sync/types";
 import type { PluginLogger } from "../utils/debug-log";
 import type { BrokerAdapter } from "./broker";
-import type { BrokerInstanceConfig } from "./config";
+import type { BrokerExcludedAccount, BrokerInstanceConfig } from "./config";
 import type { DataProvider } from "./data-provider";
 import type { TickerFinancials } from "./financials";
 import type { BrokerContractRef, TickerListingRef } from "./instrument";
@@ -35,6 +35,8 @@ export interface BrokerInstanceUpdateOptions {
   replaceConfig?: boolean;
   /** Keep this connection's data on this device, out of Gloom Cloud sync (`BrokerInstanceConfig.localOnly`). */
   localOnly?: boolean;
+  /** The accounts to leave out of Gloom (`BrokerInstanceConfig.excludedAccounts`); an empty list takes every account back. */
+  excludedAccounts?: BrokerExcludedAccount[];
 }
 
 export interface BrokerInstanceCreateOptions {
@@ -58,6 +60,17 @@ export interface PinTickerOptions {
    * it yet: Enter on a list row with no research pane of its own.
    */
   reusePaneId?: string;
+  /**
+   * The venue of the listing the caller shows under `symbol` (a list row's, a holding's, a badge's:
+   * `ticker.metadata.exchange`).
+   */
+  exchange?: string;
+}
+
+export interface NavigateTickerOptions {
+  sourcePaneId?: string | null;
+  /** The venue of the listing the caller shows under the symbol, as `PinTickerOptions.exchange`. */
+  exchange?: string;
 }
 
 export interface GloomPluginContext {
@@ -73,11 +86,7 @@ export interface GloomPluginContext {
   registerShortcut(shortcut: KeyboardShortcut): void;
   registerTickerAction(action: TickerAction): void;
   registerContextMenuProvider(provider: ContextMenuProviderDef): void;
-  /**
-   * Adds a series to the data catalog and the chart composer, at any time
-   * after setup starts (after loading a list, say). Throws when the definition
-   * is invalid or its id is taken; the returned function removes it again.
-   */
+  /** Adds a series to the data catalog and the chart composer, at any time after setup starts (after loading a list, say). */
   registerSeries(series: SeriesDefinition): () => void;
   registerSyncContributor(contributor: SyncContributor): () => void;
   registerSyncTransport(transport: SyncTransport): () => void;
@@ -103,12 +112,8 @@ export interface GloomPluginContext {
   readonly paneSettings: PluginPaneSettingsState;
   readonly teamState: PluginTeamState;
   /**
-   * Where the plugin runs: `app` in the terminal or desktop app, `command`
-   * while one CLI command (`gloom doctor`, `gloom fn`) loads the plugins and
-   * exits. A command keeps nothing running and shows no notification, so a
-   * plugin starts no pollers, streams or timers there: an alert one fired
-   * would reach no one, and the command could not save that it went off.
-   * Absent means `app`.
+   * Where the plugin runs: `app` in the terminal or desktop app, `command` while one CLI command (`gloom
+   * doctor`, `gloom fn`) loads the plugins and exits.
    */
   readonly runtime?: "app" | "command";
 
@@ -127,7 +132,7 @@ export interface GloomPluginContext {
   hidePane(paneId: string): void;
   focusPane(paneId: string): void;
   pinTicker(symbol: string, options?: PinTickerOptions): void;
-  navigateTicker(symbol: string, options?: { sourcePaneId?: string | null }): void;
+  navigateTicker(symbol: string, options?: NavigateTickerOptions): void;
   openPaneSettings(paneId?: string): void;
   /** Shares a pane instance (the focused pane when omitted): copies a live link to it. */
   sharePane(paneId?: string): void;

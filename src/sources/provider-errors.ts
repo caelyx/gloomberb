@@ -2,6 +2,7 @@ import { DataServiceUnreachableError, isNetworkFailure } from "../utils/network-
 import { OperationTimeoutError } from "../utils/async-deadline";
 import { ApiRequestError, isTransientFailure, wasAskedTwice } from "../api-client/errors";
 import type { PriceHistoryResult } from "../types/price-history";
+import { errorMessage } from "../utils/errors";
 
 // Registered, so a miss raised by another copy of this module (a plugin that
 // resolved `gloomberb/market-data` from the source tree) is still recognized.
@@ -16,11 +17,10 @@ const LINE_BREAKS = /[\r\n\t\v\f\u0085\u2028\u2029]+/g;
 const CONTROL_CHARACTERS = /[\p{Cc}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 /**
- * A reason a data service wrote for an empty answer, made safe to show: one
- * line, no control characters, at most 200 characters. Anything that is not a
- * non-empty string has no reason.
+ * A reason a data service wrote for an empty answer, made safe to show: one line, no control
+ * characters, at most 200 characters.
  */
-export function cleanProviderReason(value: unknown): string | undefined {
+function cleanProviderReason(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const line = value.replace(ANSI_SEQUENCE, "").replace(LINE_BREAKS, " ").replace(CONTROL_CHARACTERS, "").replace(/\s+/g, " ").trim();
   if (!line) return undefined;
@@ -95,6 +95,12 @@ export function providerMissReason(error: unknown): string | undefined {
   return isProviderMiss(error) ? error.reason : undefined;
 }
 
+export const PERPETUAL_HISTORY_LOCKED = "Full history requires Gloom Pro.";
+
+export function isPriceHistoryLocked(error: unknown): boolean {
+  return error instanceof Error && (error.message === PERPETUAL_HISTORY_LOCKED || providerMissReason(error) === PERPETUAL_HISTORY_LOCKED);
+}
+
 /** Collects the latest reason across the providers of one request. */
 export interface ProviderMissNote {
   reason?: string;
@@ -163,16 +169,7 @@ class NoProviderError extends Error {
   }
 }
 
-/**
- * The router's final error when no provider answered. A reason a provider gave
- * replaces the generic wording, and so does the service's answer that no
- * listing exists for `symbol` ("Not a ticker"), a request that never reached
- * the data service, and a listing read the data service failed to answer twice
- * (`wasAskedTwice`, `serviceDidNotAnswerMessage`), each of which says that
- * rather than that no source has the symbol; any other failure, a 5xx on a read
- * that is not asked again among them, keeps the generic message. A timeout
- * on a working connection is kept in its own words as well.
- */
+/** The router's final error when no provider answered. */
 export function noProviderError(message: string, note: ProviderMissNote | undefined, symbol?: string): Error {
   if (note?.reason) return createProviderMiss(note.reason, note.reason);
   if (note?.notFound === true && symbol) return createProviderMiss(notATickerMessage(symbol), undefined, { notFound: true });
@@ -216,12 +213,21 @@ export function isTransientSourceFailure(error: unknown): boolean {
 }
 
 /**
- * The router's bare "No history provider available": no source failed, none
- * gave a reason or said the symbol is unknown, and none served bars it could
- * use (a source's bars that stop short of the latest session are not used).
+ * The router's bare "No history provider available": no source failed, none gave a reason or said the
+ * symbol is unknown, and none served bars it could use (a source's bars that stop short of the latest session are not used).
  */
 export function isUnservedWithoutReason(error: unknown): boolean {
   return error instanceof NoProviderError && error.failure === undefined;
+}
+
+const UNSERVED_HISTORY = /^No (?:resolution-aware )?history provider available for /;
+
+/**
+ * The router's answer that every history source it asked holds no bars of a listing at the size asked,
+ * none failing or giving a reason: a source that failed makes it say "No source could load history", and one that gave a reason says that.
+ */
+export function isUnservedHistory(error: unknown): boolean {
+  return error instanceof Error && UNSERVED_HISTORY.test(error.message);
 }
 
 /**
@@ -236,10 +242,8 @@ export function isNoSourceAnswer(error: unknown): boolean {
 }
 
 /**
- * A source that answered it has nothing for a listing it knows: a miss that
- * does not say the symbol is unknown, or one that crossed the desktop or
- * screenshot bridge, which carries only its message, the service's bare
- * NO_DATA. A source that failed, and a symbol no source knows, are not.
+ * A source that answered it has nothing for a listing it knows: a miss that does not say the symbol is
+ * unknown, or one that crossed the desktop or screenshot bridge, which carries only its message, the service's bare NO_DATA.
  */
 export function isNoDataAnswer(error: unknown): boolean {
   if (error instanceof Error && error.message.trim() === "NO_DATA") return true;
@@ -249,7 +253,7 @@ export function isNoDataAnswer(error: unknown): boolean {
 
 export function shouldLogProviderError(error: unknown): boolean {
   if (isProviderMiss(error)) return false;
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   return !EXPECTED_PROVIDER_MISS.test(message);
 }
 
@@ -275,7 +279,7 @@ function rateLimitRefusal(error: unknown, depth = 0): ApiRequestError | null {
 export function isRateLimited(error: unknown): boolean {
   if (error == null) return false;
   if (rateLimitRefusal(error)) return true;
-  const message = (error instanceof Error ? error.message : String(error)).trim();
+  const message = (errorMessage(error)).trim();
   return message.startsWith(rateLimitedMessage().split(".")[0]!);
 }
 
@@ -299,6 +303,6 @@ export function rateLimitedError(error: unknown, symbol: string): unknown {
 export function isTransientServiceFailure(error: unknown): boolean {
   if (error == null || isRateLimited(error)) return false;
   if (isNetworkFailure(error) || isProviderBusy(error)) return true;
-  const message = (error instanceof Error ? error.message : String(error)).trim();
+  const message = (errorMessage(error)).trim();
   return message.startsWith(serviceDidNotAnswerMessage().split(".")[0]!);
 }

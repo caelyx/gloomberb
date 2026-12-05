@@ -1,10 +1,12 @@
 import { MISSING_VALUE } from "../utils/format";
+import { withoutControlCharacters } from "../utils/untrusted-text";
 import type { CliGlobalOptions } from "./options";
 import {
   cliPlainEnabled,
   cliStyles,
   cliText,
   cliTerminalWidth,
+  renderCliText,
   renderForFile,
   renderStats,
   renderTable,
@@ -44,10 +46,12 @@ import {
   exportRetrievalCell,
   exportSource,
   exportSourceLines,
+  rowsDatedApart,
+  withRowsDatedApart,
   type ExportIdentity,
   type ExportSource,
 } from "./export-source";
-import { windowRows, type RowWindow, type RowWindowOptions } from "./row-window";
+import { rowWindowCutNote, windowRows, type RowWindow, type RowWindowOptions } from "./row-window";
 
 export interface CliResult<T = unknown> {
   data: T;
@@ -55,23 +59,17 @@ export interface CliResult<T = unknown> {
   warnings?: string[];
   /**
    * Source, as-of and status of market data, as every `fn` report states them
-   * (docs/usage.md#how-current-a-report-is): the last line of the text output
-   * and `metadata.freshness` in JSON. Exports cite it too (`exportSource`):
-   * CSV ends with it as `#` lines, or `tables` footer does, and JSON carries
-   * it as `source`. NDJSON stays rows only. CSV and NDJSON rows end with the
-   * fixed columns of `EXPORT_IDENTITY_COLUMNS`, its source and as-of among them.
+   * (docs/usage.md#how-current-a-report-is): the last line of the text output and `metadata.freshness` in JSON.
    */
   freshness?: ReportFreshness;
   /**
-   * What exports cite (CSV's closing `#` lines, JSON's `source`) when the text
-   * does not end with `freshness`: an `fn` report states its own, and
-   * `fear-greed` prints its row alone.
+   * What exports cite (CSV's closing `#` lines, JSON's `source`) when the text does not end with
+   * `freshness`: an `fn` report states its own, and `fear-greed` prints its row alone.
    */
   exportFreshness?: ReportFreshness;
   /**
-   * Why a result that still prints counts as a failure (a report with no
-   * data): the command exits 1, and JSON says `ok: false` with this as
-   * `error` beside the data, so the envelope and the exit status agree.
+   * Why a result that still prints counts as a failure (a report with no data): the command exits 1, and
+   * JSON says `ok: false` with this as `error` beside the data, so the envelope and the exit status agree.
    */
   failure?: CliErrorObject;
 }
@@ -94,14 +92,13 @@ export interface CliResultColumn<Row = Record<string, unknown>> extends CliTable
 
 export interface CliResultRenderOptions<T = unknown, Row = Record<string, unknown>> {
   text?: (data: T) => string;
+  /** Finished CLI text, with data already cleaned before it was styled. */
+  renderedText?: string;
   columns?: CliResultColumn<Row>[];
   /** Columns for text mode only. CSV and the JSON envelope keep `columns`, or the data keys without them. */
   textColumns?: CliResultColumn<Row>[];
   rows?: (data: T) => Row[];
-  /**
-   * How text mode lays rows out. "record" prints each row as aligned label/value lines, which
-   * suits a single result. Defaults to "record" when data is one object and "table" otherwise.
-   */
+  /** How text mode lays rows out. */
   layout?: "table" | "record";
   /** Text-mode message when there are no rows. */
   empty?: string;
@@ -135,36 +132,31 @@ export interface CliResultRenderOptions<T = unknown, Row = Record<string, unknow
    */
   tables?: CliReportTables;
   /**
-   * What the rows are of, for the fixed columns (`EXPORT_IDENTITY_COLUMNS`)
-   * CSV and NDJSON end every row with when the result cites a source: one
-   * identity for every row, or each row's own. Without it a row's own
-   * `symbol` and `currency` fields say it, as far as they go.
+   * What the rows are of, for the fixed columns (`EXPORT_IDENTITY_COLUMNS`) CSV and NDJSON end every row
+   * with when the result cites a source: one identity for every row, or each row's own.
    */
   exportIdentity?: ExportIdentity | ((row: Row) => ExportIdentity);
+  /**
+   * What a row's own `as_of` is the as-of of when the rows are dated apart and it is not the row itself:
+   * `history` of several symbols dates each bar by its symbol's bars (`"symbol"`), so no bar reads as dated by its own day.
+   */
+  exportAsOfOf?: string;
   /** What CSV says after the source lines as `# note:` lines: what the rows do not show, such as where a series begins. */
   exportNotes?: readonly string[];
+  csvTrailingColumns?: readonly string[];
   /**
-   * The rows are statistics dated by a period and a release (`econ`, `fred`):
-   * CSV and NDJSON rows also end with `period`, `released` and `retrieved`
-   * (`EXPORT_DATING_COLUMNS`) after the identity columns, from the `period`
-   * and `released` of each row's `exportIdentity`, and `as_of` is the release.
-   * A column the rows already have by name keeps its own values. Needs a
-   * cited source, as the fixed columns do.
+   * The rows are statistics dated by a period and a release (`econ`, `fred`): CSV and NDJSON rows also
+   * end with `period`, `released` and `retrieved` (`EXPORT_DATING_COLUMNS`) after the identity columns, from the `period` and `released` of each row's `exportIdentity`, and `as_of` is the release.
    */
   exportDated?: boolean;
   /**
-   * Why a row's figures are empty (`Not a ticker: ZZZZQQ.`, `Chg%: no previous
-   * close`), for the `status` column CSV writes after the row's own columns and
-   * the `status` field of an NDJSON row; empty for a whole row. The column is
-   * there whenever this is, with rows or without, so the header never depends
-   * on what loaded. A figure that is no number (NaN) is written empty and,
-   * without a reason here, named as `<header>: not available`.
+   * Why a row's figures are empty (`Not a ticker: ZZZZQQ.`, `Chg%: no previous close`), for the `status`
+   * column CSV writes after the row's own columns and the `status` field of an NDJSON row; empty for a whole row.
    */
   exportStatus?: (row: Row) => string | null | undefined;
   /**
-   * Row fields a report gained after its columns were set: CSV writes them
-   * last, after `retrieved_at`, and NDJSON ends each row with them, so no
-   * column an earlier export had moves.
+   * Row fields a report gained after its columns were set: CSV writes them last, after `retrieved_at`,
+   * and NDJSON ends each row with them, so no column an earlier export had moves.
    */
   exportAppendedKeys?: readonly string[];
 }
@@ -284,7 +276,7 @@ function formatTextValue(
   if (typeof value === "number") return isTimeValue(key, value) ? formatUtcTime(value) : formatTextNumber(value);
   if (typeof value === "string") {
     // A date and time without a zone stays as the source wrote it: its zone is unknown.
-    return isZonedIsoDateTime(value) ? formatUtcTime(value) : value;
+    return isZonedIsoDateTime(value) ? formatUtcTime(value) : withoutControlCharacters(value);
   }
   if (Array.isArray(value)) {
     if (value.length === 0) return context === "record" ? cliStyles.muted("none") : "";
@@ -570,9 +562,11 @@ export function serializeCliResult<T, Row extends Record<string, unknown> = Reco
     };
     return JSON.stringify(envelope, exportJsonValue, 2);
   }
-  const body = serializeCliRows(rest, options, renderOptions, cited);
-  if (options.format !== "text" || !freshness) return body;
-  return body ? `${body}\n\n${cliFreshnessFooter(freshness)}` : cliFreshnessFooter(freshness);
+  if (options.format !== "text") return serializeCliRows(rest, options, renderOptions, cited);
+  const body = renderCliText(renderOptions.renderedText ?? (() => serializeCliRows(rest, options, renderOptions, cited)));
+  if (!freshness) return body;
+  const footer = renderCliText(() => cliFreshnessFooter(freshness));
+  return body ? `${body}\n\n${footer}` : footer;
 }
 
 function serializeCliRows<T, Row extends Record<string, unknown>>(
@@ -625,7 +619,10 @@ function serializeCliRows<T, Row extends Record<string, unknown>>(
       exportRetrievalCell(cited),
       appended,
     );
-    return withCsvFooter(csv, [...exportSourceLines(cited), ...cutNote, ...(renderOptions.exportNotes ?? []).map((note) => `note: ${note}`)]);
+    // Rows dated apart: the observation date is the newest row's, not each row's.
+    const datedApart = rowsDatedApart(rows.map((row) => exportIdentityCells(cited, rowIdentity(row as Row, renderOptions.exportIdentity))[4]));
+    const sourceLines = datedApart ? withRowsDatedApart(exportSourceLines(cited), cited, renderOptions.exportAsOfOf) : exportSourceLines(cited);
+    return withCsvFooter(csv, [...sourceLines, ...cutNote, ...(renderOptions.exportNotes ?? []).map((note) => `note: ${note}`)]);
   }
   if (renderOptions.text) {
     return cliText(renderOptions.text(result.data));
@@ -637,7 +634,11 @@ function serializeCliRows<T, Row extends Record<string, unknown>>(
     return withHeading(summary || cliStyles.muted(wrapToTerminal(renderOptions.empty ?? "No results.")));
   }
   const table = renderTextRows(rows as Row[], result.data, renderOptions);
-  const notes = [window.note, renderOptions.footnote].filter((note): note is string => !!note);
+  // A cut `--limit` or `--tail` asked for says of how many rows, as every list says it; a command's own cap says what it does.
+  const cut = options.limit != null || options.tail != null
+    ? rowWindowCutNote(rowWindowOptions(options, renderOptions), { ...window, shown: rows.length }, { each: renderOptions.seriesKey })
+    : window.note;
+  const notes = [cut, renderOptions.footnote].filter((note): note is string => !!note);
   const details = renderOptions.details?.(result.data) ?? "";
   const body = [table, ...notes.map((note) => cliStyles.muted(wrapToTerminal(note))), ...details ? ["", details] : []].join("\n");
   return withHeading(summary ? `${summary}\n\n${body}` : body);
@@ -742,7 +743,8 @@ export function printCliResult<T, Row extends Record<string, unknown> = Record<s
   if (options.quiet && options.format === "text") return;
   result = withUnreachedSavedCopyWarning(result);
   // JSON keeps the router's own words; everything else is for a person, so a "Not a ticker" gets its hint.
-  const hinted = (text: string) => options.format === "json" ? text : withSearchHints(text, args, isFredSeries);
+  const displayArgs = options.format === "text" ? args.map(withoutControlCharacters) : args;
+  const hinted = (text: string) => options.format === "json" ? text : withSearchHints(text, displayArgs, isFredSeries);
   // A CSV's status cell is where its row says why, so it gets the hint the warning line has: a cell ends in a comma,
   // which the text's sentence search does not take for the sentence's end.
   const cells = options.format === "csv" ? withHintedCells(result, hinted) : result;
@@ -752,23 +754,26 @@ export function printCliResult<T, Row extends Record<string, unknown> = Record<s
     ? renderForFile(() => serializeCliResult(cells, options, renderOptions))
     : serializeCliResult(cells, options, renderOptions));
   const { csv, footer } = options.format === "csv" ? splitCsvFooter(serialized) : { csv: serialized, footer: [] };
+  const tables = renderOptions.tables?.tables;
+  const rowNotes = options.format === "csv" && tables?.some((table) => table.rowNotes)
+    ? tables.flatMap((table) => table.columns.length > 0 ? table.rows.map((_, index) => table.rowNotes?.[index]) : []) : undefined;
   const output = options.format === "csv" ? portableCsv(serialized, result.warnings,
-    [...renderOptions.exportNotes ?? [], ...renderOptions.footnote ? [renderOptions.footnote] : []]) : csv;
+    [...renderOptions.exportNotes ?? [], ...renderOptions.footnote ? [renderOptions.footnote] : []], renderOptions.csvTrailingColumns, rowNotes) : csv;
   if (toFile) fileExport.push(output);
   // Bun's console writer can truncate a large pipe write after stdout has been
   // initialized. The stream queues the remaining bytes until the reader drains.
-  else if (output && !process.stdout.write(`${output}\n`)) {
+  else if (output && !process.stdout.write(`${options.format === "text" ? cliText(output) : output}\n`)) {
     stdoutWritten = new Promise((resolve) => process.stdout.once("drain", () => resolve()));
   }
   if (options.format !== "json" && !options.quiet) {
     // Each wraps to a narrow --width, as a note does.
     for (const warning of result.warnings ?? []) {
-      console.error(wrapToTerminal(`${cliStyles.warning("warning:")} ${hinted(cliText(warning))}`));
+      console.error(wrapToTerminal(`${cliStyles.warning("warning:")} ${withoutControlCharacters(hinted(warning))}`));
     }
   }
-  if (!options.quiet) for (const line of footer) console.error(cliText(line));
+  if (!options.quiet) for (const line of footer) console.error(withoutControlCharacters(line));
   if (options.format === "ndjson" && !options.quiet) {
-    for (const note of exportNdjsonNotes(result, options, renderOptions)) console.error(cliText(`note: ${note}`));
+    for (const note of exportNdjsonNotes(result, options, renderOptions)) console.error(withoutControlCharacters(`note: ${note}`));
   }
 }
 
@@ -787,5 +792,6 @@ export function serializeCliError(error: CliErrorObject, options: CliGlobalOptio
   if (options.format === "json" || options.format === "ndjson") {
     return JSON.stringify({ ok: false, error }, exportJsonValue, options.format === "json" ? 2 : 0);
   }
-  return error.details == null ? error.message : `${error.message}\n${String(error.details)}`;
+  const text = error.details == null ? error.message : `${error.message}\n${String(error.details)}`;
+  return options.format === "text" ? withoutControlCharacters(text) : text;
 }

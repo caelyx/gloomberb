@@ -1,4 +1,53 @@
 import type { HeadlessPaneOptionDef, HeadlessPaneOptionValue } from "../../../types/headless";
+import { isoDateOption } from "../../../utils/calendar-date";
+
+function enumValues(values: readonly (string | HeadlessPaneOptionValue)[]): HeadlessPaneOptionValue[] {
+  return values.map((entry) => (typeof entry === "string" ? { value: entry } : entry));
+}
+
+export function enumOption(
+  key: string,
+  values: readonly (string | HeadlessPaneOptionValue)[],
+  options: Omit<HeadlessPaneOptionDef, "key" | "type" | "values">,
+): HeadlessPaneOptionDef {
+  return { key, type: "enum", values: enumValues(values), ...options };
+}
+
+export function intOption(
+  key: string,
+  options: Omit<HeadlessPaneOptionDef, "key" | "type">,
+): HeadlessPaneOptionDef {
+  return { key, type: "integer", ...options };
+}
+
+export function limitOption(
+  options: Omit<HeadlessPaneOptionDef, "key" | "type" | "minimum"> & { minimum?: number },
+): HeadlessPaneOptionDef {
+  return { key: "limit", type: "integer", minimum: 1, shot: REPORT_ROWS, ...options };
+}
+
+export function offsetOption(
+  options: Omit<HeadlessPaneOptionDef, "key" | "type" | "minimum"> & { minimum?: number },
+): HeadlessPaneOptionDef {
+  return { key: "offset", type: "integer", minimum: 0, shot: REPORT_PAGE, ...options };
+}
+
+export function dateOption(
+  key: string,
+  options: Omit<HeadlessPaneOptionDef, "key" | "type"> & { flagName?: string },
+): HeadlessPaneOptionDef {
+  const { flagName, ...rest } = options;
+  return { key, type: "string", placeholder: "date", normalize: (value) => isoDateOption(value, flagName ?? key), ...rest };
+}
+
+export function argumentText(argument: string | string[] | null | undefined): string {
+  return Array.isArray(argument) ? argument.join(" ") : argument ?? "";
+}
+
+export function clampLimit(value: unknown, fallback: number, maximum: number, minimum = 1): number {
+  const count = Number(value ?? fallback);
+  return Number.isFinite(count) ? Math.min(maximum, Math.max(minimum, Math.floor(count))) : fallback;
+}
 
 export const HISTORY_RANGE_VALUES: HeadlessPaneOptionValue[] = [
   { value: "1D", aliases: ["day", "daily"] },
@@ -12,9 +61,8 @@ export const HISTORY_RANGE_VALUES: HeadlessPaneOptionValue[] = [
 ];
 
 /**
- * The history windows and YTD, which runs from the prior year's last close
- * (the one year-to-date returns are measured from), for a chart that compares
- * returns.
+ * The history windows and YTD, which runs from the prior year's last close (the one year-to-date
+ * returns are measured from), for a chart that compares returns.
  */
 export const RETURN_RANGE_VALUES: HeadlessPaneOptionValue[] = [
   ...HISTORY_RANGE_VALUES.slice(0, 5),
@@ -44,9 +92,8 @@ export const FINANCIAL_PERIOD_COUNT_OPTION: HeadlessPaneOptionDef = {
 };
 
 /**
- * `shot` refusals (`HeadlessPaneOptionDef.shot`) for the options only the
- * report reads: how many rows it prints, and where its page starts. The pane
- * lists every row it loads and loads more as it scrolls.
+ * `shot` refusals (`HeadlessPaneOptionDef.shot`) for the options only the report reads: how many rows
+ * it prints, and where its page starts.
  */
 export const REPORT_ROWS = { reportOnly: "sets how many rows the text report prints" };
 export const REPORT_PAGE = { reportOnly: "pages the text report" };

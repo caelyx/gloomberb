@@ -1,13 +1,13 @@
 import { useCallback, useImperativeHandle, useRef, type Ref } from "react";
 import { useRemoteUiNode } from "../../remote/semantic-tree";
+import { useFocusOwningPane } from "../../state/app/context";
 import { useThemeColors } from "../../theme/theme-context";
 import { Box, Text, TextAttributes, useUiCapabilities } from "../../ui";
-import { type PromptContext, useDialog } from "../../ui/dialog";
-import { ChoiceDialog } from "./choice-dialog";
+import { useDialog } from "../../ui/dialog";
+import { choiceDialog } from "./choice-dialog";
 import { SelectField, openSelectField, type SelectFieldHandle } from "./select-field";
 import { Button } from "./button";
 import { WEB_CELL_WIDTH } from "../../theme/font-scale";
-import { logFailure } from "../../utils/log-failure";
 
 /** A form field's label on the desktop: bold, as TextField draws it. */
 const FORM_LABEL_STYLE = { fontWeight: "var(--gloom-weight-bold)" } as const;
@@ -24,6 +24,8 @@ export interface SelectButtonOption<T extends string = string> {
   /** Trigger wording when the full label is too wide for a pane header. */
   short?: string;
   description?: string;
+  /** Other words the terminal's choice filter finds the option by, never shown (ChoiceDialogChoice.keywords). */
+  keywords?: readonly string[];
   disabled?: boolean;
   /** A key that picks this option, shown beside it where there is room (e.g. "1"). */
   hint?: string;
@@ -40,28 +42,15 @@ export interface SelectButtonProps<T extends string = string> {
   /** Dialog title. Defaults to `label`. */
   title?: string;
   disabled?: boolean;
-  /**
-   * Draws the value as active. Panes pass `value !== default` so a row of
-   * selects shows at a glance which ones are narrowing what you are looking at.
-   */
+  /** Draws the value as active. */
   emphasized?: boolean;
   idPrefix?: string;
   showLabel?: boolean;
-  /**
-   * `inline`: the label and the value in a row, in a toolbar. `field`: a
-   * bordered field. `form`: a field in a form of text fields; on the desktop
-   * and the web its label sits above it, bold, as a TextField's does; the
-   * terminal draws it inline. `well`: a field without its border, on a
-   * recessed fill, for a dense panel such as the order ticket.
-   */
+  /** `inline`: the label and the value in a row, in a toolbar. */
   variant?: "inline" | "field" | "form" | "well";
   width?: number;
   onFocus?: () => void;
-  /**
-   * Opens the choices from the keyboard. Outside a QueryBar (whose filters are
-   * in the pane menu) the trigger has no key of its own, so a pane gives it a
-   * footer hint or form key that calls `open()`.
-   */
+  /** Opens the choices from the keyboard. */
   controlRef?: Ref<SelectControl>;
 }
 
@@ -89,6 +78,7 @@ export function SelectButton<T extends string = string>({
   const colors = useThemeColors();
   const isDesktopWeb = useUiCapabilities().nativePaneChrome === true;
   const dialog = useDialog();
+  const focusOwningPane = useFocusOwningPane();
   const current = options.find((option) => option.value === value);
   const selectFieldRef = useRef<SelectFieldHandle | null>(null);
 
@@ -117,76 +107,56 @@ export function SelectButton<T extends string = string>({
   const openDialog = useCallback((event?: { stopPropagation?: () => void; preventDefault?: () => void }) => {
     event?.stopPropagation?.();
     event?.preventDefault?.();
+    if (event) focusOwningPane();
     if (disabled) return;
     onFocus?.();
     if (isDesktopWeb) {
       openSelectField(selectFieldRef.current);
       return;
     }
-    void dialog.prompt<string>({
-      closeOnClickOutside: true,
-      content: (context: PromptContext<string>) => (
-        <ChoiceDialog
-          {...context}
-          title={title ?? label}
-          selectedChoiceId={value}
-          choices={options.map((option) => ({
-            id: option.value,
-            label: option.label,
-            group: option.group,
-            description: option.description,
-            disabled: option.disabled,
-            color: option.color,
-          }))}
-        />
-      ),
-    }).then((next) => selectValueRef.current(next)).catch(logFailure("ui.select-button", "Choose select option failed"));
-  }, [dialog, disabled, isDesktopWeb, label, onFocus, options, title, value]);
+    void choiceDialog(dialog, {
+      title: title ?? label,
+      selectedChoiceId: value,
+      choices: options.map((option) => ({
+        id: option.value,
+        label: option.label,
+        group: option.group,
+        description: option.description,
+        keywords: option.keywords,
+        disabled: option.disabled,
+        color: option.color,
+      })),
+      logSource: "ui.select-button",
+      logMessage: "Choose select option failed",
+    }).then((next) => selectValueRef.current(next));
+  }, [dialog, disabled, focusOwningPane, isDesktopWeb, label, onFocus, options, title, value]);
 
   useImperativeHandle(controlRef, () => ({ open: openDialog }), [openDialog]);
 
   // The pane gives the width in cells, as it does the terminal's.
   const fieldWidthPx = width === undefined ? undefined : width * WEB_CELL_WIDTH;
-  if (isDesktopWeb && variant === "form") {
+  if (isDesktopWeb) {
+    const isForm = variant === "form";
     return (
-      <Box flexDirection="column" gap={1} id={idPrefix ? `${idPrefix}:select` : undefined}>
-        {showLabel && (
+      <Box
+        flexDirection={isForm ? "column" : "row"}
+        alignItems={isForm ? undefined : "center"}
+        gap={1}
+        id={idPrefix ? `${idPrefix}:select` : undefined}
+      >
+        {showLabel && (isForm ? (
           <Box height={1}>
             <Text fg={emphasized ? colors.textBright : colors.textDim} style={FORM_LABEL_STYLE}>{label}</Text>
           </Box>
-        )}
+        ) : <Text fg={colors.textMuted}>{label}</Text>)}
         <SelectField
           label={label}
-          variant="field"
+          variant={isForm ? "field" : variant}
           width={fieldWidthPx}
           selectRef={(element) => { selectFieldRef.current = element; }}
           onFocus={onFocus}
           value={value}
           options={options.map((option) => ({ value: option.value, label: option.label, group: option.group, disabled: option.disabled }))}
-          disabled={disabled}
-          onChange={selectValue}
-        />
-      </Box>
-    );
-  }
-
-  if (isDesktopWeb) {
-    return (
-      <Box flexDirection="row" alignItems="center" gap={1} id={idPrefix ? `${idPrefix}:select` : undefined}>
-        {showLabel && <Text fg={colors.textMuted}>{label}</Text>}
-        <SelectField
-          label={label}
-          variant={variant === "form" ? "field" : variant}
-          width={fieldWidthPx}
-          selectRef={(element) => { selectFieldRef.current = element; }}
-          onFocus={onFocus}
-          value={value}
-          options={options.map((option) => ({
-            value: option.value,
-            label: option.label,
-            group: option.group,
-            disabled: option.disabled,
-          }))}
           disabled={disabled}
           onChange={selectValue}
         />
@@ -207,10 +177,11 @@ export function SelectButton<T extends string = string>({
       cursor={disabled ? "default" : "pointer"}
       onMouseDown={openDialog}
     >
-      {showLabel && <Text fg={colors.textMuted} onMouseDown={openDialog}>{`${label} `}</Text>}
+      {showLabel && <Text fg={colors.textMuted} selectable={false} onMouseDown={openDialog}>{`${label} `}</Text>}
       <Text
         fg={disabled ? colors.textMuted : emphasized ? colors.textBright : colors.text}
         attributes={emphasized ? TextAttributes.BOLD : undefined}
+        selectable={false}
         onMouseDown={openDialog}
       >
         {current?.short ?? current?.label ?? ""}

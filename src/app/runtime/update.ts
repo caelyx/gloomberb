@@ -1,6 +1,7 @@
 import { logFailure } from "../../utils/log-failure";
 import { useCallback, useEffect, useRef, type Dispatch } from "react";
 import type { PluginRegistry } from "../../plugins/registry";
+import { claimReleaseNotes } from "../../data/config/store";
 import { saveConfigImmediately } from "../../state/config-save-scheduler";
 import type { AppAction, AppState } from "../../state/app/context";
 import {
@@ -31,9 +32,8 @@ const UPDATE_CHECK_INTERVAL_MS = 60 * 60_000; // hourly
 const updateLog = debugLog.createLogger("update");
 
 /**
- * The header says why an update failed in a few words and the command bar
- * shows the whole error: the log keeps what the updater actually said, with
- * the step and the reason.
+ * The header says why an update failed in a few words and the command bar shows the whole error: the
+ * log keeps what the updater actually said, with the step and the reason.
  */
 function logUpdateFailure(progress: UpdateProgress): void {
   if (progress.phase === "error") {
@@ -84,10 +84,7 @@ export function useAppUpdateRuntime({
     void performUpdate(release, (progress) => {
       logUpdateFailure(progress);
       if (progress.phase === "done") {
-        // The download had nothing to take (that build is the installed one):
-        // an answer like a check's, so it passes as a notice like one. The
-        // release goes before the progress, so the effect below never starts
-        // it again, and the hourly check does not offer it again.
+        // The download had nothing to take (that build is the installed one): an answer like a check's, so it passes as a notice like one.
         declinedTagRef.current = release.tagName;
         dispatch({ type: "SET_UPDATE_AVAILABLE", release: null });
         dispatch({ type: "SET_UPDATE_PROGRESS", progress: null });
@@ -121,10 +118,7 @@ export function useAppUpdateRuntime({
       dispatch({ type: "SET_UPDATE_NOTICE", notice: null });
     }
 
-    // The desktop host can reject (its RPC request timed out). That is a
-    // failed check like any other: the hourly one must not end as an
-    // unhandled rejection, and a manual one must clear its progress state.
-    // The timeout is still reported, as it was when it went unhandled.
+    // The desktop host can reject (its RPC request timed out).
     const channel = resolveUpdateChannel(stateRef.current.config);
     const result = await checkForUpdateDetailed(VERSION, channel).catch((error: unknown): UpdateCheckResult => {
       const message = error instanceof Error ? error.message : "";
@@ -228,7 +222,7 @@ export function useAppUpdateRuntime({
     });
   }, [dispatch, enabled, isDetachedWindow, runUpdateCheck, stateRef, updateAvailable, updateChannel, updateProgress]);
 
-  // First launch on a new version: show that release's notes, then remember the version.
+  // Remember the version and show its notes once across launches on this profile.
   useEffect(() => {
     if (!enabled || isDetachedWindow) return;
     const config = stateRef.current.config;
@@ -239,10 +233,13 @@ export function useAppUpdateRuntime({
     void saveConfigImmediately(nextConfig).catch(logFailure("update", "Saving the last launched version failed"));
     // Nightly builds come daily and the changelog lists stable releases only.
     if (!isUpgrade || isPrereleaseVersion(VERSION)) return;
-    // Opened by the app, not the user: usage counts leave it out.
-    void runAutomated(() => pluginRegistry.createPaneFromTemplateAsync("changelog-pane", {
-      values: { version: VERSION },
-    })).catch(logFailure("update", "Opening release notes failed"));
+    void claimReleaseNotes(config.dataDir, VERSION).then((claimed) => {
+      if (!claimed) return;
+      // Opened by the app, not the user: usage counts leave it out.
+      return runAutomated(() => pluginRegistry.createPaneFromTemplateAsync("changelog-pane", {
+        values: { version: VERSION },
+      }));
+    }).catch(logFailure("update", "Opening release notes failed"));
   }, [dispatch, enabled, isDetachedWindow, pluginRegistry, stateRef]);
 
   useEffect(() => {

@@ -1,16 +1,14 @@
 import { useMemo } from "react";
 import type { ChartSurfaceProps } from "../../../../ui";
 import { colors as themeColors } from "../../../../theme/colors";
+import { chartPaletteColor } from "../../../../theme/chart-palette";
+import { useThemeId } from "../../../../theme/theme-context";
 import { levelVectors, paintLevels, type ProjectedLevel } from "../levels";
 import type { useCompositePanelBitmap } from "../panel-bitmap";
 import { buildChartToolVectors, drawChartToolOverlay, type ChartToolDrag } from "../tools";
 import type { CompositePanelSurfaceProps } from "./props";
 
-/**
- * What draws over the plot's raster: the panel's drawings, the tool in hand
- * and the levels. The terminal paints them into the raster's layers; the
- * desktop and the web draw them as vectors over it.
- */
+/** What draws over the plot's raster: the panel's drawings, the tool in hand and the levels. */
 export function usePanelOverlays({
   bitmap,
   isDesktopWeb,
@@ -19,7 +17,7 @@ export function usePanelOverlays({
   colors,
   drawings,
   selectedDrawingId,
-  drawColor,
+  drawColor: pickedColor,
   selectedLevelId,
   activeDrag,
   toolDirection,
@@ -31,19 +29,24 @@ export function usePanelOverlays({
   toolDirection: "up" | "down" | undefined;
   projectedLevels: readonly ProjectedLevel[];
 }) {
+  const themeId = useThemeId();
+  // A palette colour is drawn as the theme reads it, as a study or series picked in it is.
   const panelDrawings = useMemo(
-    () => drawings.filter((drawing) => drawing.panelId === panel.id),
-    [drawings, panel.id],
+    () => drawings.flatMap((drawing) => {
+      if (drawing.panelId !== panel.id) return [];
+      const color = chartPaletteColor(drawing.color, themeId);
+      return [color === drawing.color ? drawing : { ...drawing, color }];
+    }),
+    [drawings, panel.id, themeId],
   );
+  const drawColor = chartPaletteColor(pickedColor, themeId);
   // Drawings project through the time scale alone: the crosshair moving,
   // here or on a linked chart, must not repaint the plot, which the terminal's
   // kitty surface would upload whole again.
   const drawingProjection = useMemo(() => ({ timeScale: scene.timeScale }), [scene.timeScale]);
   const bitmapLayers = useMemo(() => {
     if (!bitmap) return null;
-    // The desktop composites overlays as vectors, so the plot raster stays put
-    // while a tool drags. Copying and reblending it per frame is what made the
-    // ruler feel heavy.
+    // The desktop composites overlays as vectors, so the plot raster stays put while a tool drags.
     if (isDesktopWeb) return [bitmap];
     const base = !activeDrag && panelDrawings.length === 0 ? bitmap : drawChartToolOverlay(
       bitmap,

@@ -1,10 +1,9 @@
+import { createListenerSet } from "./listeners";
 import { zonedDateTimeParts } from "./zoned-date-time";
 
 /**
- * Times in CLI and report text print in UTC with the zone named, so a value
- * copied out of a report means the same thing on every machine and in every
- * time zone. A reader who set a time zone (`config set timezone`) also gets
- * their own clock beside it. JSON keeps the raw ISO or epoch values.
+ * Times in CLI and report text print in UTC with the zone named, so a value copied out of a report
+ * means the same thing on every machine and in every time zone.
  */
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -29,10 +28,7 @@ export function isZonedIsoDateTime(value: string): boolean {
   return ZONED_ISO_DATE_TIME.test(value);
 }
 
-/**
- * Reads a Date, epoch milliseconds, an ISO date or a zoned ISO date and time.
- * A date and time without a zone, or anything else, is not a report time.
- */
+/** Reads a Date, epoch milliseconds, an ISO date or a zoned ISO date and time. */
 export function parseReportTime(value: unknown): ReportTime | null {
   if (value instanceof Date) {
     const time = value.getTime();
@@ -59,6 +55,8 @@ const UTC_ZONES = new Set(["UTC", "ETC/UTC", "UCT", "ETC/UCT", "GMT", "ETC/GMT",
   "GREENWICH", "ETC/GREENWICH", "UNIVERSAL", "ETC/UNIVERSAL", "ZULU", "ETC/ZULU"]);
 
 let displayZone: string | null = null;
+/** The zone the reader set, UTC included (`setDisplayTimeZone`, `setReaderClockZone`). */
+let clockZone: string | null = null;
 
 /** The IANA name a time zone is known by (`asia/tokyo` is `Asia/Tokyo`), or null when the text names none. */
 export function canonicalTimeZone(value: string): string | null {
@@ -78,11 +76,38 @@ export function canonicalTimeZone(value: string): string | null {
  */
 export function setDisplayTimeZone(zone: string | null | undefined): void {
   displayZone = readerTimeZone(zone);
+  setReaderClockZone(zone);
 }
 
 /** The zone CLI text shows local times in (setDisplayTimeZone), or null when none is set. */
 export function displayTimeZone(): string | null {
   return displayZone;
+}
+
+/**
+ * The reader's clock alone, with no second time beside each UTC one: for a
+ * picture of a pane, which keeps UTC alone yet reads news and footer times
+ * on the clock the reader set. `setDisplayTimeZone` sets it too.
+ */
+export function setReaderClockZone(zone: string | null | undefined): void {
+  const next = zone ? canonicalTimeZone(zone) : null;
+  if (next === clockZone) return;
+  clockZone = next;
+  clockZoneListeners.notify();
+}
+
+const clockZoneListeners = createListenerSet();
+
+/** Calls `listener` whenever the reader's clock (`setReaderClockZone`) changes; returns the unsubscribe. */
+export const subscribeReaderClockZone = clockZoneListeners.subscribe;
+
+/**
+ * The zone the reader set (`config set timezone`), UTC included, or null when
+ * none is: the clock a footer's saved time and every news time read on
+ * (readerClockZone), where `displayTimeZone` leaves UTC out.
+ */
+export function readerClockSetting(): string | null {
+  return clockZone;
 }
 
 /** The zone a configured name shows a second clock in: null when unset, unknown or UTC all year. */
@@ -116,10 +141,28 @@ export function zonedClock(time: number, zone: string): { date: string; time: st
  */
 export function localTimeSuffix(time: number, seconds = false): string {
   if (!displayZone || !Number.isFinite(time)) return "";
-  const local = zonedDateTimeParts(time, displayZone);
+  const local = localClock(time, displayZone, seconds);
+  return ` (${local.day} ${local.clock} ${displayZone})`;
+}
+
+/** An instant on `zone`'s clock: `Sun 11 Oct` and `01:56` (to the second with `seconds`). */
+function localClock(time: number, zone: string, seconds = false): { day: string; clock: string } {
+  const local = zonedDateTimeParts(time, zone);
   const weekday = WEEKDAYS[new Date(Date.UTC(local.year, local.month - 1, local.day)).getUTCDay()];
   const clock = [local.hour, local.minute, ...(seconds ? [local.second] : [])].map((part) => String(part).padStart(2, "0")).join(":");
-  return ` (${weekday} ${local.day} ${MONTHS[local.month - 1]} ${clock} ${displayZone})`;
+  return { day: `${weekday} ${local.day} ${MONTHS[local.month - 1]}`, clock };
+}
+
+/**
+ * ` (Sat 28 Nov 01:59–02:00 Asia/Hong_Kong)`: a span on the reader's clock, to
+ * follow its UTC span (a bar's start to its close), the end's day named only
+ * when it is another. `note` joins the same brackets (`, 1-minute bar
+ * close`). Empty when no zone is set.
+ */
+export function localSpanSuffix(start: number, end: number, note = ""): string {
+  if (!displayZone || !Number.isFinite(start) || !Number.isFinite(end)) return "";
+  const from = localClock(start, displayZone), to = localClock(end, displayZone);
+  return ` (${from.day} ${from.clock}–${to.day === from.day ? "" : `${to.day} `}${to.clock} ${displayZone}${note})`;
 }
 
 /**

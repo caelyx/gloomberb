@@ -12,7 +12,7 @@ import { fuzzyFilter } from "../utils/fuzzy-search";
 import type { TeamAccentColor, TeamSummary } from "../api-client";
 import type { CloudLayoutEntry } from "./cloud";
 import { linkedLayoutStatus, type LinkedLayoutStatus } from "./linked";
-import type { LayoutMarketplaceEntry } from "../shares/portable-layout";
+import type { LayoutMarketplaceEntry, PublishableLayoutContext } from "../shares/portable-layout";
 import { paneImagery, type PaneImagery } from "./pane-imagery";
 import { logFailure } from "../utils/log-failure";
 
@@ -22,9 +22,8 @@ export interface GalleryPaneSummary {
   instanceId: string;
   paneId: string;
   /**
-   * The pane's own window title ("Curve \u00b7 BZ"), as its type names the
-   * window or as it was saved, so two panes of one type are told apart; else
-   * the registered pane name, or the raw pane id when the type is not installed.
+   * The pane's own window title ("Curve \u00b7 BZ"), as its type names the window or as it was saved, so
+   * two panes of one type are told apart; else the registered pane name, or the raw pane id when the type is not installed.
    */
   name: string;
   icon: string;
@@ -55,10 +54,7 @@ export interface GalleryEntry {
   linked?: LinkedLayoutStatus | null;
 }
 
-/**
- * Saved layouts can keep instances that are no longer placed anywhere. Those
- * panes are invisible in the real workspace, so previews and counts ignore them.
- */
+/** Saved layouts can keep instances that are no longer placed anywhere. */
 function placedInstances(layout: LayoutConfig): Array<{ instance: PaneInstanceConfig; placement: PanePlacement }> {
   const placements: Array<[readonly string[], PanePlacement]> = [
     [getDockedPaneIds(layout), "docked"],
@@ -75,20 +71,13 @@ function placedInstances(layout: LayoutConfig): Array<{ instance: PaneInstanceCo
   return result;
 }
 
-/**
- * The title a pane keeps for its window, as its header shows it. A private
- * conversation's id (`dm:...`, `group:...`) is not a title to list.
- */
+/** The title a pane keeps for its window, as its header shows it. */
 function savedPaneTitle(instance: PaneInstanceConfig): string | null {
   const title = typeof instance.title === "string" ? instance.title.trim() : "";
   return title && !/^(?:dm|group):/.test(title) ? title : null;
 }
 
-/**
- * What a pane that names its windows by what they show calls this one, or
- * null when it does not say. A plugin's answer is not trusted to be a string,
- * or to return at all.
- */
+/** What a pane that names its windows by what they show calls this one, or null when it does not say. */
 function derivedPaneTitle(def: PaneDef | undefined, instance: PaneInstanceConfig): string | null {
   if (!def?.instanceTitle) return null;
   try {
@@ -185,12 +174,13 @@ export function buildOwnedEntries(
     panes?: ReadonlyMap<string, PaneDef>;
     teams?: readonly TeamSummary[];
     remoteRevisions?: ReadonlyMap<string, number>;
+    config?: PublishableLayoutContext["config"];
   } = {},
 ): GalleryEntry[] {
   return layouts.map((saved, index) => {
     const team = saved.origin ? options.teams?.find((entry) => entry.id === saved.origin?.teamId) : undefined;
     const linked = saved.origin && options.panes
-      ? linkedLayoutStatus(saved, options.panes, options.remoteRevisions?.get(saved.origin.layoutId))
+      ? linkedLayoutStatus(saved, options.panes, options.remoteRevisions?.get(saved.origin.layoutId), options.config)
       : null;
     return {
       id: `owned:${index}`,

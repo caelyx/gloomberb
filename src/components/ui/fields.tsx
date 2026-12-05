@@ -1,12 +1,13 @@
-import { Box, Input, Span, Text, TextAttributes, useUiCapabilities, useUiHost } from "../../ui";
+import { Box, Input, Span, Text, TextAttributes, useUiCapabilities, useUiHost, type InputRenderable } from "../../ui";
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type RefObject } from "react";
-import { type InputRenderable } from "../../ui";
+import { placeInputCaret } from "../../ui/host";
 import { useThemeColors } from "../../theme/theme-context";
 import { placeholderText } from "../../theme/colors";
 import { useRemoteUiNode } from "../../remote/semantic-tree";
 import { remoteStringValue } from "../../remote/semantic-helpers";
 import { truncateWithEllipsis } from "../../utils/text-wrap";
 import { Button } from "./button";
+import { NATIVE_CLIP_STYLE } from "./clip-style";
 import { stepNumber } from "./number-step";
 
 export interface FieldLabelProps {
@@ -19,18 +20,17 @@ export interface FieldLabelProps {
   maxWidth?: number;
 }
 
-/**
- * A form field's label. The active field's label is bright and bold. The
- * terminal also marks it with "> " (and indents the others to match) because
- * its input shows only a cursor; the desktop control draws a focus ring.
- */
+/** A form field's label. */
 export function FieldLabel({ label, active = false, width, maxWidth }: FieldLabelProps) {
   const colors = useThemeColors();
   const { nativePaneChrome } = useUiCapabilities();
-  const text = nativePaneChrome ? label : `${active ? "> " : "  "}${label}`;
+  const ink = { fg: active ? colors.textBright : colors.textDim, attributes: active ? TextAttributes.BOLD : 0 };
+  // The desktop cuts a long label where its column (or its most room) ends, in CSS.
+  if (nativePaneChrome) return <Text width={width} maxWidth={maxWidth} {...ink} style={NATIVE_CLIP_STYLE}>{label}</Text>;
+  const text = `${active ? "> " : "  "}${label}`;
   const fit = width ?? maxWidth;
   return (
-    <Text width={width} fg={active ? colors.textBright : colors.textDim} attributes={active ? TextAttributes.BOLD : 0}>
+    <Text width={width} {...ink}>
       {fit === undefined ? text : truncateWithEllipsis(text, fit)}
     </Text>
   );
@@ -384,9 +384,7 @@ export function NumberField({
     const cursor = pendingCursor.current, input = inputRef.current;
     if (cursor === undefined || !input) return;
     pendingCursor.current = undefined;
-    const offset = Math.min(cursor, (props.value ?? "").length);
-    if (input.setCursorOffset) input.setCursorOffset(offset);
-    else input.cursorOffset = offset;
+    placeInputCaret(input, Math.min(cursor, (props.value ?? "").length));
   }, [props.value, inputRef]);
   const change = (value: string) => {
     if (props.disabled) return;

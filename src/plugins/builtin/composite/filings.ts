@@ -1,13 +1,14 @@
 import { composeBuiltinPlugin } from "../plugin-module";
 import { rendererOnly } from "./shared";
 import { filingsPluginMeta } from "../builtin-plugin-meta";
-import { catalystsModule } from "../catalysts";
-import { filingEventsModule } from "../filing-events";
-import { mnaModule } from "../mna";
-import { riskFactorsModule } from "../risk-factors";
-import { secModule } from "../sec";
+import { catalystsModule } from "../filings/catalysts";
+import { disclosuresModule } from "../filings/disclosures";
+import { filingEventsModule } from "../filings/filing-events";
+import { mnaModule } from "../filings/mna";
+import { riskFactorsModule } from "../filings/risk-factors";
+import { secModule } from "../filings/sec";
 
 export const filingsPlugin = composeBuiltinPlugin({
   ...filingsPluginMeta,
-  modules: [secModule, riskFactorsModule, filingEventsModule, catalystsModule, mnaModule].map(rendererOnly),
+  modules: [secModule, disclosuresModule, riskFactorsModule, filingEventsModule, catalystsModule, mnaModule].map(rendererOnly),
 });

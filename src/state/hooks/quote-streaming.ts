@@ -13,12 +13,7 @@ import { instrumentIdentityKey } from "../../utils/instrument-identity";
 
 const quoteStreamLog = debugLog.createLogger("quote-stream");
 export const DEFAULT_QUOTE_POLL_INTERVAL_MS = 60_000;
-/**
- * Priority weight for targets of a pane that is covered on screen. The stream
- * stays open so the pane is current the moment it comes back, but it ranks
- * below anything the user can see and the server sends it at its off-screen
- * cadence.
- */
+/** Priority weight for targets of a pane that is covered on screen. */
 const OFFSCREEN_QUOTE_WEIGHT = 10;
 
 export interface QuoteStreamingOptions {
@@ -31,7 +26,7 @@ export interface QuoteUpdateOptions {
   freshnessScopeKey?: string;
 }
 
-export function normalizeQuoteStreamSubscriptionTarget(target: QuoteSubscriptionTarget): QuoteSubscriptionTarget | null {
+function normalizeQuoteStreamSubscriptionTarget(target: QuoteSubscriptionTarget): QuoteSubscriptionTarget | null {
   const symbol = normalizeSymbol(target.symbol);
   if (!symbol) return null;
   return {
@@ -61,7 +56,7 @@ function buildQuoteStreamSubscriptionIdentityKey(target: QuoteSubscriptionTarget
   return `${instrumentIdentityKey(instrumentFromQuoteTarget(target))}|${target.route ?? "auto"}`;
 }
 
-export function buildQuoteStreamSubscriptionKey(target: QuoteSubscriptionTarget): string {
+function buildQuoteStreamSubscriptionKey(target: QuoteSubscriptionTarget): string {
   const weight = Number.isFinite(target.weight) ? String(target.weight) : "";
   return [
     buildQuoteStreamSubscriptionIdentityKey(target),

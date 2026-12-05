@@ -1,9 +1,11 @@
 /** @jsxImportSource react */
+import { matchesNavigationKey, useKeybindings } from "../../../app/keybindings";
+import { toKeyEventLike } from "../input-host";
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
-import { Box, ScrollBox, Text, type ScrollBoxRenderable } from "../../../ui";
-import { TextAttributes } from "../../../ui";
+import { Box, ScrollBox, Text, type ScrollBoxRenderable, TextAttributes } from "../../../ui";
 import type { ListRowState, ListViewItem, ListViewProps } from "../../../components/ui/list-view";
 import { ListRowLines } from "../../../components/ui/list-row-lines";
+import { NATIVE_CLIP_STYLE } from "../../../components/ui/clip-style";
 import { hoverBg, type ThemeColors } from "../../../theme/colors";
 import { useThemeColors } from "../../../theme/theme-context";
 import { WEB_CELL_HEIGHT } from "../../../theme/font-scale";
@@ -134,6 +136,7 @@ export function WebListView({
   onMouseScroll,
   remoteLabel,
 }: ListViewProps) {
+  const navigation = useKeybindings();
   const colors = useThemeColors();
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
   const scrollRef = useRef<ScrollBoxRenderable>(null);
@@ -211,7 +214,7 @@ export function WebListView({
   const rows = items.length === 0
     ? (
       <Box height={1}>
-        <Text fg={colors.textDim}>{emptyMessage}</Text>
+        <Text fg={colors.textDim} style={NATIVE_CLIP_STYLE}>{emptyMessage}</Text>
       </Box>
     )
     : items.map((item, index) => {
@@ -262,7 +265,10 @@ export function WebListView({
               onActivate?.(item, index);
               return;
             }
-            const direction = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+            const key = toKeyEventLike(event.nativeEvent);
+            const down = matchesNavigationKey(navigation, "down", key, { defaultMatches: event.key === "ArrowDown" });
+            const up = matchesNavigationKey(navigation, "up", key, { defaultMatches: event.key === "ArrowUp" });
+            const direction = down ? 1 : up ? -1 : 0;
             if (!direction) return;
             event.preventDefault();
             event.stopPropagation();

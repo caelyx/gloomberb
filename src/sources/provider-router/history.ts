@@ -8,7 +8,7 @@ import type { BrokerHistoryOptions } from "../../types/broker";
 import type { DataProvider, MarketDataRequestContext } from "../../types/data-provider";
 import type { PriceHistoryResult } from "../../types/price-history";
 import { fetchHistoryResult, historyResolutionForInterval, InvalidHistoryResultError, normalizeHistoryResult } from "../history-result";
-import type { PricePoint } from "../../types/financials";
+import type { PricePoint, SplitAction } from "../../types/financials";
 import { TIME_RANGES, type TimeRange } from "../../time-series/range";
 import {
   isIntradayResolution,
@@ -20,14 +20,16 @@ import {
 import { subtractTimeRange } from "../../time-series/date-window";
 import { clipPriceHistoryToRange } from "../../time-series/history-window";
 import { repairIsolatedIntradayOhlcOutliers } from "../../time-series/history-quality";
-import { canonicalExchange, parsePublicTickerKey, resolveExchangeTimeZone } from "../../utils/exchanges";
+import { canonicalExchange, displayTickerKey, parsePublicTickerKey, publicTickerKey, resolveExchangeTimeZone } from "../../utils/exchanges";
 import { isRoundTheClockCoin } from "../../utils/crypto-pair";
 import { zonedDateKey } from "../../utils/zoned-date-time";
 import { resolvePriceHistoryCurrencyUnit } from "../../utils/currency-units";
 import { calendarHistoryFetchState, calendarHistoryLastBarDate, dropLeadingPlaceholderBars, getPricePointTimestamp, hasUsablePriceHistory, preservePriceHistoryGaps, isPriceHistoryStaleForCurrentWindow, normalizePriceHistory, priceHistoryIntervalMs, type CalendarHistoryFetchState } from "../../utils/price-history";
 import { noProviderError, noteProviderAnswer, noteProviderMiss, shouldLogProviderError, StaleHistoryError, type ProviderMissNote } from "../provider-errors";
 import { HistoryCoverageError } from "../history-coverage";
-import { servedFromSavedCopy } from "../../data/saved-copies";
+import { priceBasisBreaks, type PriceBasisBreak } from "../../market-data/market/split-price-basis";
+import { markSavedCopy } from "../../data/saved-copies";
+import { settleWithin } from "../../utils/async-deadline";
 import {
   buildVariantKey,
   compactDate,
@@ -44,9 +46,6 @@ type PriceHistoryCachePolicyKey = Extract<
   "priceHistoryIntraday" | "priceHistoryDaily"
 >;
 // Bumped instead of adding markers: every older record is a miss and refetches.
-// Refetch source/session metadata under the current public backend contract.
-// 8: copies saved while Gloom Cloud could serve bars on two split bases (NRDY
-// after its 1-for-15 reverse split of 19 Aug 2026) are not shown again.
 const PRICE_HISTORY_CACHE_VERSION = 8;
 interface HistoryRequestDescriptor {
   target: { symbol: string; exchange: string };
@@ -60,9 +59,8 @@ interface HistoryRequestDescriptor {
   method: "getPriceHistory" | "getPriceHistoryForResolution" | "getDetailedPriceHistory";
   context?: MarketDataRequestContext;
   /**
-   * False to fetch from the providers alone: a broker's saved copy still
-   * answers, but a broker is not asked, so reads made for every quote never
-   * spend its request pacing.
+   * False to fetch from the providers alone: a broker's saved copy still answers, but a broker is not
+   * asked, so reads made for every quote never spend its request pacing.
    */
   askBrokers?: boolean;
   cachePolicyKey: PriceHistoryCachePolicyKey;
@@ -235,9 +233,7 @@ function expandedHistoryCacheVariantKeys(
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
-// A broader cached range can answer a narrower range only at a bar size the
-// narrower range uses itself. Weekly 5Y bars clipped to 1M hide the current
-// week, and a weekly series is never judged stale.
+// A broader cached range can answer a narrower range only at a bar size the narrower range uses itself.
 const MAX_RANGE_BAR_MS: Record<TimeRange, number> = {
   "1D": 15 * 60_000, "1W": HOUR_MS, "1M": DAY_MS, "3M": DAY_MS, "6M": DAY_MS, "1Y": DAY_MS, "5Y": 7 * DAY_MS, ALL: Infinity,
 };
@@ -283,9 +279,8 @@ function brokerHistoryOptions(candidate: BrokerCandidate, context?: MarketDataRe
 }
 
 /**
- * With Ext hours on, a broker that serves only the regular session answers
- * after the market-data providers, which may hold the extended session; it is
- * still the last resort before nothing. Otherwise the order is unchanged.
+ * With Ext hours on, a broker that serves only the regular session answers after the market-data
+ * providers, which may hold the extended session; it is still the last resort before nothing.
  */
 function brokersForSession(candidates: BrokerCandidate[], context?: MarketDataRequestContext): { first: BrokerCandidate[]; last: BrokerCandidate[] } {
   if (context?.historySession !== "extended") return { first: candidates, last: [] };
@@ -293,6 +288,42 @@ function brokersForSession(candidates: BrokerCandidate[], context?: MarketDataRe
     first: candidates.filter((candidate) => candidate.broker.extendedHoursHistory === true),
     last: candidates.filter((candidate) => candidate.broker.extendedHoursHistory !== true),
   };
+}
+
+/** How long a history waits on its listing's recorded splits before it is kept as a move. */
+const RECORDED_SPLITS_WAIT_MS = 3_000;
+/** How far a jump may stray from a split's price factor and still be that split: the market moves across the seam too. */
+const SPLIT_FACTOR_TOLERANCE = 1.5;
+/** Days a split's recorded date may trail the bar its jump shows in. */
+const SPLIT_DATE_SLACK_DAYS = 10;
+
+/** The jumps past fivefold between two closes of a daily or longer series. */
+function closeCliffs(value: PriceHistoryResult, request: Pick<HistoryRequestDescriptor, "cachePolicyKey">): PriceBasisBreak[] {
+  if (request.cachePolicyKey !== "priceHistoryDaily") return [];
+  const bars = value.points.flatMap((point) => {
+    const time = getPricePointTimestamp(point);
+    return Number.isFinite(time) ? [{ date: new Date(time).toISOString(), close: point.close }] : [];
+  });
+  return priceBasisBreaks(bars, [], { includeUnrecorded: true }).filter((cliff) => cliff.kind === "close");
+}
+
+/** What a split multiplies the price by (a 1-for-50 reverse split, 50), or null for one no share count states. */
+function splitPriceFactor(split: SplitAction): number | null {
+  const { fromFactor: from, toFactor: to } = split;
+  if (Number.isInteger(from) && Number.isInteger(to) && from! > 0 && to! > 0 && from !== to) return from! / to!;
+  return split.ratio && Number.isFinite(split.ratio) && split.ratio > 0 ? 1 / split.ratio : null;
+}
+
+/**
+ * A jump is a split left unadjusted when it is the split's own price factor, in the split's direction,
+ * in a bar no later than the split: the closes before it are on the old share count.
+ */
+function isUnadjustedSplit(cliff: PriceBasisBreak, splits: readonly SplitAction[]): boolean {
+  return splits.some((split) => {
+    const factor = splitPriceFactor(split);
+    const latest = new Date(Date.parse(split.date.slice(0, 10)) + SPLIT_DATE_SLACK_DAYS * DAY_MS).toISOString().slice(0, 10);
+    return factor !== null && Math.abs(Math.log(cliff.ratio / factor)) <= Math.log(SPLIT_FACTOR_TOLERANCE) && cliff.day <= latest;
+  });
 }
 
 function isIntradayInterval(interval: string | undefined): boolean {
@@ -310,10 +341,7 @@ function normalizeRequestResult(value: PriceHistoryResult, request: HistoryReque
   };
 }
 
-/**
- * A copy fetched at `fetchedAt`, now for a source's answer. A listing that no
- * longer trades is never behind: its bars end on its last session for good.
- */
+/** A copy fetched at `fetchedAt`, now for a source's answer. */
 function resultIsStale(value: PriceHistoryResult, symbol: string, exchange: string, fetchedAt: number, intervalMs?: number | null): boolean {
   if (value.delisting) return false;
   return isPriceHistoryStaleForCurrentWindow(value.points, Date.now(), {
@@ -325,12 +353,7 @@ function resultIsStale(value: PriceHistoryResult, symbol: string, exchange: stri
 // Longer than any intraday break (lunch, futures maintenance), shorter than a night.
 const SESSION_BREAK_MS = 3 * 3_600_000;
 
-/**
- * 1D is the latest session. A broader cached range clipped to the trailing
- * 24 hours would otherwise also keep the previous session's afternoon, so cut
- * at the last overnight break. Round-the-clock markets have none, and a thin
- * listing's quiet hours within one local day are not a break.
- */
+/** 1D is the latest session. */
 function clipHistoryToRange(value: PriceHistoryResult, range: TimeRange, exchange: string): PriceHistoryResult {
   const points = clipPriceHistoryToRange(value.points, range);
   if (range !== "1D") return { ...value, points };
@@ -359,12 +382,28 @@ function calendarRecheckMarkerKey(request: HistoryRequestDescriptor) {
 interface HistoryRouteDeps extends ProviderRouterCoreDeps {
   /** False in a short-lived process that must await refreshes of stale copies. */
   revalidatesInBackground?(): boolean;
+  /** The listing's share splits on record, read only for a series that jumps past fivefold. */
+  recordedSplits?(ticker: string, exchange: string, context?: MarketDataRequestContext): Promise<SplitAction[]>;
 }
 
 export class ProviderRouterHistoryRoutes {
   constructor(private readonly deps: HistoryRouteDeps) {}
   private readonly historyRefreshInFlight = new Map<string, Promise<unknown>>();
   private readonly calendarRecheckAt = new Map<string, number>();
+
+  /**
+   * A daily or longer series whose close jumps past fivefold by a split its listing has on record
+   * (`isUnadjustedSplit`): the source served the closes before it unadjusted.
+   */
+  private async unadjustedAcrossSplit(value: PriceHistoryResult, request: HistoryRequestDescriptor): Promise<boolean> {
+    const cliffs = closeCliffs(value, request);
+    if (!this.deps.recordedSplits || cliffs.length === 0) return false;
+    const target = parsePublicTickerKey(request.target.symbol);
+    if (isRoundTheClockCoin(target.symbol, target.exchange || request.target.exchange)) return false;
+    const { cacheMode: _cacheMode, historyRecovery: _recovery, ...context }: MarketDataRequestContext = request.context ?? {};
+    const splits = await settleWithin(this.deps.recordedSplits(request.target.symbol, request.target.exchange, context), RECORDED_SPLITS_WAIT_MS);
+    return !!splits?.length && cliffs.some((cliff) => isUnadjustedSplit(cliff, splits));
+  }
 
   /** The latest calendar re-check of this request, kept with the cache so it binds every process. */
   private calendarCheckedAt(request: HistoryRequestDescriptor): number | undefined {
@@ -399,6 +438,51 @@ export class ProviderRouterHistoryRoutes {
     return (await this.getPriceHistoryWithMetadata(ticker, exchange, range, context, options)).points;
   }
 
+  private executeRangeHistory(
+    ticker: string,
+    exchange: string,
+    range: TimeRange,
+    context: MarketDataRequestContext | undefined,
+    extra: {
+      resolution?: ManualChartResolution;
+      askBrokers?: HistoryRequestDescriptor["askBrokers"];
+      method: "getPriceHistory" | "getPriceHistoryForResolution";
+      missingProviderError: string;
+      fetchBroker: HistoryRequestDescriptor["fetchBroker"];
+      fetchProvider: HistoryRequestDescriptor["fetchProvider"];
+    },
+  ): Promise<PriceHistoryResult> {
+    if (context?.historyRecovery) throw new Error("History recovery requires an exact detailed request");
+    const resolution = extra.resolution;
+    const resolutionPart: Array<[string, string]> = resolution ? [["resolution", resolution]] : [];
+    const identity = makeHistoryRequestIdentity(this.deps, {
+      kind: "price-history",
+      ticker,
+      exchange,
+      context,
+      variantParts: [["exchange", canonicalExchange(exchange)], ["range", range], ...resolutionPart],
+      fallbackVariantParts: [["range", range], ...resolutionPart],
+    });
+    const intraday = resolution ? isIntradayResolution(resolution) : isIntradayRange(range);
+    const intervalMs = resolution ? priceHistoryIntervalMs(resolution) : undefined;
+    return this.executeHistoryRequest({
+      ...identity,
+      cacheVariantKeys: expandedHistoryCacheVariantKeys(this.deps, { ticker, exchange, context, range, ...(resolution ? { resolution } : {}) }),
+      requestedRange: range,
+      requestedStart: subtractTimeRange(new Date(), range).getTime(),
+      method: extra.method,
+      ...(resolution ? { interval: resolution } : {}),
+      context,
+      askBrokers: extra.askBrokers,
+      cachePolicyKey: intraday ? "priceHistoryIntraday" : "priceHistoryDaily",
+      missingProviderError: extra.missingProviderError,
+      isCachedValueStale: (value, fetchedAt) => intraday && resultIsStale(value, ticker, exchange, fetchedAt, intervalMs),
+      isFetchedValueStale: (value) => intraday && resultIsStale(value, ticker, exchange, Date.now(), intervalMs),
+      fetchBroker: extra.fetchBroker,
+      fetchProvider: extra.fetchProvider,
+    });
+  }
+
   async getPriceHistoryWithMetadata(
     ticker: string,
     exchange: string,
@@ -406,36 +490,12 @@ export class ProviderRouterHistoryRoutes {
     context?: MarketDataRequestContext,
     { askBrokers }: Pick<HistoryRequestDescriptor, "askBrokers"> = {},
   ): Promise<PriceHistoryResult> {
-    if (context?.historyRecovery) throw new Error("History recovery requires an exact detailed request");
-    const identity = makeHistoryRequestIdentity(this.deps, {
-      kind: "price-history",
-      ticker,
-      exchange,
-      context,
-      variantParts: [["exchange", canonicalExchange(exchange)], ["range", range]],
-      fallbackVariantParts: [["range", range]],
-    });
-    const intraday = isIntradayRange(range);
-    return this.executeHistoryRequest({
-      ...identity,
-      cacheVariantKeys: expandedHistoryCacheVariantKeys(this.deps, { ticker, exchange, context, range }),
-      requestedRange: range,
-      requestedStart: subtractTimeRange(new Date(), range).getTime(),
-      method: "getPriceHistory",
-      context,
+    return this.executeRangeHistory(ticker, exchange, range, context, {
       askBrokers,
-      cachePolicyKey: intraday ? "priceHistoryIntraday" : "priceHistoryDaily",
+      method: "getPriceHistory",
       missingProviderError: `No history provider available for ${ticker}`,
-      isCachedValueStale: (value, fetchedAt) => intraday && resultIsStale(value, ticker, exchange, fetchedAt),
-      isFetchedValueStale: (value) => intraday && resultIsStale(value, ticker, exchange, Date.now()),
       fetchBroker: async (candidate) => candidate.broker.getPriceHistory
-        ? candidate.broker.getPriceHistory(
-          ticker,
-          candidate.instance,
-          exchange,
-          range,
-          context?.instrument ?? null,
-        )
+        ? candidate.broker.getPriceHistory(ticker, candidate.instance, exchange, range, context?.instrument ?? null)
         : null,
       fetchProvider: (provider) => fetchHistoryResult(provider, ticker, exchange, { kind: "range", range }, context),
     });
@@ -452,47 +512,13 @@ export class ProviderRouterHistoryRoutes {
     resolution: ManualChartResolution,
     context?: MarketDataRequestContext,
   ): Promise<PriceHistoryResult> {
-    if (context?.historyRecovery) throw new Error("History recovery requires an exact detailed request");
-    const identity = makeHistoryRequestIdentity(this.deps, {
-      kind: "price-history",
-      ticker,
-      exchange,
-      context,
-      variantParts: [
-        ["exchange", canonicalExchange(exchange)],
-        ["range", bufferRange],
-        ["resolution", resolution],
-      ],
-      fallbackVariantParts: [["range", bufferRange], ["resolution", resolution]],
-    });
-    const intraday = isIntradayResolution(resolution);
-    const intervalMs = priceHistoryIntervalMs(resolution);
-    return this.executeHistoryRequest({
-      ...identity,
-      cacheVariantKeys: expandedHistoryCacheVariantKeys(this.deps, {
-        ticker,
-        exchange,
-        context,
-        range: bufferRange,
-        resolution,
-      }),
-      requestedRange: bufferRange,
-      requestedStart: subtractTimeRange(new Date(), bufferRange).getTime(),
+    return this.executeRangeHistory(ticker, exchange, bufferRange, context, {
+      resolution,
       method: "getPriceHistoryForResolution",
-      interval: resolution,
-      context,
-      cachePolicyKey: intraday ? "priceHistoryIntraday" : "priceHistoryDaily",
       missingProviderError: `No resolution-aware history provider available for ${ticker}`,
-      isCachedValueStale: (value, fetchedAt) => intraday && resultIsStale(value, ticker, exchange, fetchedAt, intervalMs),
-      isFetchedValueStale: (value) => intraday && resultIsStale(value, ticker, exchange, Date.now(), intervalMs),
       fetchBroker: async (candidate) => candidate.broker.getPriceHistoryForResolution
         ? candidate.broker.getPriceHistoryForResolution(
-          ticker,
-          candidate.instance,
-          exchange,
-          bufferRange,
-          resolution,
-          context?.instrument ?? null,
+          ticker, candidate.instance, exchange, bufferRange, resolution, context?.instrument ?? null,
           ...brokerHistoryOptions(candidate, context),
         )
         : null,
@@ -505,43 +531,32 @@ export class ProviderRouterHistoryRoutes {
     exchange?: string,
     context?: MarketDataRequestContext,
   ): Promise<ChartResolutionSupport[]> {
+    const resolveSupport = async (
+      readSupport?: () => ChartResolutionSupport[] | Promise<ChartResolutionSupport[]>,
+      readCapabilities?: () => ManualChartResolution[] | Promise<ManualChartResolution[]>,
+    ): Promise<ChartResolutionSupport[] | null> => {
+      if (readSupport) return normalizeChartResolutionSupport(await readSupport());
+      if (readCapabilities) return normalizeChartResolutionSupport((await readCapabilities()).map((resolution) => ({ resolution, maxRange: "ALL" })));
+      return null;
+    };
     const candidates = this.deps.getBrokerCandidatesForContext(context, false);
     const brokerSupport = await withBrokerTimeout(this.firstBrokerResult(candidates, async (candidate) => {
-      const result = candidate.broker.getChartResolutionSupport
-        ? normalizeChartResolutionSupport(await candidate.broker.getChartResolutionSupport(
-          ticker,
-          candidate.instance,
-          exchange,
-          context?.instrument ?? null,
-        ))
-        : candidate.broker.getChartResolutionCapabilities
-          ? normalizeChartResolutionSupport(
-            (await candidate.broker.getChartResolutionCapabilities(
-              ticker,
-              candidate.instance,
-              exchange,
-              context?.instrument ?? null,
-            )).map((resolution) => ({ resolution, maxRange: "ALL" })),
-          )
-          : null;
+      const result = await resolveSupport(
+        candidate.broker.getChartResolutionSupport
+          ? () => candidate.broker.getChartResolutionSupport!(ticker, candidate.instance, exchange, context?.instrument ?? null) : undefined,
+        candidate.broker.getChartResolutionCapabilities
+          ? () => candidate.broker.getChartResolutionCapabilities!(ticker, candidate.instance, exchange, context?.instrument ?? null) : undefined,
+      );
       return result && result.length > 0 ? result : null;
     }));
     if (brokerSupport) return brokerSupport.value;
 
     const providerSupport = await this.firstProviderResult(async (provider) => {
-      if (provider.canProvide && !await provider.canProvide(ticker, exchange, context)) {
-        return null;
-      }
-      if (provider.getChartResolutionSupport) {
-        return normalizeChartResolutionSupport(await provider.getChartResolutionSupport(ticker, exchange, context));
-      }
-      if (provider.getChartResolutionCapabilities) {
-        return normalizeChartResolutionSupport(
-          (await provider.getChartResolutionCapabilities(ticker, exchange, context))
-            .map((resolution) => ({ resolution, maxRange: "ALL" })),
-        );
-      }
-      return null;
+      if (provider.canProvide && !await provider.canProvide(ticker, exchange, context)) return null;
+      return resolveSupport(
+        provider.getChartResolutionSupport ? () => provider.getChartResolutionSupport!(ticker, exchange, context) : undefined,
+        provider.getChartResolutionCapabilities ? () => provider.getChartResolutionCapabilities!(ticker, exchange, context) : undefined,
+      );
     });
     return providerSupport?.value ?? [];
   }
@@ -654,7 +669,8 @@ export class ProviderRouterHistoryRoutes {
       const value = normalizeHistoryResult(record.value, request.target, request.interval);
       if (!value) return [];
       // Source identity belongs to the selected cache record, not its payload.
-      return [{ ...record, value: normalizeRequestResult({ ...value, sourceKey: record.sourceKey }, request) }];
+      const normalized = normalizeRequestResult({ ...value, sourceKey: record.sourceKey }, request);
+      return [{ ...record, value: normalized }];
     }).filter((record) => !request.requestedRange || !!request.interval || request.exactCacheVariantKeys.includes(record.variantKey)
       || hasRangeBarSize(record.value.points, request.requestedRange));
     // A background revalidation cannot correct bars from before a close in
@@ -692,7 +708,13 @@ export class ProviderRouterHistoryRoutes {
     // own copy, then the latest fetch, rather than to row order.
     ranked.sort((a, b) => a.tier - b.tier || (a.tier === 0 ? 0 : b.lastBar.localeCompare(a.lastBar)
       || Number(b.exact) - Number(a.exact) || b.record.fetchedAt - a.record.fetchedAt));
-    const cached = ranked[0]?.record ?? cachedRecords[0] ?? null;
+    // A copy saved unadjusted across a recorded split (before its splits were
+    // read, or by an older build) does not answer while a source can: it is
+    // asked again. It stays the last fallback, which beats an empty chart.
+    const unadjusted = new Set<(typeof cachedRecords)[number]>();
+    for (const { record } of ranked) if (await this.unadjustedAcrossSplit(record.value, request)) unadjusted.add(record);
+    const cached = ranked.find((entry) => !unadjusted.has(entry.record))?.record
+      ?? cachedRecords.find((record) => !hasUsablePriceHistory(record.value.points)) ?? null;
     const cachedValue: PriceHistoryResult = cached?.value ?? { points: [], resolution: historyResolutionForInterval(request.interval) };
     const reportedGaps = cachedRecords.map((record) => record.value)
       .filter((value) => !hasUsablePriceHistory(value.points));
@@ -763,7 +785,8 @@ export class ProviderRouterHistoryRoutes {
     // empty chart. Intraday copies expire two days after they are saved. A
     // coin never closes, so its old copy is not shown: the miss says why.
     const coin = isRoundTheClockCoin(target.symbol, target.exchange || request.target.exchange);
-    const fallbackEntries = ranked.filter((entry) => !supersededCacheSources.has(entry.record.sourceKey));
+    const fallbackEntries = ranked.filter((entry) => !supersededCacheSources.has(entry.record.sourceKey))
+      .sort((a, b) => Number(unadjusted.has(a.record)) - Number(unadjusted.has(b.record)));
     const fallbackRecords = fallbackEntries.map((entry) => entry.record);
     const fallbackRecord = fallbackRecords.find((record) => !request.isCachedValueStale(record.value, record.fetchedAt))
       ?? (coin ? undefined : fallbackRecords[0]);
@@ -785,7 +808,7 @@ export class ProviderRouterHistoryRoutes {
         ? { ...fallbackRecord.value, savedCopyBehind: true as const } : fallbackRecord.value;
       const answer = request.requestedRange ? clip(withReportedGaps(fallbackValue)) : withReportedGaps(fallbackValue);
       // A refetch that failed, rather than one that found nothing newer, leaves the saved copy answering.
-      return attempts.misses.failure !== undefined ? servedFromSavedCopy(answer, fallbackRecord.fetchedAt) : answer;
+      return attempts.misses.failure !== undefined ? markSavedCopy(answer, fallbackRecord.fetchedAt, true) : answer;
     }
     if (coverageError) throw coverageError;
     if (attempts.coverageError) throw attempts.coverageError;
@@ -802,6 +825,7 @@ export class ProviderRouterHistoryRoutes {
       && [...attempts.outcomes.values()].some((outcome) => outcome.outcome === "stale")) {
       throw new Error(`Latest history for ${target.symbol} is behind`);
     }
+    const listing = displayTickerKey(publicTickerKey(target.symbol, target.exchange || request.target.exchange));
     if (!providerResult && request.missingProviderError && !reportedGaps.some((value) => value.points.length > 0)) {
       // A reason the service gave ("ADX listings have daily bars only.") says why; one that has no
       // listing for the symbol says it is not a ticker; otherwise no source answered. A coin trades
@@ -810,12 +834,12 @@ export class ProviderRouterHistoryRoutes {
       // history, and never reads as one ("No history provider available").
       const failed = coin || attempts.misses.failure !== undefined;
       throw noProviderError(failed ? `No source could load history for ${request.target.symbol} just now` : request.missingProviderError,
-        attempts.misses, request.target.symbol);
+        attempts.misses, listing);
     }
     // A window of dates no source could answer, because one failed rather than had nothing, is that failure:
     // an empty answer would read as no bars in the window (`history --from` printing "0 bars").
     if (!providerResult && attempts.misses.failure !== undefined && !reportedGaps.some((value) => value.points.length > 0)) {
-      throw noProviderError(`No source could load history for ${request.target.symbol} just now`, attempts.misses, request.target.symbol);
+      throw noProviderError(`No source could load history for ${request.target.symbol} just now`, attempts.misses, listing);
     }
     return withReportedGaps(providerResult?.value ?? { points: [], resolution: historyResolutionForInterval(request.interval) });
   }
@@ -852,36 +876,56 @@ export class ProviderRouterHistoryRoutes {
     }
   }
 
+  private async runHistoryFetch(
+    request: HistoryRequestDescriptor,
+    sourceKey: string,
+    hasMethod: boolean,
+    read: () => Promise<PriceHistoryResult | null | "malformed">,
+    policy: ReturnType<ProviderRouterCoreDeps["resolveProviderPolicy"]>,
+    onUnavailable?: (sourceKey: string, value: PriceHistoryResult) => void,
+    attempts?: HistoryAttempts,
+  ): Promise<PriceHistoryResult | null> {
+    if (!hasMethod) { recordHistoryOutcome(attempts, sourceKey, "missing-method"); return null; }
+    attempts?.pending.add(sourceKey);
+    try {
+      const fetched = await read();
+      if (fetched === null) { recordHistoryOutcome(attempts, sourceKey, "empty"); return null; }
+      if (fetched === "malformed") { recordHistoryOutcome(attempts, sourceKey, "malformed"); return null; }
+      const value = normalizeRequestResult({ ...fetched, sourceKey }, request);
+      if (hasUsablePriceHistory(value.points) && request.isFetchedValueStale(value)) { recordHistoryOutcome(attempts, sourceKey, "stale"); return null; }
+      recordHistoryOutcome(attempts, sourceKey, hasUsablePriceHistory(value.points) ? "success" : value.points.length ? "reported-gaps" : "empty");
+      onUnavailable?.(sourceKey, value);
+      if (!(await this.unadjustedAcrossSplit(value, request))) {
+        this.deps.cacheResource(request.identity.kind, request.identity.entityKey, request.identity.variantKey, sourceKey, value, policy);
+      }
+      return value;
+    } catch (error) { recordHistoryError(attempts, request, sourceKey, error); throw error; }
+  }
+
   private fetchBrokerHistory(
     request: HistoryRequestDescriptor,
     candidates: BrokerCandidate[],
     onUnavailable?: (sourceKey: string, value: PriceHistoryResult) => void,
     attempts?: HistoryAttempts,
   ): Promise<SourceResult<PriceHistoryResult> | null> {
-    return this.firstBrokerResult(candidates, async (candidate) => {
-      const sourceKey = this.deps.brokerSourceKey(candidate);
-      if (typeof candidate.broker[request.method] !== "function") { recordHistoryOutcome(attempts, sourceKey, "missing-method"); return null; }
-      attempts?.pending.add(sourceKey);
-      try {
+    return this.firstBrokerResult(candidates, (candidate) => this.runHistoryFetch(
+      request,
+      this.deps.brokerSourceKey(candidate),
+      typeof candidate.broker[request.method] === "function",
+      async () => {
         const fetched = await request.fetchBroker(candidate);
-        if (fetched === null) { recordHistoryOutcome(attempts, sourceKey, "empty"); return null; }
-        if (!Array.isArray(fetched)) { recordHistoryOutcome(attempts, sourceKey, "malformed"); return null; }
-        const value = normalizeRequestResult({ points: fetched, resolution: historyResolutionForInterval(request.interval), sourceKey,
-          ...(brokerHistoryOptions(candidate, request.context).length && isIntradayInterval(request.interval) ? { extendedHours: true } : {}) }, request);
-        if (hasUsablePriceHistory(value.points) && request.isFetchedValueStale(value)) { recordHistoryOutcome(attempts, sourceKey, "stale"); return null; }
-        recordHistoryOutcome(attempts, sourceKey, hasUsablePriceHistory(value.points) ? "success" : value.points.length ? "reported-gaps" : "empty");
-        onUnavailable?.(this.deps.brokerSourceKey(candidate), value);
-        this.deps.cacheResource(
-          request.identity.kind,
-          request.identity.entityKey,
-          request.identity.variantKey,
-          this.deps.brokerSourceKey(candidate),
-          value,
-          this.deps.resolveBrokerPolicy(request.cachePolicyKey, candidate.broker),
-        );
-        return value;
-      } catch (error) { recordHistoryError(attempts, request, sourceKey, error); throw error; }
-    }, historyCoverage(request));
+        if (fetched === null) return null;
+        if (!Array.isArray(fetched)) return "malformed";
+        return {
+          points: fetched,
+          resolution: historyResolutionForInterval(request.interval),
+          ...(brokerHistoryOptions(candidate, request.context).length && isIntradayInterval(request.interval) ? { extendedHours: true } : {}),
+        };
+      },
+      this.deps.resolveBrokerPolicy(request.cachePolicyKey, candidate.broker),
+      onUnavailable,
+      attempts,
+    ), historyCoverage(request));
   }
 
   private fetchProviderHistory(
@@ -889,30 +933,20 @@ export class ProviderRouterHistoryRoutes {
     onUnavailable?: (sourceKey: string, value: PriceHistoryResult) => void,
     attempts?: HistoryAttempts,
   ): Promise<SourceResult<PriceHistoryResult> | null> {
-    return this.firstProviderResult(async (provider) => {
-      const sourceKey = this.deps.providerSourceKey(provider);
-      if (typeof provider[request.method] !== "function" && typeof provider[`${request.method}WithMetadata`] !== "function") { recordHistoryOutcome(attempts, sourceKey, "missing-method"); return null; }
-      attempts?.pending.add(sourceKey);
-      try {
+    return this.firstProviderResult((provider) => this.runHistoryFetch(
+      request,
+      this.deps.providerSourceKey(provider),
+      typeof provider[request.method] === "function" || typeof provider[`${request.method}WithMetadata`] === "function",
+      async () => {
         const fetched = await request.fetchProvider(provider);
         noteProviderAnswer(attempts?.misses);
-        if (fetched === null) { recordHistoryOutcome(attempts, sourceKey, "empty"); return null; }
-        if (!Array.isArray(fetched.points)) { recordHistoryOutcome(attempts, sourceKey, "malformed"); return null; }
-        const value = normalizeRequestResult({ ...fetched, sourceKey }, request);
-        if (hasUsablePriceHistory(value.points) && request.isFetchedValueStale(value)) { recordHistoryOutcome(attempts, sourceKey, "stale"); return null; }
-        recordHistoryOutcome(attempts, sourceKey, hasUsablePriceHistory(value.points) ? "success" : value.points.length ? "reported-gaps" : "empty");
-        onUnavailable?.(this.deps.providerSourceKey(provider), value);
-        this.deps.cacheResource(
-          request.identity.kind,
-          request.identity.entityKey,
-          request.identity.variantKey,
-          this.deps.providerSourceKey(provider),
-          value,
-          this.deps.resolveProviderPolicy(request.cachePolicyKey, provider),
-        );
-        return value;
-      } catch (error) { recordHistoryError(attempts, request, sourceKey, error); throw error; }
-    }, historyCoverage(request), request.context?.historyRecovery
+        if (fetched === null) return null;
+        return Array.isArray(fetched.points) ? fetched : "malformed";
+      },
+      this.deps.resolveProviderPolicy(request.cachePolicyKey, provider),
+      onUnavailable,
+      attempts,
+    ), historyCoverage(request), request.context?.historyRecovery
       ? this.deps.providersInPriorityOrder().filter((provider) => this.deps.providerSourceKey(provider) === request.context!.historyRecovery!.sourceKey)
       : undefined);
   }

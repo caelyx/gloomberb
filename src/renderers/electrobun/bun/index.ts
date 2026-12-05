@@ -15,21 +15,18 @@ import { scheduleDesktopRelaunch } from "./desktop/relaunch";
 import { settleInstallerFolder } from "./desktop/installer-folder";
 import { ensureInstallRecords } from "./desktop/install-records";
 import { runWebviewScriptsOffThread } from "./window/webview-script-thread";
+import { errorMessage } from "../../../utils/errors";
 
 console.log = (...args) => console.error(...args);
 console.info = (...args) => console.error(...args);
 console.warn = (...args) => console.error(...args);
 
-// The Bun process has no Debug pane. An error logged here, such as a plugin
-// that failed to import, would otherwise be invisible outside the view's
-// marketplace row; the launcher log is where a desktop user can look.
+// The Bun process has no Debug pane.
 debugLog.mirrorToConsole({ minLevel: "error" });
 
 setConfigStoreHost(nodeConfigStoreHost);
 
-// Electrobun exits this process on an uncaught exception; the listener goes
-// ahead of it and spools the report for the next launch. Nothing is sent
-// before the config, and its off switch, has been read.
+// Electrobun exits this process on an uncaught exception; the listener goes ahead of it and spools the report for the next launch.
 installProcessCrashListeners();
 
 // Before any window opens: on Windows each message to a window is a script
@@ -37,27 +34,23 @@ installProcessCrashListeners();
 runWebviewScriptsOffThread();
 
 // A Windows install from before Electrobun 2 lives in the installer's folder.
-// Its last update put this build in Electrobun's folder, the only one
-// Electrobun 2 updates: the installer's folder is retired in the background.
 void settleInstallerFolder({
   platform: process.platform,
   execPath: process.execPath,
   homeDir: homedir(),
   localAppData: process.env.LOCALAPPDATA,
 }).catch((error: unknown) => {
-  console.error("[desktop] could not retire the installer's folder", error instanceof Error ? error.message : String(error));
+  console.error("[desktop] could not retire the installer's folder", errorMessage(error));
 });
 
-// An install from before the rename runs from Gloomberb.app, where its updater
-// put this build. It takes the new name and opens again from there before any
-// window shows. Anywhere else this returns without touching the disk.
+// An install from before the rename runs from Gloomberb.app, where its updater put this build.
 const appRename = await renameLegacyMacApp({
   execPath: process.execPath,
   platform: process.platform,
   homeDir: homedir(),
   pathEnv: process.env.PATH ?? "",
 }).catch((error: unknown) => {
-  console.error("[desktop] could not give the app its new name", error instanceof Error ? error.message : String(error));
+  console.error("[desktop] could not give the app its new name", errorMessage(error));
   return null;
 });
 if (appRename?.kind === "renamed") {
@@ -81,11 +74,9 @@ void ensureInstallRecords({
   channelRoot: () => Updater.appDataFolder(),
 });
 
-function readOpenUrlEvent(event: unknown): string | null {
+function readOpenUrlEvent(event: unknown): unknown {
   const data = event && typeof event === "object" ? (event as { data?: unknown }).data : null;
-  if (!data || typeof data !== "object") return null;
-  const url = (data as { url?: unknown }).url;
-  return typeof url === "string" && url ? url : null;
+  return data && typeof data === "object" ? (data as { url?: unknown }).url : undefined;
 }
 
 const backend = new DesktopBackend();
@@ -96,10 +87,11 @@ Electrobun.events.on("context-menu-clicked", (event: unknown) => {
   backend.selectContextMenuItem(message);
 });
 
+// The SDK holds a link that comes before this listener, such as the one that
+// started the app, and hands it over now; the backend keeps it until the main
+// window can show it.
 Electrobun.events.on("open-url", (event: unknown) => {
-  const url = readOpenUrlEvent(event);
-  if (!url) return;
-  backend.openDeepLink(url);
+  backend.openDeepLink(readOpenUrlEvent(event));
 });
 
 const applicationMenuMayRun = createApplicationMenuGate();

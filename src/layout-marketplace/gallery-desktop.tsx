@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { matchesNavigationKey, useKeybindings } from "../app/keybindings";
+import { useSearchFocusUp } from "../components/input-search-bar";
 import {
   getPaneSidebarWidth,
   getPaneSidebarWidthRange,
@@ -15,7 +17,7 @@ import { useShortcut } from "../react/input";
 import { t, tf } from "../i18n";
 import { useThemeColors } from "../theme/theme-context";
 import { Box, ScrollBox, Text, TextAttributes, useUiCapabilities, type InputRenderable } from "../ui";
-import { clipToDisplayWidth, displayWidth } from "../utils/format";
+import { displayWidth } from "../utils/format";
 import { isPlainKey } from "../utils/keyboard";
 import type { GallerySearchState, LayoutGalleryController } from "./gallery";
 import { MiniWorkspace } from "./mini-workspace";
@@ -35,10 +37,7 @@ const PAGE_STEP = 10;
 type ScrollableRow = { matches?(selector: string): boolean; scrollIntoView?(options: { block: "nearest" }): void };
 type RowKeyEvent = { key?: string; preventDefault?: () => void; stopPropagation?: () => void };
 
-/**
- * The cursor row scrolls into view when the keyboard moves it. A row the
- * pointer highlighted stays put, so hovering never slides the list.
- */
+/** The cursor row scrolls into view when the keyboard moves it. */
 function useCursorRowInView(selected: boolean) {
   const rowRef = useRef<ScrollableRow | null>(null);
   useEffect(() => {
@@ -59,17 +58,6 @@ function sectionLabel(title: string, count: number): string {
   return tf("{title} ({count})", { title: t(title), count: String(count) });
 }
 
-/**
- * A header's label in `room` cells with its count kept: a long name gives up
- * its own end, so the row never reads `Your layouts (1`.
- */
-function fitSectionLabel(title: string, count: number, room: number): string {
-  const label = sectionLabel(title, count);
-  if (displayWidth(label) <= room) return label;
-  const total = displayWidth(` (${count})`);
-  return `${clipToDisplayWidth(t(title), Math.max(1, room - total))} (${count})`;
-}
-
 /** A collapsible group header, the same row the chat sidebar uses. */
 function SidebarSection({
   title,
@@ -88,7 +76,9 @@ function SidebarSection({
   return (
     <Box height={1} width={width} flexDirection="row" flexShrink={0} style={ROW_INSET}>
       <ActionRow
-        label={fitSectionLabel(title, count, width - SECTION_HEADER_CHROME)}
+        // A long name gives up its own end, never its count: the row never reads `Your layouts (1`.
+        label={sectionLabel(title, count)}
+        keepEnd={` (${count})`}
         expanded={expanded}
         width={Math.max(1, width - 1)}
         onPress={onToggle}
@@ -127,7 +117,6 @@ function EntryRow({
   const colors = useThemeColors();
   const rowRef = useCursorRowInView(selected);
   const panes = summarizeLayoutPanes(entry.layout, controller.panes);
-  const missing = panes.filter((pane) => pane.missing).length;
   const select = () => controller.select(entry.id);
   const activate = () => (entry.kind === "owned" ? controller.activate(entry) : controller.install(entry));
 
@@ -179,7 +168,6 @@ function EntryRow({
             {entry.name}
           </Text>
           <Box flexGrow={1} minWidth={0} />
-          {missing > 0 && <Text fg={colors.warning}>!</Text>}
           <Text> </Text>
         </Box>
       )}
@@ -376,6 +364,8 @@ export function LayoutGalleryDesktop({
   ], [collapsed, controller.community, controller.owned, controller.teamSections]);
 
   const focusSearch = search?.focus ?? (() => setLocalSearchActive(true));
+  const bindings = useKeybindings();
+  const isSearchUp = useSearchFocusUp();
 
   // Unscoped on purpose: a scoped handler would outrank the pane menu opened
   // over the gallery, and j/k belong to that menu while it is open.
@@ -383,8 +373,8 @@ export function LayoutGalleryDesktop({
     if (event.targetEditable || searchActive || visibleEntries.length === 0) return;
     const index = visibleEntries.findIndex((entry) => entry.id === selected?.id);
     const step = (delta: number) => (index < 0 ? 0 : index + delta);
-    const target = isPlainKey(event, "down", "j") ? step(1)
-      : isPlainKey(event, "up", "k") ? step(-1)
+    const target = matchesNavigationKey(bindings, "down", event) ? step(1)
+      : matchesNavigationKey(bindings, "up", event) ? step(-1)
       : isPlainKey(event, "home") ? 0
       : isPlainKey(event, "end") ? visibleEntries.length - 1
       : isPlainKey(event, "pageup") ? step(-PAGE_STEP)
@@ -394,7 +384,7 @@ export function LayoutGalleryDesktop({
     event.preventDefault();
     event.stopPropagation();
     // Up from the first row goes back to the search above the list.
-    if (event.name === "up" && index === 0) {
+    if (index === 0 && isSearchUp(event)) {
       focusSearch();
       return;
     }

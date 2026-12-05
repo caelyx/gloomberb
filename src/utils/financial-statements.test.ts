@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import {
-  coalesceFinancialPeriodAliases, fillDate, fillDateText, filledPeriodPublications, filledPeriodsNote, halfYearGrowthPeriod, hasOlderStatements, mergeFinancialStatementRows, reportsHalfYearly, stalePeriodNote, statementHistoryNotes,
+  coalesceFinancialPeriodAliases, fillDate, fillDateText, filledPeriodPublications, filledPeriodsNote, halfYearGrowthPeriod, mergeFinancialStatementRows, reportsHalfYearly, stalePeriodNote, statementHistoryNotes,
 } from "./financial-statements";
-import { computeTTM } from "../plugins/builtin/ticker-detail/financials/aggregation";
+import { computeTTM } from "../plugins/builtin/equities/ticker-detail/financials/aggregation";
+import { filedSourceChoices } from "../plugins/builtin/equities/ticker-detail/financials/filed-sources";
+import { financialColumnMonths } from "../plugins/builtin/equities/ticker-detail/financials/model";
 import { exchangeResultsNotes, matchExchangeResults } from "./exchange-results";
+import { filedFigureSource, filedFigureSourceText } from "./filed-figure-source";
 import type { FinancialStatement } from "../types/financials";
+import { ESTIMATED_PER_SHARE_NOTE, estimatedPerShareNote, isEstimatedPerShare, withEstimateMark } from "./estimated-per-share";
 
 test("period evidence follows the selected fiscal date without inventing field availability", () => {
   const dateEvidence = { accessionNumber: "0000909832-26-000050", filed: "2026-06-04", startDate: "2026-02-16" };
@@ -179,6 +183,29 @@ describe("mergeFinancialStatementRows", () => {
     expect(merged).toHaveLength(1);
     expect(merged[0]?.date).toBe("2025-06-28");
   });
+
+  // Gloom Cloud estimates EPS from net income to common over the average share count where none was reported.
+  test("an estimated EPS keeps its marker beside the figure it marks, and never beside another copy's reported one", () => {
+    const perShareDerived = { method: "net-income-over-average-shares" as const, netIncomeCommonStockholders: 7_161e6,
+      shares: [1_167e6, 1_167e6] as [number, number], from: "2024-12-31", fields: ["eps" as const, "basicEps" as const, "basicShares" as const] };
+    const estimated: FinancialStatement = { date: "2025-12-31", currency: "EUR", netIncomeCommonStockholders: 7_161e6,
+      eps: 6.1359, basicEps: 6.1359, basicShares: 1_167e6, perShareDerived };
+    const reported: FinancialStatement = { date: "2025-12-31", currency: "EUR", netIncomeCommonStockholders: 7_161e6, eps: 6.1, basicEps: 6.14 };
+    // The reader: a marked line with a figure; the mark leads its text, never a missing one's.
+    expect([isEstimatedPerShare(estimated), isEstimatedPerShare(estimated, "dilutedShares"), isEstimatedPerShare({ ...estimated, eps: undefined })])
+      .toEqual([true, false, false]);
+    expect([withEstimateMark("6.14", true), withEstimateMark("—", true), withEstimateMark("6.14", false)]).toEqual(["≈6.14", "—", "6.14"]);
+    expect(estimatedPerShareNote([reported, estimated], ["totalRevenue"])).toBeNull();
+    expect(estimatedPerShareNote([reported, estimated], ["eps"])).toBe(ESTIMATED_PER_SHARE_NOTE);
+
+    // An estimate kept over a reported copy stays marked; a reported figure kept over an estimate does not take its marker.
+    expect(mergeFinancialStatementRows([estimated], [reported])[0]).toMatchObject({ eps: 6.1359, perShareDerived });
+    const kept = mergeFinancialStatementRows([reported], [estimated])[0]!;
+    expect([kept.eps, kept.basicEps, kept.basicShares, kept.perShareDerived]).toEqual([6.1, 6.14, 1_167e6, { ...perShareDerived, fields: ["basicShares"] }]);
+    // A copy with no EPS of its own takes the estimate, marked.
+    const income = { date: "2025-12-31", currency: "EUR", totalRevenue: 36_800e6 };
+    expect(mergeFinancialStatementRows([income], [estimated])[0]).toMatchObject({ eps: 6.1359, perShareDerived });
+  });
 });
 
 
@@ -218,14 +245,14 @@ describe("statementHistoryNotes", () => {
     // A trailing-twelve-months column has no date; the oldest year is the oldest period end.
     expect(statementHistoryNotes("annual", ["TTM", "2025-12-31", "2024-12-31", "2023-12-31"], "KO", true)).toEqual([
       "annual history from 2023; older years not served",
-      "earlier years, one metric at a time: gloom fn GF KO --period annual --periods 40",
+      "earlier revenue: gloom fn GF KO --period annual --periods 40",
     ]);
     // GF holds nothing older (IAG on LSE starts in 2022 there too): no pointer to the same years.
     expect(statementHistoryNotes("annual", ["2024-06-30", "2025-06-30"], "SAN:EPA", false))
-      .toEqual(["annual history from 2024; older years not available for this listing"]);
+      .toEqual(["annual history from 2024; no earlier revenue in GF's latest 40 periods"]);
     expect(statementHistoryNotes("quarterly", ["2026-06-30", "2025-03-28"], "KO", true)).toEqual([
       "quarterly history from 2025-03-28; older quarters not served",
-      "earlier quarters, one metric at a time: gloom fn GF KO --period quarterly --periods 40",
+      "earlier revenue: gloom fn GF KO --period quarterly --periods 40",
     ]);
     // Unknown (the history was not read in time): nothing is said of older quarters.
     expect(statementHistoryNotes("quarterly", ["2025-03-28"], "KO", null)).toEqual([]);
@@ -234,26 +261,6 @@ describe("statementHistoryNotes", () => {
     expect(statementHistoryNotes("annual", ["TTM"], "KO", true)).toEqual([]);
   });
 
-  test("hasOlderStatements reads the extended history for a period older than the report's oldest", async () => {
-    const extended = { annualStatements: [{ date: "2019-12-31" }, { date: "2023-12-31" }], quarterlyStatements: [{ date: "2025-03-31" }] };
-    const load = async () => extended;
-    expect(await hasOlderStatements(load, "annual", ["TTM", "2024-12-31", "2023-12-31"])).toBe(true);
-    expect(await hasOlderStatements(load, "annual", ["2019-12-31", "2023-12-31"])).toBe(false);
-    expect(await hasOlderStatements(load, "quarterly", ["2025-03-31"])).toBe(false);
-    // Nothing dated to compare against, or a failed read: unknown.
-    expect(await hasOlderStatements(load, "annual", ["TTM"])).toBeNull();
-    expect(await hasOlderStatements(async () => { throw new Error("down"); }, "annual", ["2023-12-31"])).toBeNull();
-  });
-
-  test("hasOlderStatements stops waiting at its deadline, so a slow history leaves the report on time", async () => {
-    let answer: (value: { annualStatements: FinancialStatement[]; quarterlyStatements: FinancialStatement[] }) => void = () => {};
-    const slow = () => new Promise<{ annualStatements: FinancialStatement[]; quarterlyStatements: FinancialStatement[] }>((resolve) => { answer = resolve; });
-    const started = Date.now();
-    expect(await hasOlderStatements(slow, "annual", ["2023-12-31"], 20)).toBeNull();
-    expect(Date.now() - started).toBeLessThan(1_000);
-    // The answer arriving after it changes nothing.
-    answer({ annualStatements: [{ date: "2019-12-31" }], quarterlyStatements: [] });
-  });
 });
 
 test("reportsHalfYearly: an Australian or New Zealand listing, or periods half a year apart", () => {
@@ -374,6 +381,19 @@ describe("periods read from a results announcement", () => {
     expect(exchangeResultsNotes(results, [{ periodEnd: "2026-06-30", published: "2026-09-24" }])).toHaveLength(1);
   });
 
+  test("IDX quarter dates come from the current report and preserve catalogue provenance", () => {
+    const earlier = { ...report, source: "idx" as const, publishedAt: "2026-07-23T02:00:00Z" };
+    const current = { ...earlier, publishedAt: "2026-10-30T02:00:00Z", dateBasis: "catalogue" as const };
+    const quarter: FinancialStatement = {
+      date: "2026-09-30", currency: "IDR", netIncome: 5e9,
+      filledFrom: { source: "results", fields: ["netIncome"], documents: [earlier, current],
+        lines: { netIncome: { document: 1, page: null, subtractDocument: 0 } }, derived: "9 months minus 6 months" },
+    };
+    expect(fillDate(quarter)).toEqual({ label: "catalogue", date: "2026-10-30" });
+    expect(filledPeriodPublications([quarter])).toEqual([]);
+    expect(filledPeriodsNote([quarter])).toContain("IDX catalogue date 2026-10-30");
+  });
+
   test("a later period's comparative column is dated by that period's first announcement, never by a report published after it", () => {
     // Pop Mart's H1 2025: the 2026 interim report's comparative column (published 2026-09-24).
     const prior: FinancialStatement = { ...half, date: "2025-06-30", filledFrom: { ...half.filledFrom!, documents: [report] } };
@@ -464,5 +484,114 @@ describe("expense lines served blank", () => {
     const [other] = mergeFinancialStatementRows([served], [{ ...saved, sellingGeneralAndAdministration: 2.1e9 }]);
     expect(other!.sellingGeneralAndAdministration).toBe(2.1e9);
     expect(filledPeriodsNote([other!])).toBeNull();
+  });
+});
+
+test("an undated MOPS report is dated by first observation without a publication date", () => {
+  const statement: FinancialStatement = {
+    date: "2026-06-30",
+    currency: "TWD",
+    netIncome: 63_839_675_000,
+    filledFrom: {
+      source: "results",
+      fields: ["netIncome"],
+      documents: [{
+        source: "mops",
+        kind: "interim_report",
+        title: "2881 2026 Q2 consolidated financial statements",
+        url: "https://mopsov.twse.com.tw/server-java/t164sb01?step=3&SYEAR=2026&file_name=tifrs-fr2-m1-fh-cr-2881-2026Q2.html",
+        firstObserved: true,
+        publishedAt: "2026-11-25T14:30:00Z",
+        fetchedAt: "2026-11-26T02:00:00Z",
+      }],
+      lines: { netIncome: { document: 0, page: null } },
+    },
+  };
+  expect(fillDateText(fillDate(statement)!)).toBe("first observed 2026-11-25");
+  expect(filledPeriodPublications([statement])).toEqual([]);
+});
+
+describe("a filed figure's source", () => {
+  // Foxconn Industrial Internet (601138), Q3 FY26 operating cash flow: nine months less six, as the two reports print them.
+  const q3Report = {
+    source: "cninfo" as const, kind: "quarterly_results" as const, title: "富士康工业互联网股份有限公司2026年第三季度报告",
+    url: "https://static.cninfo.com.cn/finalpage/2026-10-30/1225639532.PDF", publishedAt: "2026-10-29T07:57:30.000Z", fetchedAt: "2026-11-27T01:52:50.709Z",
+  };
+  const interim = { ...q3Report, kind: "interim_results" as const, title: "富士康工业互联网股份有限公司2026年半年度报告",
+    url: "https://static.cninfo.com.cn/finalpage/2026-08-12/1225468066.PDF", publishedAt: "2026-08-11T08:55:00.000Z" };
+  const quarter = (line: NonNullable<Extract<FinancialStatement["filledFrom"], { source: "results" }>["lines"]["operatingCashFlow"]>): FinancialStatement => ({
+    date: "2026-09-30", currency: "CNY", operatingCashFlow: -4_175_873_000, freeCashFlow: -9_171_800_000, totalAssets: 1e11,
+    filledFrom: { source: "results", fields: ["operatingCashFlow", "totalAssets"], documents: [q3Report, interim],
+      lines: { operatingCashFlow: line, totalAssets: { document: 0, page: 7, value: 1e11 } }, derived: "9 months to 2026-09-30 − 6 months to 2026-06-30" },
+  });
+
+  test("a derived quarter names both years to date with their filings, pages and figures, and the subtraction", () => {
+    const served = quarter({ document: 0, page: 12, value: 3_215_590_000, subtract: { document: 1, page: 83, value: 7_391_463_000 }, subtractDocument: 1 });
+    const source = filedFigureSource(served, "operatingCashFlow", 3)!;
+    expect(source).toMatchObject({ periodEnd: "2026-09-30", value: -4_175_873_000, derived: "9 months to 2026-09-30 − 6 months to 2026-06-30" });
+    expect(source.operands).toEqual([
+      { sign: 1, months: 9, periodEnd: "2026-09-30", value: 3_215_590_000, location: { kind: "page", page: 12 },
+        filing: { name: "quarterly results", title: q3Report.title, date: "2026-10-29", dateLabel: "published", url: `${q3Report.url}#page=12` } },
+      { sign: -1, months: 6, periodEnd: "2026-06-30", value: 7_391_463_000, location: { kind: "page", page: 83 },
+        filing: { name: "interim results", title: interim.title, date: "2026-08-11", dateLabel: "published", url: `${interim.url}#page=83` } },
+    ]);
+    expect(filedFigureSourceText(source, "Q3 FY26", "operating cash flow", "CNY")).toBe(
+      "Q3 FY26 operating cash flow -4,175,873,000 CNY = 3,215,590,000 for 9 months to 2026-09-30 (quarterly results published 2026-10-29, page 12: "
+      + `${q3Report.url}#page=12) less 7,391,463,000 for 6 months to 2026-06-30 (interim results published 2026-08-11, page 83: ${interim.url}#page=83).`);
+    // A balance in the same row is its own filing's figure at the period's end; a line the statements source gave has no source.
+    expect(filedFigureSource(served, "totalAssets", 3)?.operands).toEqual([{ sign: 1, months: 0, periodEnd: "2026-09-30", value: 1e11,
+      location: { kind: "page", page: 7 }, filing: expect.objectContaining({ url: `${q3Report.url}#page=7` }) }]);
+    expect(filedFigureSource(served, "freeCashFlow", 3)).toBeNull();
+    expect(filedFigureSource({ ...served, date: "TTM" }, "operatingCashFlow", 12)).toBeNull();
+  });
+
+  test("a response without the operands' figures or the subtracted page still names both periods and filings", () => {
+    const old = filedFigureSource(quarter({ document: 0, page: 12, subtractDocument: 1 }), "operatingCashFlow", 3)!;
+    expect(old.operands.map(({ months, periodEnd, value, location, filing }) => [months, periodEnd, value, location, filing?.url]))
+      .toEqual([[9, "2026-09-30", null, { kind: "page", page: 12 }, `${q3Report.url}#page=12`], [6, "2026-06-30", null, null, interim.url]]);
+    // Figures that no longer give the table's (a row converted after it was filled) are left out, never shown beside it.
+    const converted = filedFigureSource({ ...quarter({ document: 0, page: 12, value: 3_215_590_000, subtract: { document: 1, page: 83, value: 7_391_463_000 } }), operatingCashFlow: -580e6 }, "operatingCashFlow", 3)!;
+    expect(converted.operands.map(({ value }) => value)).toEqual([null, null]);
+  });
+
+  test("every other source kind degrades to what it carries", () => {
+    // A Taiwan XBRL fact from a report served without a link, a spreadsheet cell, and the ASX's key statistics page.
+    const mops: FinancialStatement = { date: "2026-06-30", currency: "TWD", netIncome: 63.8e9, filledFrom: { source: "results", fields: ["netIncome"],
+      documents: [{ source: "mops", kind: "interim_report", title: "2881 2026 Q2 consolidated financial statements", publishedAt: "2026-11-25T14:30:00Z", firstObserved: true, fetchedAt: "2026-11-26T02:00:00Z" } as never],
+      lines: { netIncome: { document: 0, page: null, xbrl: { concept: "ifrs-full:ProfitLossAttributableToOwnersOfParent", context: "From20260401To20260630" } } } } };
+    expect(filedFigureSource(mops, "netIncome", 3)?.operands[0]).toMatchObject({ months: 3, location: { kind: "xbrl", concept: "ifrs-full:ProfitLossAttributableToOwnersOfParent" },
+      filing: { name: "interim report", dateLabel: "first observed", date: "2026-11-25", url: null } });
+    const idx: FinancialStatement = { date: "2026-09-30", currency: "IDR", netIncome: 5e9, filledFrom: { source: "results", fields: ["netIncome"],
+      documents: [{ ...interim, source: "idx", url: "https://www.idx.co.id/report.xlsx" }], lines: { netIncome: { document: 0, page: null, location: { sheet: "4220000", cell: "C14" } } }, derived: "9 months minus 6 months" } };
+    expect(filedFigureSource(idx, "netIncome", 3)).toMatchObject({ derived: "9 months minus 6 months", operands: [
+      { months: null, periodEnd: "2026-09-30", location: { kind: "cell", sheet: "4220000", cell: "C14" }, filing: { url: "https://www.idx.co.id/report.xlsx" } },
+      { months: null, periodEnd: null, filing: null }] });
+    const asx: FinancialStatement = { date: "2026-06-30", currency: "AUD", totalRevenue: 4.35e9,
+      filledFrom: { source: "asx", page: "https://www.asx.com.au/markets/company/EVN", retrievedAt: "2026-10-22T01:00:00.000Z", fields: ["totalRevenue"] } };
+    expect(filedFigureSource(asx, "totalRevenue", 12)?.operands[0]).toMatchObject({ months: 12, value: 4.35e9,
+      filing: { name: "ASX key statistics", date: "2026-10-22", dateLabel: "read", url: "https://www.asx.com.au/markets/company/EVN" } });
+  });
+
+  test("a blank or withheld line opens nothing, and a filed figure runs for its own row's months or its column's", () => {
+    const served = quarter({ document: 0, page: 12, value: 3_215_590_000, subtract: { document: 1, page: 83, value: 7_391_463_000 } });
+    expect(filedFigureSource({ ...served, totalAssets: undefined }, "totalAssets", 3)).toBeNull();
+    expect(filedFigureSource({ ...served, withheld: { totalAssets: { reason: "below-zero" } } } as FinancialStatement, "totalAssets", 3)).toBeNull();
+    // A half filled into the quarterly list says so (periodMonths); a row that does not runs for its column's header.
+    const half: FinancialStatement = { date: "2026-06-30", currency: "CNY", operatingCashFlow: 7_391_463_000,
+      filledFrom: { source: "results", fields: ["operatingCashFlow"], documents: [interim], lines: { operatingCashFlow: { document: 0, page: 83 } }, periodMonths: 6 } };
+    expect(financialColumnMonths(half, "quarterly")).toBe(6);
+    expect(filedFigureSource(half, "operatingCashFlow", 3)?.operands[0]?.months).toBe(6);
+    const { periodMonths: _, ...year } = half.filledFrom as Extract<FinancialStatement["filledFrom"], { source: "results" }>;
+    const annual = { ...half, filledFrom: year };
+    expect([financialColumnMonths(annual, "quarterly"), financialColumnMonths(annual, "annual")]).toEqual([3, 12]);
+    expect(filedFigureSource(annual, "operatingCashFlow", financialColumnMonths(annual, "annual"))?.operands[0]?.months).toBe(12);
+  });
+
+  test("each Open Filing choice is its column's, even beside another column ending the same day", () => {
+    // A filled half and the statements source's quarter both end 2026-06-30.
+    const source = filedFigureSource(quarter({ document: 0, page: 12, subtractDocument: 1 }), "operatingCashFlow", 3)!;
+    const { choices, urls } = filedSourceChoices([{ column: 0, period: "Q2 FY26", source }, { column: 1, period: "H1 FY26", source }]);
+    expect(new Set(choices.map(({ id }) => id)).size).toBe(4);
+    expect(urls.get(choices[2]!.id)).toBe(`${q3Report.url}#page=12`);
   });
 });

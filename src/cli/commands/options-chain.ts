@@ -4,16 +4,17 @@ import type { DataProvider } from "../../types/data-provider";
 import type { CliListing } from "../listing-arg";
 import { cliStyles, cliTerminalWidth, wrapText } from "../../utils/cli-output";
 import { isFiniteNumber } from "../../utils/guards";
-import { calculateOptionGreeks, ivSolvedNote, solveChainVolatilities } from "../../plugins/builtin/options/analytics";
-import { optionQuoteSide } from "../../plugins/builtin/options/market-reference";
+import { calculateOptionGreeks, ivSolvedNote, solveChainVolatilities } from "../../plugins/builtin/derivatives/options/analytics";
+import { isStaleOptionLast, optionQuoteSide } from "../../plugins/builtin/derivatives/options/market-reference";
 import { withQuotesUnderIntrinsicMarked } from "../../plugins/builtin/shared/volatility";
 import {
-  formatModelSpotPrice, modelSpotLabel, optionModelSpot, type OptionModelSpot,
-} from "../../plugins/builtin/options/model-spot";
+  formatModelSpotPrice, formatSpotTime, modelSpotLabel, optionModelSpot, type OptionModelSpot,
+} from "../../plugins/builtin/derivatives/options/model-spot";
 import {
-  chainOpenInterestAsOf, loadListedOpenInterest, openInterestAsOfLabel, type OpenInterestAsOf, statedOpenInterestAsOf,
-} from "../../plugins/builtin/options/open-interest-as-of";
-import { DEFAULT_OPTION_CALC_DRAFT } from "../../plugins/builtin/options-calculator/model";
+  chainOpenInterestAsOf, loadListedOpenInterest, openInterestAsOfLabel, type OpenInterestAsOf, statedOpenInterestAsOf, volumeSessionLabel,
+} from "../../plugins/builtin/derivatives/options/open-interest-as-of";
+import { DEFAULT_OPTION_CALC_DRAFT } from "../../plugins/builtin/derivatives/options-calculator/model";
+import { isMarkedChain, optionChainAsOf, optionIvFields } from "../../plugins/builtin/shared/volatility/option-export";
 import { expiryIsoDate, OPTION_EXPIRATION_PLACEHOLDER, parseOptionExpiration, settlementStampTime } from "../../utils/option-expiry";
 import { loadModelDividendYield } from "../../market-data/model-dividend-yield";
 import { formatUtcTime } from "../../utils/utc-time";
@@ -102,10 +103,7 @@ export const MARKED_OPTION_FIELDS = {
   mark: "price in USD; iv; delta and gamma per 1.00 move in the underlying; vega per volatility point and theta per calendar day, in USD.",
 } as const;
 
-/** Whether a venue marks the chain's contracts itself (Deribit): its IV and greeks are then used as they are. */
-export function isMarkedChain(chain: OptionsChain): boolean {
-  return [...chain.calls, ...chain.puts].some((contract) => contract.mark != null);
-}
+export { isMarkedChain };
 
 /** The coin a chain's premiums are quoted in (BTC), when a venue quotes them in one. */
 export function chainCoinCurrency(chain: OptionsChain): string | null {
@@ -131,6 +129,7 @@ export const OPTION_VOLATILITY_FIELDS = {
  */
 function optionModelFigures(chain: OptionsChain, inputs: OptionModelInputs): Map<OptionContract, OptionModelFigures> {
   const figures = new Map<OptionContract, OptionModelFigures>();
+  const marked = isMarkedChain(chain);
   const expirations = new Set([...chain.calls, ...chain.puts].map((contract) => contract.expiration));
   for (const expiration of expirations) {
     const slice: OptionsChain = {
@@ -141,11 +140,11 @@ function optionModelFigures(chain: OptionsChain, inputs: OptionModelInputs): Map
     const volatilities = solveChainVolatilities(slice, inputs.spot, inputs.dividendYield, inputs.now);
     for (const [side, contracts] of [["call", slice.calls], ["put", slice.puts]] as const) {
       for (const contract of contracts) {
-        const volatility = volatilities.byStrike.get(contract.strike);
+        const filled = volatilities.filled.has(contract.strike);
+        const { iv, ivSource } = optionIvFields(contract, marked ? undefined : volatilities.byStrike.get(contract.strike), filled);
         const delta = calculateOptionGreeks(contract, side, inputs.spot, inputs.dividendYield, volatilities)?.delta;
-        const iv = volatility != null && Number.isFinite(volatility) && volatility > 0 ? volatility : null;
         figures.set(contract, {
-          iv, ivFilled: iv != null && volatilities.filled.has(contract.strike),
+          iv, ivFilled: ivSource === "filled",
           delta: delta != null && Number.isFinite(delta) ? delta : null,
         });
       }
@@ -193,7 +192,7 @@ export async function loadOptionModelInputs(
 }
 
 /** The chain with each contract's modeled `iv` and `delta` added; every provider field is kept. */
-export function chainWithModelFigures(chain: OptionsChain, inputs: OptionModelInputs): OptionsChain {
+function chainWithModelFigures(chain: OptionsChain, inputs: OptionModelInputs): OptionsChain {
   const figures = optionModelFigures(chain, inputs);
   const add = (contract: OptionContract) => ({ ...contract, iv: figures.get(contract)?.iv ?? null, ivFilled: figures.get(contract)?.ivFilled ?? false,
     delta: figures.get(contract)?.delta ?? null });
@@ -209,8 +208,18 @@ export interface OptionsChainBasis {
   spot: OptionModelSpot | null;
   dividendYield: number | null;
   openInterest: OpenInterestAsOf | null;
+  /** The US session the chain's volume counts (`optionQuoteSession`), dated beside the open interest's. */
+  volumeSession?: string | null;
   /** A strike's IV is filled from its neighbours (`chainHasFilledIv`), which the closing line says. */
   ivFilled?: boolean;
+  /** No strike's IV could be solved (`chainHasSolvedIv`), which the closing line says why. */
+  ivUnsolved?: boolean;
+  staleSnapshot?: boolean;
+}
+
+/** Whether any contract has an IV, solved or filled: a chain whose out-of-the-money side nobody bids has none. */
+export function chainHasSolvedIv(chain: OptionsChain): boolean {
+  return [...chain.calls, ...chain.puts].some((contract) => (contract as OptionContract & OptionModelFigures).iv != null);
 }
 
 /** Whether any contract's IV was read off the neighbouring strikes (see `ChainVolatilities.filled`). */
@@ -246,10 +255,10 @@ export async function loadOptionsChainOpenInterest(symbol: string, chain: Option
 
 /**
  * The line under the chain: `Greeks at spot 89.79 (close Mon 12 Oct 20:00 UTC), dividend yield 2.34%, rate 4% · IV solved from quote mids ·
- * OI as of Fri 9 Oct`, with `, ~ filled from neighbouring strikes` after the IV when a strike has no quote to solve from.
+ * Volume for Fri 9 Oct · OI as of Thu 8 Oct`, with `, ~ filled from neighbouring strikes` after the IV when a strike has no quote to solve from.
  * An open interest whose date cannot be established says why. A chain its
  * venue marks says whose marks they are: `Deribit marks: IV and greeks at
- * each expiry's forward, rate 0%; $ is the BTC price at the forward · OI live, Thu 22 Oct 22:42 UTC`.
+ * each expiry's forward, rate 0%; $ is the BTC price at the forward · OI as of Thu 22 Oct 22:42 UTC`.
  */
 export function optionsBasisFootnote(basis: OptionsChainBasis, chain?: OptionsChain): string {
   const parts: string[] = [];
@@ -261,7 +270,7 @@ export function optionsBasisFootnote(basis: OptionsChainBasis, chain?: OptionsCh
     const settles = [...chain.calls, ...chain.puts].map((contract) => settlementStampTime(contract.expiration)).find(Boolean);
     if (settles) parts.push(`expiries settle ${settles}`);
     const asOf = chain.asOf ? Date.parse(chain.asOf) : Number.NaN;
-    parts.push(Number.isFinite(asOf) ? `OI live, ${formatUtcTime(new Date(asOf).toISOString())}` : openInterestAsOfLabel(basis.openInterest));
+    parts.push(Number.isFinite(asOf) ? `OI as of ${formatUtcTime(new Date(asOf).toISOString())}` : openInterestAsOfLabel(basis.openInterest));
     return parts.join(" · ");
   }
   // An adjusted contract delivers something other than 100 shares: the fund's price values none of it.
@@ -269,15 +278,20 @@ export function optionsBasisFootnote(basis: OptionsChainBasis, chain?: OptionsCh
     parts.push("adjusted: each delivers what its Deliverable says, so no IV or delta is read at the fund's price");
   } else if (basis.spot) {
     parts.push(`Greeks at spot ${formatModelSpotPrice(basis.spot.price)} (${modelSpotLabel(basis.spot)}), `
+      + (basis.staleSnapshot ? `valuation ${formatSpotTime(basis.spot.valuationTime)}, ` : "")
       // An unknown yield is valued as none, and says so rather than read as a stated 0%.
       + `dividend yield ${basis.dividendYield == null ? "unknown (valued at 0%)" : `${Number((basis.dividendYield * 100).toFixed(2))}%`}, `
       + `rate ${Number((OPTION_MODEL_RATE * 100).toFixed(2))}%`);
-    parts.push(ivSolvedNote(basis.ivFilled === true));
+    parts.push(ivSolvedNote(basis.ivFilled === true, basis.ivUnsolved !== true));
   }
   // A quote that cannot be priced is shown, and its IV cell says why it values nothing.
   if (chain && [...chain.calls, ...chain.puts].some((contract) => contract.quoteStale)) {
     parts.push("stale: quoted before the session or under intrinsic, no IV or delta");
   }
+  if (chain && [...chain.calls, ...chain.puts].some(isStaleOptionLast)) {
+    parts.push("stale Last: no session volume and the last trade is far outside the bid and ask");
+  }
+  if (basis.volumeSession) parts.push(volumeSessionLabel(basis.volumeSession));
   const oi = basis.openInterest;
   parts.push(oi?.date ? openInterestAsOfLabel(oi)
     : oi?.listedDate && oi.compared > 0
@@ -292,23 +306,34 @@ export function optionsBasisFields(basis: OptionsChainBasis) {
     spot: basis.spot?.price ?? null,
     spotBasis: basis.spot ? basis.spot.basis === "close" ? "close" : basis.spot.session ?? "last" : null,
     spotAsOf: basis.spot ? new Date(basis.spot.observedAt).toISOString() : null,
+    volumeSession: basis.volumeSession ?? null,
     openInterestAsOf: basis.openInterest?.date ?? null,
   };
 }
 
-export function optionRows(chain: OptionsChain) {
+export function optionsChainExport(chain: OptionsChain) {
+  const asOf = optionChainAsOf(chain.asOf);
+  const record = (contract: OptionContract) => {
+    const modeled = contract as OptionContract & Partial<OptionModelFigures>;
+    return { ...contract, ...optionIvFields(contract, modeled.iv, modeled.ivFilled), expiry: expiryIsoDate(contract.expiration), asOf };
+  };
+  return { ...chain, calls: chain.calls.map(record), puts: chain.puts.map(record) };
+}
+
+export function optionRows(chain: ReturnType<typeof optionsChainExport>) {
   const contracts = [
     ...chain.calls.map((contract) => ({ side: "call", contract })),
     ...chain.puts.map((contract) => ({ side: "put", contract })),
   ];
   return contracts.map(({ side, contract }) => {
-    const modeled = contract as OptionContract & Partial<OptionModelFigures>;
+    const modeled = contract as typeof contract & Partial<OptionModelFigures>;
     return {
       side,
       contract: contract.contractSymbol,
       strike: contract.strike,
       // A contract that never traded has no last price, which the provider sends as 0: no 0 is shown or exported.
       last: Number.isFinite(contract.lastPrice) && contract.lastPrice > 0 ? contract.lastPrice : null,
+      lastStale: isStaleOptionLast(contract),
       bid: contract.bid,
       ask: contract.ask,
       volume: contract.volume,
@@ -316,11 +341,12 @@ export function optionRows(chain: OptionsChain) {
       // A stale quote (from before the session, or under intrinsic) is shown but values nothing.
       iv: contract.quoteStale ? null : modeled.iv ?? null,
       // Solved from the strike's quote, or filled from its neighbours when it has none to solve from; a venue's own mark is neither.
-      ivSource: contract.quoteStale ? "stale quote" : modeled.iv == null ? null : contract.mark ? "mark" : modeled.ivFilled ? "filled" : "solved",
+      ivSource: modeled.ivSource ?? null,
       delta: contract.quoteStale ? null : modeled.delta ?? null,
       quoteStale: contract.quoteStale === true,
       ...(contract.adjusted ? { root: contract.adjusted.root, deliverable: contract.adjusted.deliverable } : {}),
-      expiration: expiryIsoDate(contract.expiration),
+      expiration: contract.expiry,
+      chainAsOf: contract.asOf,
       // A venue's marks and coin prices (Deribit), beside the dollar ones.
       ...(contract.mark ? {
         mark: contract.mark.price, gamma: contract.mark.gamma, vega: contract.mark.vega, theta: contract.mark.theta,
@@ -350,7 +376,8 @@ export function formatOptionGammaCell(value: unknown): string {
 }
 
 /** The last trade's price; a dash for a contract that never traded, as the OMON table shows it. */
-export function formatOptionLastCell(value: unknown): string {
+export function formatOptionLastCell(value: unknown, row?: Record<string, unknown>): string {
+  if (row?.lastStale === true) return "stale";
   return isFiniteNumber(value) && value > 0 ? String(value) : "—";
 }
 

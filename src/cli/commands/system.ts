@@ -4,15 +4,17 @@ import { versionCommand } from "./version";
 import { saveConfig } from "../../data/config/store";
 import { layoutWindowCounts } from "../../layout/pane-manager/transient";
 import { builtinPluginGroupMembers } from "../../plugins/ownership";
+import { lazyBuiltinPlugins } from "../../plugins/catalog-lazy";
 import type { AppConfig, TelemetryConfig } from "../../types/config";
 import { canonicalTimeZone } from "../../utils/utc-time";
 import type { CsvDecimal } from "../../utils/csv";
 import { parseCsvDecimal } from "../options";
 import { readBaseCurrency } from "../../utils/base-currency";
 import { NIGHTLY_CHANNEL_SUMMARY, parseUpdateChannel, withUpdateChannel } from "../../updater/channel";
-import type { CliCommandDef } from "../../types/plugin";
+import type { CliCommandDef, GloomPlugin } from "../../types/plugin";
 import type { BuiltinCliCommandDef } from "../command-options";
-import { withCliServices, withConfigData } from "../context";
+import { initCliServices, withCliServices, withConfigData } from "../context";
+import type { CliServicesContext } from "../types";
 import { CLI_COMMAND_GROUPS } from "../help";
 import { dryRunNote, formatBytes, formatStatusCell } from "../helpers";
 import { cliStyles, cliTerminalWidth, renderSection, renderTable, wrapText } from "../../utils/cli-output";
@@ -25,13 +27,29 @@ import {
   describeKeybindingsForCli,
   KEYBINDINGS_CONFIG_KEY,
 } from "./keybindings";
+import { errorMessage } from "../../utils/errors";
 
 const DOCTOR_COUNT_UNITS: Record<string, string> = { plugins: "loaded", capabilities: "registered" };
+
+function registeredPluginInfo({ services, config }: CliServicesContext, plugin: GloomPlugin) {
+  const registry = services.pluginRegistry;
+  return {
+    id: plugin.id,
+    name: plugin.name,
+    version: plugin.version,
+    enabled: !config.disabledPlugins.includes(plugin.id),
+    panes: registry.getPluginPaneIds(plugin.id).length,
+    templates: registry.getPluginPaneTemplateIds(plugin.id).length,
+    capabilities: registry.capabilities.manifests().filter((manifest) => (
+      registry.getCapabilityPluginId(manifest.id) === plugin.id
+    )).length,
+  };
+}
+
 /** Automatic crash reports and anonymous usage counts, keyed by their field in `telemetry`. */
 const TELEMETRY_CONFIG_KEYS = {
   "telemetry.crashReports": "crashReports",
   "telemetry.usage": "usage",
-  "telemetry.attention": "attention",
 } as const satisfies Record<string, keyof TelemetryConfig>;
 type TelemetryConfigKey = keyof typeof TELEMETRY_CONFIG_KEYS;
 /** The one-time GitHub star line in the terminal's status bar. */
@@ -101,21 +119,6 @@ function describeBaseCurrency(value: unknown): string {
 
 function describeTimezone(value: unknown): string {
   return typeof value === "string" && value ? value : "not set, times print in UTC alone";
-}
-
-/** What `config get telemetry.attention` prints while the setting is untouched. */
-const ATTENTION_DEFAULT = "default";
-
-/**
- * Attention Counts as set, not as "on": unset is the default, which counts an
- * account only once the app has shown it its notice, so it is not `true`.
- */
-function attentionSetting(telemetry: TelemetryConfig | undefined): boolean | typeof ATTENTION_DEFAULT {
-  return telemetry?.attention ?? ATTENTION_DEFAULT;
-}
-
-function describeAttentionSetting(value: unknown): string {
-  return value === ATTENTION_DEFAULT ? "default: on once the app has shown its notice" : describeConfigValue(value);
 }
 
 function describeConfigValue(value: unknown): string {
@@ -238,7 +241,7 @@ export function createSystemCliCommands(): CliCommandDef[] {
           });
         });
       } catch (error) {
-        checks.push({ check: "runtime", status: "error", detail: error instanceof Error ? error.message : String(error) });
+        checks.push({ check: "runtime", status: "error", detail: errorMessage(error) });
       }
       ctx.printResult({ data: checks }, {
         columns: [
@@ -264,7 +267,6 @@ export function createSystemCliCommands(): CliCommandDef[] {
         "config set theme <id>",
         "config set telemetry.crashReports false",
         "config set telemetry.usage false",
-        "config set telemetry.attention false",
         "config set starPrompt.enabled false",
         "config set timezone <Region/City>|none",
         "config set updates.channel stable|nightly",
@@ -345,7 +347,6 @@ export function createSystemCliCommands(): CliCommandDef[] {
           valueFlashingEnabled: context.config.valueFlashingEnabled,
           "telemetry.crashReports": context.config.telemetry?.crashReports !== false,
           "telemetry.usage": context.config.telemetry?.usage !== false,
-          "telemetry.attention": attentionSetting(context.config.telemetry),
           [STAR_PROMPT_CONFIG_KEY]: context.config.starPrompt?.enabled !== false,
           [TIMEZONE_CONFIG_KEY]: context.config.timezone ?? null,
           [UPDATE_CHANNEL_CONFIG_KEY]: context.config.updates?.channel ?? "stable",
@@ -362,7 +363,6 @@ export function createSystemCliCommands(): CliCommandDef[] {
               ...(key === TIMEZONE_CONFIG_KEY ? { format: describeTimezone } : {}),
               ...(key === CSV_DECIMAL_CONFIG_KEY ? { format: describeCsvDecimal } : {}),
               ...(key === "baseCurrency" ? { format: describeBaseCurrency } : {}),
-              ...(key === "telemetry.attention" ? { format: describeAttentionSetting } : {}),
             })),
           });
           return;
@@ -384,7 +384,7 @@ export function createSystemCliCommands(): CliCommandDef[] {
               : key === TIMEZONE_CONFIG_KEY ? describeTimezone(data.value)
                 : key === CSV_DECIMAL_CONFIG_KEY ? describeCsvDecimal(data.value)
                 : key === "baseCurrency" ? describeBaseCurrency(data.value)
-                  : key === "telemetry.attention" ? describeAttentionSetting(data.value) : describeConfigValue(data.value),
+                  : describeConfigValue(data.value),
           });
           return;
         }
@@ -406,14 +406,18 @@ export function createSystemCliCommands(): CliCommandDef[] {
                 [KEYBINDINGS_CONFIG_KEY]: describeKeybindingsForCli(result.config),
               },
             }, {
-              text: (data) => `Set ${key} to ${describeConfigValue(data.value)}.${dryRunNote(data.dryRun)}`,
+              text: (data) => [
+                `Set ${key} to ${describeConfigValue(data.value)}.${dryRunNote(data.dryRun)}`,
+                ...data[KEYBINDINGS_CONFIG_KEY].issues.map((issue) => cliStyles.warning(issue)),
+              ].join("\n"),
             });
             return;
           }
           if (!EDITABLE_CONFIG_KEYS.includes(key)) {
             ctx.fail(`Config key "${key}" is not editable from the CLI.`, `Editable keys: ${EDITABLE_CONFIG_KEYS.join(", ")}, keybindings.*`);
           }
-          if ((isTelemetryConfigKey(key) || key === STAR_PROMPT_CONFIG_KEY) && value !== "true" && value !== "false") {
+          // Any other word would be saved as false: `valueFlashingEnabled on` turned flashing off.
+          if (isBooleanConfigKey(key) && value !== "true" && value !== "false") {
             ctx.fail(`Usage: gloom config set ${key} true|false`);
           }
           if (key === UPDATE_CHANNEL_CONFIG_KEY && !parseUpdateChannel(value)) {
@@ -547,22 +551,23 @@ export function createSystemCliCommands(): CliCommandDef[] {
   const pluginCommand: BuiltinCliCommandDef = {
     name: "plugin",
     description: "Inspect, turn on or off, link, or check any plugin",
-    // `link` and `doctor` take a checkout's path.
+    // `info`, `link` and `doctor` take a checkout's path.
     keepsArgAsTyped: () => true,
     help: {
       group: CLI_COMMAND_GROUPS.plugins,
       usage: [
         "plugin list",
-        "plugin info <id>",
+        "plugin info <folder-or-id|path>",
         "plugin enable <id>",
         "plugin disable <id>",
-        "plugin doctor [id-or-path]",
+        "plugin doctor [folder-or-id|path]",
         "plugin link <path>",
       ],
       sections: [{
         title: "Naming a plugin",
         lines: [
-          "Every plugin command takes an installed plugin's id or its folder, as gloom plugins lists them.",
+          "info, update, remove and doctor use the folder or the id in gloom.json, as gloom plugins lists them. Use the folder for a plugin without a manifest id.",
+          "info reads external metadata without loading the plugin. For a local checkout, pass a path such as ./my-plugin.",
         ],
       }, {
         title: "Developing a plugin",
@@ -575,8 +580,20 @@ export function createSystemCliCommands(): CliCommandDef[] {
     },
     execute: async (args, ctx) => {
       const action = args[0] ?? "list";
-      // These work on the folder, not the running registry, so a plugin that
-      // fails to load can still be inspected and repaired.
+      if (action === "info") {
+        const name = requireArg(args[1], "Usage: gloom plugin info <folder-or-id|path>", ctx);
+        if (name === "debug" || lazyBuiltinPlugins.some((plugin) => plugin.id === name)) {
+          await withCliServices(() => initCliServices(), async (services) => {
+            const plugin = services.services.pluginRegistry.allPlugins.get(name);
+            if (!plugin) return ctx.fail(`Plugin "${name}" is not available.`);
+            ctx.printResult({ data: registeredPluginInfo(services, plugin) });
+          });
+        } else {
+          const { readPluginInfo } = await import("./plugins");
+          ctx.printResult({ data: readPluginInfo(name) });
+        }
+        return;
+      }
       if (action === "doctor") {
         const { doctorPlugins } = await import("./plugins");
         const reports = await doctorPlugins(args[1]);
@@ -605,41 +622,19 @@ export function createSystemCliCommands(): CliCommandDef[] {
         return;
       }
       await withCliServices(ctx, async (services) => {
-        const pluginRows = () => [...services.services.pluginRegistry.allPlugins.values()].map((plugin) => ({
-          id: plugin.id,
-          name: plugin.name,
-          version: plugin.version,
-          enabled: !services.config.disabledPlugins.includes(plugin.id),
-          panes: services.services.pluginRegistry.getPluginPaneIds(plugin.id).length,
-          templates: services.services.pluginRegistry.getPluginPaneTemplateIds(plugin.id).length,
-          capabilities: services.services.pluginRegistry.capabilities.manifests().filter((manifest) => (
-            services.services.pluginRegistry.getCapabilityPluginId(manifest.id) === plugin.id
-          )).length,
-        }));
-
-        // An installed plugin by its folder too: `gloom install` names the
-        // folder for the repository (`gloom-hackernews`), and `gloom plugins`
-        // shows it beside the id (`hackernews`).
-        const pluginId = async (name: string): Promise<string> => {
-          if (services.services.pluginRegistry.allPlugins.has(name) || builtinPluginGroupMembers(name)) return name;
-          const { installedPluginDirectoriesById, installedPluginRegistryId } = await import("../../plugins/installer");
-          const [directory, ...others] = await installedPluginDirectoriesById(name);
-          if (!directory || others.length > 0) return name;
-          return await installedPluginRegistryId(directory) ?? name;
-        };
-
         if (action === "list") {
-          ctx.printResult({ data: pluginRows() });
-          return;
-        }
-        if (action === "info") {
-          const id = await pluginId(requireArg(args[1], "Usage: gloom plugin info <id>", ctx));
-          const row = pluginRows().find((plugin) => plugin.id === id);
-          if (!row) ctx.fail(`Plugin "${id}" is not available.`);
-          ctx.printResult({ data: row });
+          ctx.printResult({ data: [...services.services.pluginRegistry.allPlugins.values()]
+            .map((plugin) => registeredPluginInfo(services, plugin)) });
           return;
         }
         if (action === "enable" || action === "disable") {
+          const pluginId = async (name: string): Promise<string> => {
+            if (services.services.pluginRegistry.allPlugins.has(name) || builtinPluginGroupMembers(name)) return name;
+            const { installedPluginDirectoriesNamed, installedPluginRegistryId } = await import("../../plugins/installer");
+            const [directory, ...others] = installedPluginDirectoriesNamed(name);
+            if (!directory || others.length > 0) return name;
+            return await installedPluginRegistryId(directory) ?? name;
+          };
           const id = await pluginId(requireArg(args[1], `Usage: gloom plugin ${action} <id>`, ctx));
           // A retired id that now names a group of built-ins switches all of them.
           const targetIds = builtinPluginGroupMembers(id) ?? [id];

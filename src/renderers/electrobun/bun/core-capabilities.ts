@@ -4,8 +4,10 @@ import {
   type CapabilityOperation,
   type PluginCapability,
 } from "../../../capabilities";
+import { BROKER_SIGN_IN_CAPABILITY_ID } from "../../../capabilities/service-capabilities";
+import { localBrokerLoopbackHost } from "../../../brokers/signed-in/loopback";
 import type { AppServices } from "../../../core/app-services";
-import { diskNotesFilesIO, isNotesFile } from "../../../plugins/builtin/notes/files";
+import { diskNotesFilesIO, isNotesFile } from "../../../plugins/builtin/app/notes/files";
 import type { BrokerAdapter } from "../../../types/broker";
 import type { AppConfig, BrokerInstanceConfig } from "../../../types/config";
 import { errorMessage } from "../../../utils/errors";
@@ -77,8 +79,8 @@ function resolveBrokerInstance(
 
 function brokerStatus(options: CoreCapabilityOptions, broker: BrokerAdapter, instanceId: string) {
   const instance = options.getConfig().brokerInstances.find((entry) => entry.id === instanceId);
-  if (!instance) return { state: "disconnected" as const, updatedAt: Date.now() };
-  return broker.getStatus?.(instance) ?? { state: "disconnected" as const, updatedAt: Date.now() };
+  const status = instance ? broker.getStatus?.(instance) : undefined;
+  return status ?? { state: "disconnected" as const, reported: false, updatedAt: 0 };
 }
 
 function invokeBrokerOperation(
@@ -234,8 +236,41 @@ function createNotesFilesCapability(): PluginCapability {
   };
 }
 
+/**
+ * The desktop view's listener for a broker sign-in that comes back to this
+ * device (Robinhood): only this process can listen on a port, so the view
+ * asks it to, and takes the broker's answer from here.
+ */
+function createBrokerSignInCapability(): PluginCapability | null {
+  const host = localBrokerLoopbackHost();
+  if (!host) return null;
+  return {
+    id: BROKER_SIGN_IN_CAPABILITY_ID,
+    kind: "broker-sign-in",
+    name: "Broker Sign-In",
+    operations: {
+      listen: op(() => host.listen(), "action"),
+      take: op((input: any) => host.take(
+        requireString(input.id, "Listener id"),
+        requireString(input.state, "Sign-in state"),
+        typeof input.waitMs === "number" ? input.waitMs : 0,
+      ), "action"),
+      release: op(async (input: any) => {
+        await host.release(requireString(input.id, "Listener id"), optionalString(input.url) ?? null);
+        return null;
+      }, "action"),
+      close: op(async (input: any) => {
+        await host.close(requireString(input.id, "Listener id"));
+        return null;
+      }, "action"),
+    },
+  };
+}
+
 export function registerElectrobunCoreCapabilities(options: CoreCapabilityOptions): void {
   const registry = options.getServices().pluginRegistry.capabilities;
   registry.register(DESKTOP_CORE_PLUGIN_ID, createBrokerCapability(options));
   registry.register(DESKTOP_CORE_PLUGIN_ID, createNotesFilesCapability());
+  const signIn = createBrokerSignInCapability();
+  if (signIn) registry.register(DESKTOP_CORE_PLUGIN_ID, signIn);
 }

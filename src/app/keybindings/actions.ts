@@ -1,14 +1,18 @@
-/**
- * Every built-in action a key can be bound to, with the chords it ships with.
- * The ids are what `config.json` and the CLI use, so they read as actions, not
- * as the keys they happen to sit on today.
- */
+/** Every built-in action a key can be bound to, with the chords it ships with. */
 export type CoreKeybindingActionId =
+  | "navigate-left"
+  | "navigate-right"
+  | "navigate-up"
+  | "navigate-down"
+  | "navigate-prev-view"
+  | "navigate-next-view"
   | "command-bar"
   | "ticker-search"
   | "help"
   | "function-help"
   | "switch-layout"
+  | `switch-layout-${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`
+  | "full-view"
   | "focus-next-pane"
   | "focus-prev-pane"
   | "refresh-ticker"
@@ -38,7 +42,7 @@ export type CoreKeybindingActionId =
   | "window-move-mode"
   | "window-resize-mode";
 
-type KeybindingActionCategory = "Global Keys" | "Pane Management";
+type KeybindingActionCategory = "Global Keys" | "Pane Management" | "Navigation" | "Layouts";
 
 export interface KeybindingActionDef {
   id: CoreKeybindingActionId;
@@ -46,6 +50,8 @@ export interface KeybindingActionDef {
   /** Help text. Kept in English here; the help pane translates it. */
   description: string;
   defaults: readonly string[];
+  /** A direct saved-layout binding; zero based, independent of the key pressed. */
+  layoutIndex?: number;
   /** Default chords the terminal adds after `defaults`, for keys only a terminal needs. */
   terminalDefaults?: readonly string[];
   /** Only the desktop app has this action; the terminal hides the row. */
@@ -112,13 +118,19 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDef[] = [
   },
   {
     id: "switch-layout",
-    category: "Global Keys",
+    category: "Layouts",
     description: "Switch saved layouts by number.",
     defaults: ["CmdOrCtrl+Digit"],
-    // A terminal without the kitty protocol never sends Control with a digit
-    // (Ctrl+1 arrives as 1, Ctrl+3 as Esc), but it sends Alt+1. A browser
-    // keeps Alt+1 for its own tabs, and a Mac types ¡ with it.
+    // A terminal without the kitty protocol never sends Control with a digit (Ctrl+1 arrives as 1, Ctrl+3 as Esc), but it sends Alt+1.
     terminalDefaults: ["Alt+Digit"],
+  },
+  {
+    id: "full-view",
+    category: "Layouts",
+    description: "Open Ask, or go back to the layout.",
+    // The digit before the layouts' own, as its tab is before theirs.
+    defaults: ["CmdOrCtrl+0"],
+    desktopOnly: true,
   },
   {
     id: "focus-next-pane",
@@ -184,9 +196,7 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDef[] = [
     id: "pane-next-tab",
     category: "Pane Management",
     description: "Show the next tab of the focused pane's stack.",
-    // Tab moves between panes and passes the tabs a stack hides; these step
-    // through them. Ctrl+PageDown is the tab key of browsers and editors and
-    // reaches most terminals; Ctrl+Tab, where the host can tell it from Tab.
+    // Tab moves between panes and passes the tabs a stack hides; these step through them.
     defaults: ["Ctrl+PageDown", "Ctrl+Tab"],
   },
   {
@@ -263,9 +273,7 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDef[] = [
     id: "pane-ask",
     category: "Pane Management",
     description: "Ask Gloom about the focused pane, in a new conversation with the pane attached.",
-    // A for ask. Alt+A first, because it reaches most terminals, where
-    // Ctrl+Shift+A is often the terminal's own select all; the desktop app
-    // advertises the chord on its platform modifier.
+    // A for ask.
     defaults: ["Alt+A", "CmdOrCtrl+Shift+A"],
   },
   {
@@ -303,6 +311,49 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDef[] = [
     category: "Pane Management",
     description: "Enter window resize mode.",
     defaults: ["CmdOrCtrl+Shift+R"],
+  },
+  ...Array.from({ length: 9 }, (_, index): KeybindingActionDef => ({
+    id: `switch-layout-${index + 1}` as CoreKeybindingActionId,
+    category: "Layouts",
+    description: `Switch to saved layout ${index + 1}.`,
+    defaults: [],
+    layoutIndex: index,
+  })),
+  {
+    id: "navigate-left",
+    category: "Navigation",
+    description: "Move left or select the previous tab.",
+    defaults: ["H", "Left"],
+  },
+  {
+    id: "navigate-right",
+    category: "Navigation",
+    description: "Move right or select the next tab.",
+    defaults: ["L", "Right"],
+  },
+  {
+    id: "navigate-up",
+    category: "Navigation",
+    description: "Move up through rows, fields or content.",
+    defaults: ["K", "Up"],
+  },
+  {
+    id: "navigate-down",
+    category: "Navigation",
+    description: "Move down through rows, fields or content.",
+    defaults: ["J", "Down"],
+  },
+  {
+    id: "navigate-prev-view",
+    category: "Navigation",
+    description: "Show the previous nested view.",
+    defaults: ["{"],
+  },
+  {
+    id: "navigate-next-view",
+    category: "Navigation",
+    description: "Show the next nested view.",
+    defaults: ["}"],
   },
 ];
 

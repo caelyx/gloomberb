@@ -47,10 +47,8 @@ interface UseShellPaneCaptureOptions {
 }
 
 /**
- * Binds Share, which copies a pane's link, and Report a Bug, which posts its
- * picture, with the `capturePaneImage` and `promptDialog` they are built on.
- * The desktop and the web paint the pane's DOM; the terminal draws the cells
- * it shows, kitty charts included.
+ * Binds Share, which copies a pane's link, and Report a Bug, which posts its picture, with the
+ * `capturePaneImage` and `promptDialog` they are built on.
  */
 export function useShellPaneCapture(options: UseShellPaneCaptureOptions): void {
   const { pluginRegistry } = options;
@@ -82,8 +80,7 @@ export function useShellPaneCapture(options: UseShellPaneCaptureOptions): void {
         pane.instance,
         state.paneState[paneId] ?? {},
         resolveTickerForPane(state, paneId),
-        state.tickers,
-        pinnedTabTime(state),
+        { tickers: state.tickers, pinnedTime: pinnedTabTime(state), config: state.config },
         paneShareItemFor({ pane, state, registry: pluginRegistry, personal: personalData !== null }),
       ) : null,
       personalData,

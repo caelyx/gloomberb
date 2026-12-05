@@ -29,6 +29,7 @@ import { createLiveDragStore, IDLE_DRAG, type LiveDockGeometry, type LiveDragSto
 import type { MagnetDistances } from "./magnets";
 import { sameDropZone, type DropZoneMetrics, type DropZoneState } from "./drop-zones";
 import { beginLiveResize, createCatchUp } from "../../../../ui/live-resize";
+import { useNativeRenderer } from "../../../../ui";
 import type { WindowEditState } from "../../window-edit/mode";
 import type { PaneHeaderQuickSetting } from "../../pane/header";
 import { useShellActiveDrag } from "../active-drag";
@@ -64,8 +65,12 @@ export interface ShellMouseEvent {
   x: number;
   y: number;
   button?: number;
+  /** Where a drag reads the pointer, in cells: to the fraction of a cell on the desktop. */
   preciseX?: number;
   preciseY?: number;
+  /** Terminal, where it reports pixels: the pointer in px from the screen's corner. */
+  pixelX?: number;
+  pixelY?: number;
   /** Desktop: where the browser predicts the pointer a moment later, for drawing only. */
   predictedX?: number;
   predictedY?: number;
@@ -101,6 +106,21 @@ export interface ShellDragRuntimeState {
   updateDragPartners: (next: ReadonlyMap<string, FloatingRect> | null) => void;
 }
 
+/** Whether a moved or resized window would be drawn where it already is. */
+function sameFloatingRect(a: FloatingRect, b: FloatingRect): boolean {
+  return sameRect(a, b) && a.zIndex === b.zIndex;
+}
+
+function samePartners(a: ReadonlyMap<string, FloatingRect> | null, b: ReadonlyMap<string, FloatingRect> | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [paneId, rect] of a) {
+    const other = b.get(paneId);
+    if (!other || !sameFloatingRect(rect, other)) return false;
+  }
+  return true;
+}
+
 function sameDragPreview(a: DragPreview | null, b: DragPreview | null): boolean {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind || !sameRect(a.rect, b.rect)) return false;
@@ -132,11 +152,17 @@ export function useShellDragRuntimeState({
   // second, and size-driven renders elsewhere wait for its end.
   const [catchUp] = useState(() => createCatchUp(() => live.catchUp()));
   const endLiveResizeRef = useRef<(() => void) | null>(null);
+  // The terminal draws a drag's frames as they come, for as long as it lasts.
+  const nativeRenderer = useNativeRenderer();
+  const stopFollowingRef = useRef<(() => void) | null>(null);
   const finishLiveResize = useCallback(() => {
     catchUp.cancel();
     const end = endLiveResizeRef.current;
     endLiveResizeRef.current = null;
     end?.();
+    const stopFollowing = stopFollowingRef.current;
+    stopFollowingRef.current = null;
+    stopFollowing?.();
   }, [catchUp]);
   useEffect(() => finishLiveResize, [finishLiveResize]);
 
@@ -145,6 +171,8 @@ export function useShellDragRuntimeState({
     const floating = next
       ? { paneId: next.paneId, rect: constrainFloatingRectToBounds(next.rect, width, contentHeight) }
       : null;
+    // The pointer reports more often than a pane changes place: a terminal that reports pixels sends one for each, some eight to a cell.
+    if (floating && current.floating?.paneId === floating.paneId && sameFloatingRect(current.floating.rect, floating.rect)) return;
     // A desktop pane being moved or resized follows by restyling itself
     // (`move`); its start and end, and every terminal frame, redraw through React.
     const follows = nativePaneChrome
@@ -161,6 +189,7 @@ export function useShellDragRuntimeState({
 
   const updateDragPartners = useCallback((next: ReadonlyMap<string, FloatingRect> | null) => {
     const current = live.get();
+    if (samePartners(current.partners, next)) return;
     // Like the resized window: restyled on the desktop once they have started following.
     if (nativePaneChrome && next && current.partners && current.paneResize) live.move({ partners: next });
     else live.set({ partners: next });
@@ -168,9 +197,7 @@ export function useShellDragRuntimeState({
 
   const updateDividerPreview = useCallback((next: DividerPreviewState | null, dock: LiveDockGeometry | null = null) => {
     const current = live.get().divider;
-    // The desktop divider and the panes on both sides follow by restyling
-    // themselves; React hears only that it started or ended, and the panes'
-    // content catches up a few times a second.
+    // The desktop divider and the panes on both sides follow by restyling themselves.
     if (nativePaneChrome && next && current?.pathKey === next.pathKey) {
       live.move({ divider: next, dock });
       if (dock) catchUp.request();
@@ -194,11 +221,12 @@ export function useShellDragRuntimeState({
     finishLiveResize();
     dragRef.current = drag;
     if (nativePaneChrome && drag.type !== "pane-drag") endLiveResizeRef.current = beginLiveResize();
+    stopFollowingRef.current = nativeRenderer.followPointer?.() ?? null;
     live.set({
       paneDrag: drag.type === "pane-drag" ? { paneId: drag.paneId, mode: drag.mode } : null,
       paneResize: drag.type === "float-resize" ? { paneId: drag.paneId } : null,
     });
-  }, [finishLiveResize, live, nativePaneChrome]);
+  }, [finishLiveResize, live, nativePaneChrome, nativeRenderer]);
 
   const endDrag = useCallback(() => {
     dragRef.current = null;
@@ -241,8 +269,8 @@ interface UseShellPointerRuntimeOptions {
   focusPane: (paneId: string) => void;
   focusedPaneId: string | null;
   handleFloatingClose: (paneId: string) => void;
-  /** How close a moving or resizing pane's edge comes to another before it sticks, in cells. */
-  magnetDistances: MagnetDistances;
+  /** How close a moving or resizing pane's edge comes to another before it sticks, in cells; null in the terminal, which has no magnets. */
+  magnetDistances: MagnetDistances | null;
   /** The size of the drop targets a moving pane is offered, in cells. */
   dropZoneMetrics: DropZoneMetrics;
   restoreFullscreen: () => void;
@@ -264,6 +292,8 @@ interface UseShellPointerRuntimeOptions {
   selectWindowModePane: (paneId: string) => void;
   setHoveredMenuItemId: Dispatch<SetStateAction<string | null>>;
   setMenuState: Dispatch<SetStateAction<ActionMenuState | null>>;
+  /** The shell's own box: what the terminal's pointer handlers are on. */
+  shellRef: { readonly current: unknown };
   transientFocusActive: boolean;
   updateWindowModePreviewLayout: (nextLayout: LayoutConfig, paneId?: string) => void;
   visibleFloatingPanes: VisibleFloatingPane[];
@@ -300,6 +330,7 @@ export function useShellPointerRuntime({
   selectWindowModePane,
   setHoveredMenuItemId,
   setMenuState,
+  shellRef,
   transientFocusActive,
   updateWindowModePreviewLayout,
   visibleFloatingPanes,
@@ -349,6 +380,7 @@ export function useShellPointerRuntime({
     selectWindowModePane,
     setHoveredMenuItemId,
     setMenuState,
+    shellRef,
     transientFocusActive,
     visibleFloatingPanes,
     floatingOrder: visibleLayout.floating,

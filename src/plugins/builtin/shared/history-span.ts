@@ -1,11 +1,7 @@
 import type { StatItem } from "../../../components/ui";
+import { formatDay } from "../../../utils/day-format";
 
-/**
- * The dates a range of a dated history shows. A range that reaches back past
- * the history's first date (ALL always does) shows the whole history, which
- * is said with those dates: 10Y and ALL of a series that starts in 1946 are
- * told apart by 1946.
- */
+/** The dates a range of a dated history shows. */
 export interface HistorySpan {
   /** The first and last dates the range shows. */
   start: string;
@@ -15,9 +11,8 @@ export interface HistorySpan {
 }
 
 /**
- * The span of `shown`, the points a range keeps of a history whose first
- * date is `historyStart`; null when the range shows nothing. `windowMs` is
- * the range's length, null for the whole history.
+ * The span of `shown`, the points a range keeps of a history whose first date is `historyStart`; null
+ * when the range shows nothing.
  */
 export function historySpan(
   historyStart: string,
@@ -51,5 +46,5 @@ export function historyStartNotice(name: string, range: string, span: HistorySpa
 
 /** The same in a pane's detail figures: the history's dates, beside the range figures they bound. */
 export function historySpanStat(span: HistorySpan | null): StatItem | null {
-  return span?.whole ? { id: "history", label: "History", value: span.start, detail: `to ${span.end}` } : null;
+  return span?.whole ? { id: "history", label: "History", value: formatDay(span.start), detail: `to ${formatDay(span.end)}` } : null;
 }

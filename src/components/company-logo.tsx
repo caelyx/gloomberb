@@ -1,11 +1,11 @@
 import { createElement } from "react";
-import { Box, ImageSurface, Text, TextAttributes, useUiCapabilities } from "../ui";
+import { Box, ImageSurface, useUiCapabilities } from "../ui";
 import { cloudLogoPath, type CloudLogoKind } from "../api-client/paths";
 import { getCloudApiBaseUrl } from "../api-client/request";
 import { resolveAssetDisplayKind } from "../market-data/market/format";
 import { colors } from "../theme/colors";
 import type { DataTableCell } from "./ui/data-table";
-import { LogoMark, type LogoMarkProps } from "./ui/logo-mark";
+import { LogoInitial, LogoMark, type LogoMarkProps } from "./ui/logo-mark";
 import { canonicalExchange, canonicalTickerKey, isUsEquityExchange } from "../utils/exchanges";
 import { tickerHasListingSuffix } from "../sources/listing-symbols";
 import { isRoundTheClockCoin } from "../utils/crypto-pair";
@@ -36,6 +36,7 @@ export function resolveCompanyLogoSrc(input: {
 /** What a row's logo stands for: a company's listing or a coin. */
 export interface CompanyLogoSubject {
   symbol: string;
+  exchange?: string;
   /** `CRYPTO` draws the coin's logo; any other listing but cash and contracts, the company's. */
   assetCategory?: string;
   /** Its initial stands in while there is no logo; the symbol's without a name. */
@@ -47,9 +48,9 @@ export interface CompanyLogoSubject {
  * web: the logo Gloom Cloud serves for its ticker, and its initial on the
  * same tile when there is none, so a missing logo moves nothing.
  */
-export function CompanyLogoMark({ symbol, assetCategory, name, size }: CompanyLogoSubject & Pick<LogoMarkProps, "size">) {
+export function CompanyLogoMark({ symbol, assetCategory, exchange, name, size }: CompanyLogoSubject & Pick<LogoMarkProps, "size">) {
   return createElement(LogoMark, {
-    src: resolveCompanyLogoSrc({ symbol, assetCategory }),
+    src: resolveCompanyLogoSrc({ symbol, assetCategory, exchange }),
     name: name?.trim() || symbol,
     size,
     plate: true,
@@ -65,7 +66,7 @@ export function withCompanyLogo(cell: DataTableCell, subject: CompanyLogoSubject
   if (!desktop || !subject?.symbol) return cell;
   return {
     ...cell,
-    leading: createElement(CompanyLogoMark, { symbol: subject.symbol, assetCategory: subject.assetCategory, name: subject.name ?? cell.text }),
+    leading: createElement(CompanyLogoMark, { ...subject, name: subject.name ?? cell.text }),
   };
 }
 
@@ -111,15 +112,9 @@ export function CompanyLogo({
         ...style,
       }}
     >
-      {/* Without a logo, or until it loads, the initial fills the same tile, so the header keeps its shape. It is the company's, as LogoMark's is, so a code like 0700 is not a 0. */}
-      <Box width="100%" height="100%" bg={colors.border} alignItems="center" justifyContent="center">
-        <Text
-          fg={colors.text}
-          attributes={TextAttributes.BOLD}
-          style={{ fontSize: Math.round(cellHeightPx * height * 0.4) }}
-        >
-          {(name?.trim() || symbol.trim()).charAt(0).toUpperCase() || "?"}
-        </Text>
+      {/* Without a logo, or until it loads, the initial fills the same tile, so the header keeps its shape. It is the company's, as LogoMark's is, so a code like 0700 is not a 0, and it is drawn as LogoMark's is on a tile this tall. */}
+      <Box aria-hidden="true" width="100%" height="100%" bg={colors.border} alignItems="center" justifyContent="center">
+        <LogoInitial name={name?.trim() || symbol} tileRows={height} fg={colors.text} />
       </Box>
     </ImageSurface>
   );

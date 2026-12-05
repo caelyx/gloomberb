@@ -7,6 +7,7 @@ import type {
 } from "../../../types/plugin";
 import { glossaryNamesFunction } from "../../../cli/glossary";
 import { fuzzyFilter } from "../../../utils/fuzzy-search";
+import { matchesFunctionSearch, paneTemplateSearchFields } from "../../../utils/function-search";
 import { discoveryOpening } from "../../../utils/lookup-token";
 import { summarizeError } from "../helpers";
 import type { ResultItem } from "../list/model";
@@ -31,11 +32,7 @@ export function getPaneTemplateArgKind(template: PaneTemplateDef): string | unde
   return template.shortcut?.argKind ?? template.shortcut?.argPlaceholder;
 }
 
-/**
- * The argument a recent pane run keeps: a ticker or ticker list only. Free
- * text (an Ask Gloom question, EXPO weights, a portfolio id, a search) would
- * otherwise land in config.json, its exports and cloud sync.
- */
+/** The argument a recent pane run keeps: a ticker or ticker list only. */
 export function recentPaneTemplateArg(template: PaneTemplateDef, arg: string | undefined): string | undefined {
   const argKind = getPaneTemplateArgKind(template);
   if (argKind !== "ticker" && argKind !== "ticker-list" && argKind !== "tickers") return undefined;
@@ -110,14 +107,8 @@ export function getAvailablePaneTemplatesForState(options: {
 }
 
 /**
- * "ETF flows", "etf flows bitcoin" and "bitcoin etf" spell out ETFF (Crypto
- * ETF Flows), not ETF for a ticker called FLOWS or BITCOIN: a query whose
- * words are all words of one keyword, in any order, of a template whose own
- * code extends the typed one is no ticker argument, and is left to the
- * search, which ranks that template first. "ETF IBIT" stays Fund Facts for
- * IBIT, since no keyword of ETFF holds both words, and "JOBS DAY" stays Jobs
- * for Dayforce, since the template that lists "jobs day" (MDAY) does not
- * extend JOBS.
+ * "ETF flows", "etf flows bitcoin" and "bitcoin etf" spell out ETFF (Crypto ETF Flows), not ETF for a
+ * ticker called FLOWS or BITCOIN: a query whose words are all words of one keyword, in any order, of a template whose own code extends the typed one is no ticker argument, and is left to the search, which ranks that template first.
  */
 function spellsOutLongerCode(query: string, code: string, templates: readonly PaneTemplateDef[]): boolean {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -217,14 +208,10 @@ export function buildPaneTemplateItem(options: {
   const arg = options.createOptions?.arg;
   const aliases = options.template.shortcut?.aliases ?? [];
   const searchText = [
-    options.template.keywords?.join(" ") || "",
+    ...paneTemplateSearchFields(options.template, options.pluginRegistry.panes?.get(options.template.paneId)),
     displayLabel,
-    options.template.label,
-    options.template.paneId,
     shortcutLabel || "",
-    ...aliases,
     pluginName || "",
-    ...paneTemplateDiscoveryWords(options.template, options.pluginRegistry),
   ].filter(Boolean).join(" ");
 
   if (options.argError) {
@@ -275,23 +262,6 @@ export function buildPaneTemplateItem(options: {
   };
 }
 
-/**
- * The words `gloom catalog` also finds a function by, beyond its keywords and
- * description: its headless discovery aliases, the words it is suggested for,
- * those that open one of its cases (CTM's "vix futures") and its intents. The
- * bar's row carries them, so the same words find the same function.
- */
-function paneTemplateDiscoveryWords(template: PaneTemplateDef, registry: Pick<PluginRegistry, "panes">): string[] {
-  const discovery = paneTemplateDiscovery(template, registry);
-  if (!discovery) return [];
-  return [
-    ...discovery.aliases ?? [],
-    ...discovery.suggestFor ?? [],
-    ...discovery.opens?.flatMap((opening) => opening.words) ?? [],
-    ...discovery.intents ?? [],
-  ];
-}
-
 function paneTemplateDiscovery(template: PaneTemplateDef, registry: Pick<PluginRegistry, "panes">) {
   return (template.headless ?? registry.panes?.get(template.paneId)?.headless)?.discovery;
 }
@@ -306,7 +276,7 @@ function withShownTerm(item: ResultItem, template: PaneTemplateDef, query: strin
   const codes = [template.shortcut?.prefix, ...template.shortcut?.aliases ?? []];
   if (!codes.some((code) => !!code && glossaryNamesFunction(code, query))) return item;
   const own = `${item.label} ${item.searchText ?? ""} ${item.detail} ${item.right ?? ""}`.toLowerCase();
-  if (query.toLowerCase().split(/\s+/).every((word) => own.includes(word))) return item;
+  if (matchesFunctionSearch(query, [own])) return item;
   return { ...item, searchText: `${query} ${item.searchText ?? ""}` };
 }
 
@@ -343,12 +313,13 @@ export function buildPaneShortcutItems(options: {
           : options.createOptions,
         showShortcut: true,
       });
-      const named = opening && opening.argument && !item.disabled ? { ...item, name: opening.argument } : item;
+      const name = opening?.label || opening?.argument;
+      const named = name && !item.disabled ? { ...item, name, ...(opening?.label ? { exactViewMatch: true } : {}) } : item;
       return query ? withShownTerm(named, template, query) : named;
     });
 
   return options.filterQuery
-    ? fuzzyFilter(items, options.filterQuery, (item) => `${item.label} ${item.searchText || ""} ${item.detail} ${item.right || ""}`)
+    ? fuzzyFilter(items, options.filterQuery, (item) => `${item.label} ${item.searchText || ""} ${item.detail} ${item.right || ""}`, undefined, () => true)
     : items;
 }
 
@@ -362,6 +333,6 @@ export function buildNonShortcutPaneTemplateItems(options: {
     .map((template) => options.createItem(template, { category: "Panes" }));
 
   return options.filterQuery
-    ? fuzzyFilter(items, options.filterQuery, (item) => `${item.label} ${item.searchText || ""} ${item.detail} ${item.right || ""}`)
+    ? fuzzyFilter(items, options.filterQuery, (item) => `${item.label} ${item.searchText || ""} ${item.detail} ${item.right || ""}`, undefined, () => true)
     : items;
 }

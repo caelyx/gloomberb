@@ -23,8 +23,10 @@ import { isLayoutConfig, sanitizeLayout } from "../layout";
 import { migrateSavedConfig, type ConfigMigrationHost } from "./migrations";
 import { encodeBuiltinDisabledPluginIds, expandBuiltinPluginGroups } from "../../../plugins/ownership";
 import { sanitizeSavedPaneState } from "./pane-state";
+import { stripLegacyNewsSnapshots } from "../../news-pane-snapshots";
 import { isRecord } from "../../../utils/guards";
 import { normalizeWatchlistGroups } from "../../../portfolio/watchlist-groups";
+import { readExcludedAccounts } from "../../../brokers/account-choice";
 import { portfolioCashBalances, withPortfolioCashBalances } from "../../../portfolio/cash-balances";
 import { normalizeStoredBaseCurrency } from "../../../utils/base-currency";
 import { debugLog } from "../../../utils/debug-log";
@@ -32,17 +34,14 @@ import { DEFAULT_THEME, themes } from "../../../theme/themes";
 import { sanitizeStarPrompt } from "../../../app/star-prompt/model";
 import { sanitizeCommandBarOpens } from "../../../app/command-bar-intro";
 import { sanitizeUpdatesConfig } from "../../../updater/channel";
-import { ATTENTION_NOTICE_ACCOUNTS } from "../../../telemetry/attention-setting";
 import { sanitizeHeaderMarketChoice } from "../../../market-data/market/header-market";
 
 const configLog = debugLog.createLogger("config");
 const reportedUnknownThemes = new Set<string>();
 
 /**
- * A theme id this build does not know is kept, not replaced: a newer build on
- * another device may have saved it, and writing the default back would undo
- * that choice everywhere through sync. The app draws the default meanwhile,
- * and says so once.
+ * A theme id this build does not know is kept, not replaced: a newer build on another device may have
+ * saved it, and writing the default back would undo that choice everywhere through sync.
  */
 function sanitizeTheme(value: unknown, fallback: string): string {
   if (typeof value !== "string") return fallback;
@@ -70,6 +69,7 @@ export function normalizeLoadedConfig(
       ? { ...entry, layout: cloneLayout(layout), paneState: sanitizeSavedPaneState(entry.paneState, layout) }
       : entry
   ));
+  const cleanedLayouts = syncedLayouts.map((entry) => stripLegacyNewsSnapshots(entry, true));
 
   // After the migrations, which read retired group ids as they were saved.
   const disabledPlugins = expandBuiltinPluginGroups(
@@ -92,7 +92,7 @@ export function normalizeLoadedConfig(
     portfolios: sanitizePortfolios(candidate.portfolios, defaults.portfolios),
     watchlists: sanitizeWatchlists(candidate.watchlists, defaults.watchlists),
     layout,
-    layouts: syncedLayouts,
+    layouts: cleanedLayouts,
     activeLayoutIndex,
     brokerInstances: sanitizeBrokerInstances(candidate.brokerInstances),
     disabledPlugins,
@@ -125,6 +125,7 @@ export function normalizeLoadedConfig(
 
   const needsSave =
     migration.migrated
+    || cleanedLayouts.some((entry, index) => entry !== syncedLayouts[index])
     || candidate.configVersion !== CURRENT_CONFIG_VERSION
     || !isLayoutConfig(candidate.layout)
     || !Array.isArray((candidate.layout as { instances?: unknown })?.instances)
@@ -153,7 +154,7 @@ export function normalizeConfigForSave(config: AppConfig): AppConfig {
     index === activeLayoutIndex
       ? { ...entry, layout: cloneLayout(layout), paneState: sanitizeSavedPaneState(entry.paneState, layout) }
       : entry
-  ));
+  )).map((entry) => stripLegacyNewsSnapshots(entry));
 
   const onboardingProgress = sanitizeOnboardingProgress(config.onboardingProgress);
   const persisted: AppConfig = {
@@ -215,32 +216,19 @@ function withUpdates(updates: AppConfig["updates"]): Pick<AppConfig, "updates"> 
   return updates ? { updates } : {};
 }
 
-/**
- * Only the switches that are set survive; an empty object is the same as none.
- * Attention Counts is on by default, so a value that cannot be read turns it
- * off instead: a hand-edited "false" or a broken block never counts as on.
- */
+/** Only the switches that are set survive; an empty object is the same as none. */
 function sanitizeTelemetry(value: unknown): TelemetryConfig | undefined {
-  if (value === undefined) return undefined;
-  if (!isRecord(value)) return { attention: false };
+  if (!isRecord(value)) return undefined;
   const telemetry: TelemetryConfig = {
     ...(typeof value.crashReports === "boolean" ? { crashReports: value.crashReports } : {}),
     ...(typeof value.usage === "boolean" ? { usage: value.usage } : {}),
-    ...(value.attention !== undefined ? { attention: value.attention === true } : {}),
-    ...sanitizeAttentionNotice(value.attentionNoticeShownTo),
   };
   return Object.keys(telemetry).length > 0 ? telemetry : undefined;
 }
 
-function sanitizeAttentionNotice(value: unknown): Pick<TelemetryConfig, "attentionNoticeShownTo"> {
-  const accounts = sanitizeUniqueStringList(value).slice(-ATTENTION_NOTICE_ACCOUNTS);
-  return accounts.length > 0 ? { attentionNoticeShownTo: accounts } : {};
-}
-
 /**
- * Keeps the shape honest without judging the contents: a chord that does not
- * parse stays in the file and is reported when the table resolves, so a typo
- * is something the user can see and fix rather than something that vanishes.
+ * Keeps the shape honest without judging the contents: a chord that does not parse stays in the file
+ * and is reported when the table resolves, so a typo is something the user can see and fix rather than something that vanishes.
  */
 function sanitizeKeybindings(value: unknown): KeybindingsConfig | undefined {
   if (!isRecord(value)) return undefined;
@@ -281,6 +269,7 @@ const ONBOARDING_STAGES = new Set<OnboardingProgress["stage"]>([
   "add-ticker",
   "desks",
   "tickers",
+  "plugins",
   "research",
   "verify",
   "account",
@@ -452,11 +441,16 @@ function sanitizeBrokerInstances(value: unknown): BrokerInstanceConfig[] {
       && typeof (entry as BrokerInstanceConfig).config === "object"
       && (entry as BrokerInstanceConfig).config !== null,
     )
-    .map((entry) => ({
-      ...entry,
-      enabled: entry.enabled ?? true,
-      config: { ...entry.config },
-    }));
+    .map((entry) => {
+      const { excludedAccounts: storedExcluded, ...rest } = entry;
+      const excludedAccounts = readExcludedAccounts(storedExcluded);
+      return {
+        ...rest,
+        enabled: entry.enabled ?? true,
+        config: { ...entry.config },
+        ...(excludedAccounts ? { excludedAccounts } : {}),
+      };
+    });
 }
 
 function sanitizeLayoutOrigin(value: unknown): LayoutOrigin | undefined {
@@ -499,11 +493,7 @@ function savedPaneIds(value: unknown): ReadonlySet<string> {
   return ids;
 }
 
-/**
- * The panes a layout's links reach on other tabs. Links stay within a tab,
- * except where another desktop window shows the tab a pane was moved to;
- * those are kept, and every other dangling link is cut as before.
- */
+/** The panes a layout's links reach on other tabs. */
 function crossTabSources(value: LayoutConfig, paneIds: ReadonlySet<string>): ReadonlySet<string> | undefined {
   if (!Array.isArray(value.instances)) return undefined;
   const own = new Set(value.instances.map((instance) => instance?.instanceId));

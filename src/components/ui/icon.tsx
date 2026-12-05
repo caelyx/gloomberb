@@ -2,6 +2,7 @@ import { type ComponentType } from "react";
 import { Box, Text, useUiHost } from "../../ui";
 import { useThemeColors } from "../../theme/theme-context";
 import { useRemoteUiNode, useRemoteUiScope } from "../../remote/semantic-tree";
+import { useFocusOwningPane } from "../../state/app/context";
 import { t } from "../../i18n";
 
 export type IconName =
@@ -10,6 +11,8 @@ export type IconName =
   | "close"
   | "zap"
   | "sqrt"
+  | "bell"
+  | "marker"
   | "lock"
   | "warning"
   | "back"
@@ -39,15 +42,24 @@ export type IconName =
   | "pro"
   | "clock"
   | "edit"
-  | "mail";
+  | "mail"
+  | "reply"
+  | "react"
+  | "sidebar"
+  | "send"
+  | "stop";
 
 /** Terminal glyph for each icon; the desktop host draws SVG. */
 export const ICON_GLYPHS: Record<IconName, string> = {
   more: "...",
   help: "?",
   close: "x",
+  // Live data, and nothing else: the live-streaming quick setting.
   zap: "⚡",
   sqrt: "√",
+  // A notice the pane sends you (an alert), and a reading marked over the data (the current IV on a volatility history).
+  bell: "⍾",
+  marker: "⌖",
   lock: "🔒",
   warning: "⚠",
   back: "←",
@@ -75,10 +87,7 @@ export const ICON_GLYPHS: Record<IconName, string> = {
   "thumbs-down": "-1",
   // Ask Gloom: a four-point spark.
   ask: "✦",
-  // Who someone is in chat: a bot's square face, the Gloom mark (a core in a
-  // ring) for the team, a gem for Pro. Three shapes, so they read without
-  // colour, each one cell wide in any terminal: none is an emoji or a
-  // character East Asian terminals widen to two cells.
+  // Who someone is in chat: a bot's square face, the Gloom mark (a core in a ring) for the team, a gem for Pro.
   bot: "⍠",
   team: "◉",
   pro: "◊",
@@ -87,6 +96,13 @@ export const ICON_GLYPHS: Record<IconName, string> = {
   edit: "✎",
   // A message written to you (a DM): text presentation, one cell.
   mail: "✉",
+  // Answer a message, and add a reaction to it: the keys that do it, Enter's return symbol and the plus.
+  reply: "⏎",
+  react: "+",
+  // A list beside the page that folds away, and a question's two ends: send it, stop its answer.
+  sidebar: "◧",
+  send: "↑",
+  stop: "■",
 };
 
 export interface IconProps {
@@ -94,11 +110,7 @@ export interface IconProps {
   /** Pixel size on the desktop; the terminal draws one glyph. */
   size?: number;
   color?: string;
-  /**
-   * Desktop: takes its row's full height and draws in the middle of it. A
-   * box centred in a row an odd number of pixels taller lands on a whole
-   * pixel, half a pixel off; the drawing inside the box does not.
-   */
+  /** Desktop: takes its row's full height and draws in the middle of it. */
   fullHeight?: boolean;
 }
 
@@ -126,10 +138,12 @@ export interface IconButtonProps {
   label: string;
   /** Tooltip when it should say more than the name (a count, a state). */
   title?: string;
-  /** Key that triggers the same action, announced to assistive tech. */
+  /** Key that triggers the same action, announced to assistive tech and named in the tooltip. */
   shortcut?: string;
   /** The press opens a menu or dialog. */
   hasPopup?: "menu" | "dialog";
+  /** The menu or dialog it opens is open. */
+  expanded?: boolean;
   onPress?: (event?: IconButtonPressEvent) => void;
   /** Toggle state for a pressed/unpressed icon (quick settings). */
   pressed?: boolean;
@@ -138,27 +152,37 @@ export interface IconButtonProps {
   size?: number;
   /** Keep the press from also reaching a row or header behind the button. */
   stopPropagation?: boolean;
+  /** The pointer moved onto or off it. */
+  onHoverChange?: (hovered: boolean) => void;
+  /**
+   * Desktop: while keyboard focus is on it, show its tooltip text beside it in the tooltip surface,
+   * since a tooltip shows only under the pointer.
+   */
+  focusLabel?: boolean;
 }
 
-/**
- * The one icon-only button: pane header actions, footer indicators, dialog
- * close, window controls. Desktop draws a hover-washed square with an SVG;
- * the terminal draws the glyph with a space either side.
- */
+/** Marks a row of icon buttons whose `focusLabel` goes beside the whole row, not over the icons next to the focused one. */
+export const ICON_GROUP_ATTRIBUTE = "data-gloom-icon-group";
+
+/** The one icon-only button: pane header actions, footer indicators, dialog close, window controls. */
 export function IconButton({
   icon,
   label: rawLabel,
   title,
   shortcut,
   hasPopup,
+  expanded,
   onPress,
   pressed,
   color,
   disabled = false,
   size = 12,
   stopPropagation = true,
+  onHoverChange,
+  focusLabel,
 }: IconButtonProps) {
   const colors = useThemeColors();
+  const focusOwningPane = useFocusOwningPane();
   const label = t(rawLabel);
   // Of the surface it is drawn in, as a kit Button is: a prompt's dialog's close is that prompt's.
   const remoteScope = useRemoteUiScope();
@@ -167,7 +191,7 @@ export function IconButton({
     label,
     disabled,
     actions: { press: () => { if (!disabled) onPress?.(); } },
-    metadata: { icon, pressed, ...(remoteScope ? { scope: remoteScope } : {}) },
+    metadata: { icon, pressed, expanded, ...(remoteScope ? { scope: remoteScope } : {}) },
   });
   const HostIconButton = useUiHost().IconButton as ComponentType<IconButtonProps> | undefined;
   if (HostIconButton) {
@@ -178,12 +202,15 @@ export function IconButton({
         title={title}
         shortcut={shortcut}
         hasPopup={hasPopup}
+        expanded={expanded}
         onPress={onPress}
         pressed={pressed}
         color={color}
         disabled={disabled}
         size={size}
         stopPropagation={stopPropagation}
+        onHoverChange={onHoverChange}
+        focusLabel={focusLabel}
       />
     );
   }
@@ -197,13 +224,16 @@ export function IconButton({
         if (stopPropagation) {
           event.preventDefault?.();
           event.stopPropagation?.();
+          focusOwningPane();
         }
         if (!disabled) onPress?.(event);
       }}
+      {...(onHoverChange ? { onMouseOver: () => onHoverChange(true), onMouseOut: () => onHoverChange(false) } : {})}
     >
-      {/* Pressed takes the colour the desktop and the terminal pane header give an active toggle. */}
+      {/* Pressed takes the colour the desktop and the terminal pane header give an active toggle, and the
+          brackets a chosen tab takes in the blanks' cells, so a plain copy of the screen says it too. */}
       <Text fg={disabled ? colors.textMuted : color ?? (pressed ? colors.warning : colors.textDim)} selectable={false}>
-        {` ${ICON_GLYPHS[icon]} `}
+        {pressed ? `[${ICON_GLYPHS[icon]}]` : ` ${ICON_GLYPHS[icon]} `}
       </Text>
     </Box>
   );

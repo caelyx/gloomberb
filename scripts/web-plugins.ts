@@ -156,6 +156,7 @@ export async function compileExtraWebPlugins(outDir: string, dirs: readonly stri
 async function compileOne(dir: string, outDir: string, packageName: string, minify: boolean, requireWeb: boolean): Promise<CompiledWebPlugin> {
   const result = await bundleExternalPlugin(dir, join(outDir, packageName), {
     minify,
+    lazyChunks: true,
     define: { "process.env.NODE_ENV": '"production"' },
   });
   const plugin = await readCompiledPlugin(result.outputPath, packageName, requireWeb);
