@@ -78,14 +78,16 @@ export function zonedWallClockToUtcMs(
   return wallMs - verifiedOffset;
 }
 
+/** The instant a calendar day ("2026-11-12") starts on a zone's clock: 15:00 UTC on 11 Nov in Tokyo. */
+export function zonedDayStart(day: string, timeZone: string): number {
+  const [year, month, date] = day.split("-").map(Number) as [number, number, number];
+  return zonedWallClockToUtcMs(timeZone, year, month, date, 0, 0, 0);
+}
+
 const QUARTER_HOUR_MS = 15 * 60_000;
 const offsetBuckets = new Map<string, Map<number, number>>();
 
-/**
- * An instant's wall-clock reading in a zone, as a timestamp whose UTC fields
- * read the local date and time. Offsets only change on quarter-hour edges, so
- * each quarter hour is measured once.
- */
+/** An instant's wall-clock reading in a zone, as a timestamp whose UTC fields read the local date and time. */
 export function zonedWallClockMs(utcMs: number, timeZone: string): number {
   if (!Number.isFinite(utcMs)) return utcMs;
   let buckets = offsetBuckets.get(timeZone);
@@ -107,9 +109,7 @@ export function zonedWallClockMs(utcMs: number, timeZone: string): number {
 type SeasonNames = readonly [winter: string, summer: string];
 const CENTRAL_EUROPE: SeasonNames = ["CET", "CEST"];
 
-// The short names zones go by. The Americas and Australasia have one for the
-// whole year, the way the tape writes "ET"; Europe names its summer time apart
-// ("CET", "CEST"). Any other zone is named by its city.
+// The short names zones go by.
 const TIME_ZONE_LABELS: Readonly<Record<string, string | SeasonNames>> = {
   UTC: "UTC",
   "Etc/UTC": "UTC",
@@ -142,6 +142,7 @@ const TIME_ZONE_LABELS: Readonly<Record<string, string | SeasonNames>> = {
   "Asia/Kolkata": "IST",
   "Asia/Hong_Kong": "HKT",
   "Asia/Singapore": "SGT",
+  "Asia/Manila": "PHT",
   "Asia/Tokyo": "JST",
   "Asia/Seoul": "KST",
   "Australia/Sydney": "AET",

@@ -1,5 +1,6 @@
 import { apiClient } from "../../api-client";
 import { ApiRequestError } from "../../api-client/errors";
+import type { SplitHistory } from "../../types/financials";
 import type { InstrumentSearchResult } from "../../types/instrument";
 import type { TickerChanges } from "../../types/ticker-changes";
 import { logFailure } from "../../utils/log-failure";
@@ -9,10 +10,12 @@ import { chunked, mapWithConcurrency } from "../../utils/concurrency";
 const TICKER_CHANGES_BATCH_SIZE = 500;
 /** Queries in one batched search; the service runs up to 100, as many as a signed-out quote batch reads. */
 const SEARCH_BATCH_SIZE = 100;
+/** Symbols in one batched split history request; the service reads up to 100. */
+const SPLITS_BATCH_SIZE = 100;
 /** Batch requests of one lookup in flight at once, so a long list does not ask the service for everything at the same moment. */
 const BATCHES_IN_FLIGHT = 3;
 
-type BatchRoute = "ticker-changes" | "search";
+type BatchRoute = "ticker-changes" | "search" | "splits";
 
 /** Batch routes the service answered 404 for: an older service, asked one symbol at a time from then on. */
 const unsupported = new Set<BatchRoute>();
@@ -20,11 +23,7 @@ const unsupported = new Set<BatchRoute>();
 /** A service without the batch route answers 404 (or 405, the path served for another method). */
 const isMissingRoute = (error: unknown) => error instanceof ApiRequestError && (error.status === 404 || error.status === 405);
 
-/**
- * The answers to `keys`, a request per `size` of them, a few in flight at a
- * time. A request that fails leaves its keys out, to be asked one at a time; a
- * service without the route answers null, and is not asked for it again.
- */
+/** The answers to `keys`, a request per `size` of them, a few in flight at a time. */
 async function inBatches<T>(
   route: BatchRoute,
   keys: readonly string[],
@@ -54,6 +53,14 @@ export function cloudTickerChangesBatch(
   return inBatches("ticker-changes", symbols, TICKER_CHANGES_BATCH_SIZE, (chunk) => apiClient.getCloudTickerChangesBatch(chunk, options));
 }
 
+/** Each bare symbol's share splits, by symbol as asked (null: none the service can list); null from a service that cannot batch them. */
+export function cloudSplitHistoryBatch(
+  symbols: readonly string[],
+  options: { signal?: AbortSignal } = {},
+): Promise<Map<string, SplitHistory | null> | null> {
+  return inBatches("splits", symbols, SPLITS_BATCH_SIZE, (chunk) => apiClient.getCloudSplitHistoryBatch(chunk, options));
+}
+
 /**
  * Each query's listings as the service's search answers it, by query as asked;
  * null from a service that cannot batch searches. Perpetual markets, which
@@ -65,9 +72,4 @@ export function cloudSearchBatch(
   options: { limit?: number; signal?: AbortSignal } = {},
 ): Promise<Map<string, InstrumentSearchResult[]> | null> {
   return inBatches("search", queries, SEARCH_BATCH_SIZE, (chunk) => apiClient.searchInstrumentsBatch(chunk, options.limit ?? 10, options));
-}
-
-/** Forgets which batch routes the service lacked. */
-export function resetCloudBatchSupport(): void {
-  unsupported.clear();
 }

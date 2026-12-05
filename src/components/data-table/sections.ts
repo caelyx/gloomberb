@@ -1,12 +1,4 @@
-/**
- * Grouped rows for a data table.
- *
- * The table renders a section header wherever `renderSectionHeader` returns
- * one, and skips those rows for selection and CSV export. Panes used to spell
- * that out with a local `{ kind: "header" } | { kind: "entry" }` union each
- * time (plugin marketplace, earnings, world indices, futures); this is the same
- * shape, once, with the header count the marketplace established.
- */
+/** Grouped rows for a data table. */
 import type { DataTableCell } from "../ui";
 import type { DataTableSectionHeader } from "../ui/data-table";
 
@@ -27,14 +19,24 @@ export type SectionedRow<T> =
 
 export const EMPTY_TABLE_CELL: DataTableCell = { text: "" };
 
+export interface SectionedRowsOptions {
+  /**
+   * The rows a section needs before its header earns a line: a calendar's month with one or two events
+   * reads from their dates, and its header would be as tall as the month.
+   */
+  minItemsForHeader?: number;
+}
+
 export function buildSectionedRows<T>(
   sections: ReadonlyArray<TableSection<T>>,
   getItemKey: (item: T) => string,
+  { minItemsForHeader = 0 }: SectionedRowsOptions = {},
 ): Array<SectionedRow<T>> {
   return sections.flatMap((section) => {
     if (section.items.length === 0 && !section.emptyLabel) return [];
+    const headed = section.items.length === 0 || section.items.length >= minItemsForHeader;
     return [
-      { kind: "section" as const, key: `section:${section.key ?? section.label}`, label: section.label, count: section.items.length },
+      ...(headed ? [{ kind: "section" as const, key: `section:${section.key ?? section.label}`, label: section.label, count: section.items.length }] : []),
       ...(section.items.length === 0
         ? [{ kind: "empty" as const, key: `empty:${section.key ?? section.label}`, label: section.emptyLabel! }]
         : section.items.map((item) => ({ kind: "item" as const, key: getItemKey(item), item }))),

@@ -1,3 +1,4 @@
+import { editDistance } from "../utils/typo-distance";
 import {
   blendForContrast,
   blendForContrastOnSurfaces,
@@ -36,29 +37,24 @@ export interface Theme {
   commandBorder: string;
 
   /**
-   * The up, down, warning and neutral colours in a selected row, read against
-   * its fill at body contrast (TONE_TEXT_MIN), set by the registry for every
-   * theme: a loss on the selection read 3.16:1 on colorblind-light and
-   * 1.92:1 on nord. Without them a tone is drawn as it is.
+   * The up, down, warning and neutral colours in a selected row, read against its fill at body contrast
+   * (TONE_TEXT_MIN), set by the registry for every theme: a loss on the selection read 3.16:1 on colorblind-light and 1.92:1 on nord.
    */
   selectedPositive?: string;
   selectedNegative?: string;
   selectedWarning?: string;
   selectedNeutral?: string;
   /**
-   * The theme reads its tones and hints at body contrast on every surface:
-   * the light and colour-blind themes, set by the registry
-   * (readsAtBodyContrast). Dark themes draw their tones on the page as they
-   * always have.
+   * The theme reads its tones and hints at body contrast on every surface: the light and colour-blind
+   * themes, set by the registry (readsAtBodyContrast).
    */
   readableTones?: boolean;
 }
 
 const BODY_TEXT_MIN = 4.5;
 /**
- * What the up, down, warning and neutral colours keep in a light or colour-blind
- * theme, on the page and in a selected row: body contrast, because a loss, a
- * delay or a warning is read, not just seen. Dark themes keep SUBTLE_TEXT_MIN.
+ * What the up, down, warning and neutral colours keep in a light or colour-blind theme, on the page
+ * and in a selected row: body contrast, because a loss, a delay or a warning is read, not just seen.
  */
 export const TONE_TEXT_MIN = 4.5;
 /** What muted text and the up, down and warning colours keep against the page. */
@@ -74,9 +70,8 @@ function highestMinimumContrast(surfaces: readonly string[], candidates: readonl
 }
 
 /**
- * `base` walked toward `toward` in small steps until it reads at `min` on every
- * surface: the least change that does, so a tone keeps its hue. `toward` itself
- * when no step reads.
+ * `base` walked toward `toward` in small steps until it reads at `min` on every surface: the least
+ * change that does, so a tone keeps its hue.
  */
 function tintForContrast(base: string, surfaces: readonly string[], toward: string, min: number): string {
   for (let step = 0; step <= 50; step += 1) {
@@ -776,11 +771,7 @@ export function getThemeIds(): string[] {
   return Object.keys(themes);
 }
 
-/**
- * A theme is dark when its text sits lighter than its background. That is the
- * definition, and it beats thresholding the background on its own, which
- * mislabels the mid-tone palettes sitting near whatever cutoff you pick.
- */
+/** A theme is dark when its text sits lighter than its background. */
 export function isDarkTheme(themeId: string): boolean {
   const theme = themes[themeId];
   if (!theme) return true;
@@ -801,10 +792,8 @@ const THEME_TRAITS: Readonly<Record<string, readonly ThemeTrait[]>> = {
 };
 
 /**
- * Whether a theme's gains and losses are told apart by something other than
- * the red and green everyone reads: a color-blind safe theme's blue and
- * vermillion, which a chart keys (`▲▼` beside a candle series) so a reader
- * knows which is which.
+ * Whether a theme's gains and losses are told apart by something other than the red and green everyone
+ * reads: a color-blind safe theme's blue and vermillion, which a chart keys (`▲▼` beside a candle series) so a reader knows which is which.
  */
 export function themeKeysDirection(id: string): boolean {
   return (THEME_TRAITS[id] ?? []).includes("colorblind-safe");
@@ -836,24 +825,7 @@ function themeKey(value: string): string {
   return value.trim().toLowerCase().replace(/[\s_]+/g, "-");
 }
 
-function editDistance(left: string, right: string): number {
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
-  for (let row = 1; row <= left.length; row += 1) {
-    const current = [row];
-    for (let column = 1; column <= right.length; column += 1) {
-      const substitution = previous[column - 1]! + (left[row - 1] === right[column - 1] ? 0 : 1);
-      current.push(Math.min(previous[column]! + 1, current[column - 1]! + 1, substitution));
-    }
-    previous = current;
-  }
-  return previous[right.length]!;
-}
-
-/**
- * The theme id a person meant. An id or a display name, in any case, is that
- * theme; anything else is unknown, with the closest id when the input is a
- * typo of one (or of a name), or names part of exactly one theme.
- */
+/** The theme id a person meant. */
 export function resolveThemeId(input: string): ThemeLookup {
   const key = themeKey(input);
   const ids = getThemeIds();

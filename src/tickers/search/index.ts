@@ -7,10 +7,11 @@ import { getListingSymbol, listingSuffixConflictsWithExchange, listingSuffixVenu
 import { parseOptionSymbol } from "../../utils/options";
 import { resolveCurrencyUnit } from "../../utils/currency-units";
 import { currencyPairSpelling } from "../../utils/currency-pair";
-import { typedCoinPairListing } from "../../utils/crypto-pair";
+import { exactCoinNameListing, typedCoinPairListing } from "../../utils/crypto-pair";
 import { assetClassMarketSymbol, parseAssetClassQuery } from "./asset-classes";
 import { bareFuturesCode, futuresContractByCode } from "../../market-data/futures-board";
 import { searchContractKey, searchInstrumentKey } from "./identity";
+import { readMajorJapaneseName } from "./japanese-names";
 import { tickerInstrumentLabel } from "../instrument-label";
 import {
   answersOnlyByKeyword,
@@ -41,7 +42,7 @@ import { endsInLegalForm, readNearMissListing, readVenueFirstListing, readTermin
 import { isProviderBusy, ProviderBusyError, SEARCH_BUSY_MESSAGE } from "../../sources/provider-errors";
 import { settleWithin } from "../../utils/async-deadline";
 import { companyNameExtraWords } from "../company-name";
-import { withFundReceiptsAsFunds, withHomeListingLead, withHomeVenueLead, withNamedCompanyAfterUsLead } from "./home-listing";
+import { candidateExchange, withFundReceiptsAsFunds, withHomeListingLead, withHomeVenueLead, withNamedCompanyAfterUsLead, withoutOtherLegalFormMarks } from "./home-listing";
 import { answeredInFull, rememberSearchAnswer, withKnownListings } from "./listing-index";
 import { savedAbroadForBareSymbol, savedUsListingOf } from "./bare-symbol";
 import { delistingLabel, parseListingWithdrawal, withdrawalLabel } from "../../market-data/quotes/delisting";
@@ -58,21 +59,16 @@ export {
   rankTickerSearchItems,
 } from "./ranking";
 export { upsertTickerFromSearchResult } from "./upsert";
-export { candidateExchange, listingDistance, primaryCompanyLine } from "./home-listing";
+export { candidateExchange, listingDistance, otherLegalFormRows, primaryCompanyLine } from "./home-listing";
 
 const MAX_NAMED_LISTINGS = 6;
 
-/**
- * Search rows a symbol's listings are read from, by the command bar's `SAN:`
- * venue list and the CLI's venue list alike. A keystroke's ten stop short of a
- * symbol several companies use: CAR's ASX line is its eleventh.
- */
+/** Search rows a symbol's listings are read from, by the command bar's `SAN:` venue list and the CLI's venue list alike. */
 export const LISTING_SEARCH_LIMIT = 30;
 
 /**
- * A listing's name as a choice between listings gives it: a listing that no
- * longer trades says so and when ("First Republic Bank · Last traded Apr 28,
- * 2023"), and drops a name that only repeats its symbol.
+ * A listing's name as a choice between listings gives it: a listing that no longer trades says so and
+ * when ("First Republic Bank · Last traded Apr 28, 2023"), and drops a name that only repeats its symbol.
  */
 function listingChoiceName(result: InstrumentSearchResult): string {
   const withdrawal = parseListingWithdrawal(result.withdrawal);
@@ -299,7 +295,7 @@ export async function searchTickerCandidates({
   onPartial?: (candidates: TickerSearchCandidate[]) => void;
 }): Promise<TickerSearchCandidate[]> {
   const query = symbolSearchQuery(rawQuery);
-  const assemble = (providerResults: InstrumentSearchResult[]) => buildTickerSearchCandidates({
+  const assemble = (providerResults: InstrumentSearchResult[], allowCoinNames = true) => buildTickerSearchCandidates({
     query,
     tickers,
     providerResults,
@@ -308,6 +304,7 @@ export async function searchTickerCandidates({
     // A search that hides contracts still shows them when asked: "AAPL OPT".
     includeOptionContracts: includeOptionContracts || parseAssetClassQuery(query)?.code === "OPT",
     homeVenue,
+    exactCoinNames: allowCoinNames && !searchContext?.brokerId && !searchContext?.brokerInstanceId,
   });
   const renamed = renamedListingFor(rawQuery);
   const [searched, renamedRow] = await Promise.all([
@@ -328,7 +325,7 @@ export async function searchTickerCandidates({
   const complete = answeredInFull(results, !!busy || !!unreachable);
   rememberSearchAnswer(query, results, complete);
   const brokerScoped = !!searchContext?.brokerId || !!searchContext?.brokerInstanceId;
-  const candidates = assemble(!complete && !brokerScoped ? withKnownListings(query, results) : results);
+  const candidates = assemble(!complete && !brokerScoped ? withKnownListings(query, results) : results, !busy && !unreachable);
   // Saved tickers or another source's rows still answer. Nothing at all, because the data service
   // could not be reached or a source was busy, is no answer: not a name nothing lists.
   if (unreachable && candidates.length === 0) throw unreachable;
@@ -344,6 +341,7 @@ export function buildTickerSearchCandidates({
   totalLimit = 8,
   includeOptionContracts = true,
   homeVenue,
+  exactCoinNames = true,
 }: {
   query: string;
   tickers: ReadonlyMap<string, TickerRecord>;
@@ -353,10 +351,15 @@ export function buildTickerSearchCandidates({
   includeOptionContracts?: boolean;
   /** The venue of the user's own market (`homeMarketVenue`): its lines of the company a word names lead (`withHomeVenueLead`). */
   homeVenue?: string | null;
+  exactCoinNames?: boolean;
 }): TickerSearchCandidate[] {
+  const coin = exactCoinNames ? exactCoinNameListing(query) : null;
+  const results = coin && !providerResults.some((row) => row.symbol === coin.symbol && canonicalExchange(row.exchange) === "CCC")
+    ? [...providerResults, { ...coin, providerId: "gloomberb-cloud", exchange: "CCC", type: "CRYPTOCURRENCY", currency: "USD" }]
+    : providerResults;
   const filteredProviderResults = includeOptionContracts
-    ? providerResults
-    : providerResults.filter((result) => !isOptionSearchResult(result));
+    ? results
+    : results.filter((result) => !isOptionSearchResult(result));
   const providerHints = buildProviderHints(filteredProviderResults, tickers);
   const candidateOptions = {
     includeOptionContracts,
@@ -369,12 +372,25 @@ export function buildTickerSearchCandidates({
     query,
   );
   // A receipt on a fund is the fund's line, never a company's primary listing over it (HK01 on SET for the Tracker Fund).
-  const providerItems = withFundReceiptsAsFunds(createProviderTickerSearchCandidates(filteredProviderResults, tickers, candidateOptions));
+  // A name typed with its legal form is never another company's that the service marked for the name without it.
+  const providerItems = withoutOtherLegalFormMarks(
+    withFundReceiptsAsFunds(createProviderTickerSearchCandidates(filteredProviderResults, tickers, candidateOptions)),
+    query,
+  );
   const ranked = withHomeVenueLead(withNamedCompanyAfterUsLead(
     withHomeListingLead(withSuccessorFirst(rankTickerSearchItems([...localItems, ...providerItems], query), query), query),
     query,
   ), query, homeVenue);
-  return limitTickerSearchCandidates(companyListingsFirst(assignTickerSearchCategories(ranked, query), query), totalLimit, localLimit);
+  const candidates = companyListingsFirst(assignTickerSearchCategories(ranked, query), query);
+  return limitTickerSearchCandidates(coin ? withExactCoinNameLead(query, candidates) : candidates, totalLimit, localLimit);
+}
+
+export function withExactCoinNameLead(query: string, candidates: TickerSearchCandidate[]): TickerSearchCandidate[] {
+  const coin = exactCoinNameListing(query);
+  if (!coin) return candidates;
+  const at = candidates.findIndex((row) => row.symbol === coin.symbol && canonicalExchange(candidateExchange(row)) === "CCC");
+  if (at <= 0) return candidates;
+  return [candidates[at]!, ...candidates.slice(0, at), ...candidates.slice(at + 1)];
 }
 
 /**
@@ -446,6 +462,11 @@ interface ResolveTickerSearchOptions {
   tickers: ReadonlyMap<string, TickerRecord>;
   dataProvider: DataProvider;
   searchContext?: SearchRequestContext;
+  /**
+   * The query is the key of a saved row a list or badge shows: that row answers for it, never
+   * the US listing the same bare symbol typed means (`savedAbroadForBareSymbol`).
+   */
+  savedRow?: boolean;
 }
 
 /** `NET:` asks which NET. `NET:N` narrows that list. `NET:XNYS` already names one. An index (`^VIX:`) is asked the same way. */
@@ -507,9 +528,11 @@ export function savedTickerForQuery(query: string, tickers: ReadonlyMap<string, 
   return pickListing ? null : savedTickerFor(symbol, tickers);
 }
 
-export function resolveTickerSearch(options: ResolveTickerSearchOptions): Promise<ResolvedTickerSearch | null> {
+export async function resolveTickerSearch(options: ResolveTickerSearchOptions): Promise<ResolvedTickerSearch | null> {
   const requested = normalizeTickerInput(options.activeTicker, options.query);
-  if (!requested) return Promise.resolve(null);
+  if (!requested) return null;
+  const home = options.savedRow || options.dataProvider.knownUsStock?.(requested) ? null : await readMajorJapaneseName(requested);
+  if (home) return resolveTickerSymbol(home.listings[0]!.key, options, null);
   const { pickListing, typed, pair, coin, symbol } = lookupSpelling(requested, options.tickers);
   const literal = resolveTickerSymbol(symbol, options, pickListing ? requested : null);
   const alternatives = pickListing ? [] : [...dottedVenueQueries(symbol), ...pair?.ambiguous ? [pair.symbol] : [], ...coin ? [typed] : []];
@@ -581,7 +604,7 @@ const isIndexRow = (result: InstrumentSearchResult | undefined) => /^\s*index\s*
 
 async function resolveTickerSymbol(
   symbol: string,
-  { tickers, dataProvider, searchContext }: ResolveTickerSearchOptions,
+  { tickers, dataProvider, searchContext, savedRow }: ResolveTickerSearchOptions,
   /** The `NET:` text that asked for every venue, or null to settle on one. */
   pickerQuery: string | null,
 ): Promise<ResolvedTickerSearch | null> {
@@ -595,8 +618,9 @@ async function resolveTickerSymbol(
       [...contracts.values()].map((contract) => tickerInstrumentLabel(local.metadata.ticker, contract)));
   }
   // A bare symbol is its US listing whenever it has one (`savedAbroadForBareSymbol`): a row abroad saved under it
-  // (SHEL on LSE, from SHEL.L) gives way to the US row saved beside it, else to search's US listing.
-  const abroad = !pickerQuery && !!local && savedAbroadForBareSymbol(symbol, local);
+  // (SHEL on LSE, from SHEL.L) gives way to the US row saved beside it, else to search's US listing. A row's
+  // own key, opened from the row, is never read as typed.
+  const abroad = !pickerQuery && !savedRow && !!local && savedAbroadForBareSymbol(symbol, local);
   const savedUs = abroad ? savedUsListingOf(symbol, tickers.values()) : null;
   if (savedUs) return { kind: "local", symbol: savedUs.metadata.ticker, ticker: savedUs };
   // A saved symbol keeps its company. The colon still offers the others.
@@ -622,8 +646,9 @@ async function resolveTickerSymbol(
       && (item.result?.name ?? "").replace(/\s+/g, "").toUpperCase() === symbol);
   }
   if (abroad) {
-    const us = matches.filter((item) => isUsListingExchange(listingExchange(item.result!)));
-    // No US listing: the row abroad is the symbol's.
+    // A US line that stopped trading (SOL's Emeren Group) never takes the symbol from a row saved abroad.
+    const us = matches.filter((item) => isUsListingExchange(listingExchange(item.result!)) && stillTrades(item.result!));
+    // No US listing that trades: the row abroad is the symbol's.
     if (us.length === 0) return saved;
     matches = us;
     saved = null;
@@ -672,7 +697,10 @@ async function resolveTickerSymbol(
       const exchange = canonicalExchange(quote.listingExchangeName || quote.exchangeName);
       const currency = resolveCurrencyUnit(quote.currency).currency;
       const ended = quote.delisting;
-      if (ended) {
+      const live = ended ? liveHomeLine(homeFirst) : null;
+      if (live) {
+        verified = [live];
+      } else if (ended) {
         // The symbol's own quote is a US listing that no longer trades (a bare FRC, whose
         // venue is not on record): it is the run search offers with the same last session.
         verified = matches.filter((item) => item.result?.delisting?.lastTradeDate === ended.lastTradeDate);
@@ -716,6 +744,25 @@ function quotedListings(items: TickerSearchCandidate[], exchange: string): Ticke
   const named = items.filter((item) => venue(item) === exchange);
   if (named.length > 0 || !isUsListingExchange(exchange)) return named;
   return items.filter((item) => isUsListingExchange(venue(item)));
+}
+
+/** Whether a search row's listing still trades: search names no last session for it, nor a withdrawal. */
+function stillTrades(result: InstrumentSearchResult): boolean {
+  return !result.delisting && !parseListingWithdrawal(result.withdrawal);
+}
+
+/**
+ * The line a bare symbol whose own quote stopped trading stands for instead:
+ * a company's home line that still trades under it, the first in the order
+ * the choices are listed. A listing that stopped trading counts only when no
+ * such line answers, so SOL, whose NYSE line (Emeren Group) last traded on 12
+ * Dec 2025, is Washington H. Soul Pattinson on ASX, as the command bar leads
+ * with it. A line no service marks as a company's home (a German regional
+ * venue, Hampton Financial's HFC in Toronto) never takes the symbol from the
+ * company that stopped: `quote HFC` still says it became DINO.
+ */
+function liveHomeLine(matches: readonly TickerSearchCandidate[]): TickerSearchCandidate | null {
+  return matches.find((item) => item.result?.homeListing === true && stillTrades(item.result)) ?? null;
 }
 
 /** The venue a search row is a listing on: the primary exchange when a broker routes through SMART. */
@@ -853,12 +900,15 @@ async function searchProviderResults(
 
   // Catalogues can omit exact market symbols or return a crypto pair from a
   // different venue. Verify the requested quote before accepting an alias.
-  const requested = parsePublicTickerKey(normalizeTickerSymbol(query));
+  const futureSymbol = assetClass?.code === "FUT" ? assetClassMarketSymbol(assetClass)
+    : !assetClass ? futuresContractByCode(query)?.symbol : null;
+  const exactQuery = futureSymbol ?? query;
+  const requested = parsePublicTickerKey(normalizeTickerSymbol(exactQuery));
   const possibleCryptoPair = /^[A-Z0-9]{1,15}-[A-Z]{3,5}$/.test(requested.symbol);
-  if ((isExplicitMarketSymbol(query) || possibleCryptoPair)
+  if ((isExplicitMarketSymbol(exactQuery) || possibleCryptoPair)
     && !findExactTickerSearchMatch([...byKey.values()].map((result) => ({
       label: getSearchResultSymbol(result), instrumentType: result.type, right: result.exchange,
-    })), query)) {
+    })), exactQuery)) {
     const { symbol, exchange } = requested;
     const marketType = /=F$/.test(symbol) ? "FUTURE"
       : /^(?:[A-Z]{3}(?:\/[A-Z]{3}|(?:[A-Z]{3})?=X))$/.test(symbol) ? "CURRENCY"

@@ -1,5 +1,6 @@
 import type { TickerRecord } from "../../types/ticker";
 import { logFailure } from "../../utils/log-failure";
+import { discoveryOpening, discoveryOpeningKeywords } from "../../utils/lookup-token";
 import { shellWord } from "../../utils/shell-word";
 import { commands as builtInCommands, getCommandPrefixes } from "../../components/command-bar/commands/registry";
 import type { HeadlessPaneDefinition, PaneDef, PaneTemplateCreateOptions, PaneTemplateDef } from "../../types/plugin";
@@ -13,9 +14,11 @@ import {
   getHeadlessPaneDefinition,
   getPaneFunctionCapability,
   MAX_INLINE_CHOICES,
+  noReportPointer,
   optionChoices,
   optionFlag,
   optionFlags,
+  optionValueAliasNote,
   paneFunctionArgument,
   type PaneFunctionCapability,
   type PaneFunctionOptionDef,
@@ -36,12 +39,14 @@ import { glossaryFunctionsNamed, glossaryNamesFunction, renderGlossaryEntries, t
 import { renderSeriesMatches, type SeriesMatch } from "../series-search";
 import { typoDistance } from "../../utils/typo-distance";
 import { FUNCTION_HELP } from "./function-help";
+import { functionQueryTerms as queryTerms, matchesFunctionPhrase as containsPhrase } from "../../utils/function-search";
+import { ratesQuestionFunctions } from "./rates-question";
+import { tickerQuestion, type TickerQuestion } from "./ticker-question";
 import { quotedSearchCommand } from "../commands/news-search";
 
 /**
- * The `news` search for words no function matches (`catalog hurricane`):
- * one word quoted so `news` searches the stories rather than a ticker, several
- * as typed in one pair of quotes.
+ * The `news` search for words no function matches (`catalog hurricane`): one word quoted so `news`
+ * searches the stories rather than a ticker, several as typed in one pair of quotes.
  */
 function catalogNewsCommand(query: string): string {
   const words = query.trim().replace(/\s+/g, " ").replace(/["']/g, "");
@@ -101,9 +106,7 @@ function templateNameToken(template: PaneTemplateDef): string {
 
 /**
  * What a user types for a function, as the catalog lists it and every error names it: a template's
- * shortcut or, with none, its name (`story`, not its id `news-story-pane`) unless that name opens
- * another function first, a pane opened by a built-in command (LAY) by that command's mnemonic,
- * else the pane's id.
+ * shortcut or, with none, its name (`story`, not its id `news-story-pane`) unless that name opens another function first, a pane opened by a built-in command (LAY) by that command's mnemonic, else the pane's id.
  */
 export function paneFunctionCode(template: PaneTemplateDef | undefined, pane: PaneDef, registry: PaneFunctionCatalog): string {
   if (template) {
@@ -116,17 +119,14 @@ export function paneFunctionCode(template: PaneTemplateDef | undefined, pane: Pa
 }
 
 /**
- * Panes that a template with no code opens in the app and the command line has
- * nothing to show for: the app's own debug log, and a team's page and its
- * unread chat, which a capture does not read. `catalog` leaves them out; `fn`
- * and `shot` still open them by name and say why they are empty.
+ * Panes that a template with no code opens in the app and the command line has nothing to show for:
+ * the app's own debug log, and a team's page and its unread chat, which a capture does not read.
  */
 const APP_ONLY_PANE_IDS = new Set(["debug", "team", "unread-inbox"]);
 
 /**
- * Whether `catalog` lists a template with no code: not when its pane is one
- * the command line has nothing to show for, nor when another template lists
- * the pane under a code (New Portfolio Pane creates a list PF shows).
+ * Whether `catalog` lists a template with no code: not when its pane is one the command line has
+ * nothing to show for, nor when another template lists the pane under a code (New Portfolio Pane creates a list PF shows).
  */
 function listsUncodedTemplate(template: PaneTemplateDef, codedPaneIds: ReadonlySet<string>): boolean {
   return !APP_ONLY_PANE_IDS.has(template.paneId) && !codedPaneIds.has(template.paneId);
@@ -187,6 +187,8 @@ function argumentHint({ argKind, argPlaceholder }: Pick<PaneCatalogEntry, "argKi
 /** A command-line token that is the code or an alias of a function, with what the function takes. */
 export interface FunctionCode {
   argument: string;
+  /** What `fn` says of a function with no report, and the command that works instead (noReportPointer). */
+  noReport: (token: string, rawArg: string) => ReturnType<typeof noReportPointer>;
 }
 
 /**
@@ -208,7 +210,11 @@ export function findFunctionCode(registry: PaneFunctionCatalog, token: string): 
   ];
   if (!codes.some((code) => code && normalizeLookupToken(code) === wanted)) return null;
   const argument = pane ? paneFunctionArgument(found, pane) : { kind: found.shortcut?.argKind, placeholder: found.shortcut?.argPlaceholder };
-  return { argument: argumentHint({ argKind: argument.kind, argPlaceholder: argument.placeholder }) };
+  const capability = pane ? getPaneFunctionCapability(found, pane) : null;
+  return {
+    argument: argumentHint({ argKind: argument.kind, argPlaceholder: argument.placeholder }),
+    noReport: (code, rawArg) => capability && pane ? noReportPointer(pane.id, capability, code, rawArg) : null,
+  };
 }
 
 /** A function code a typed one is a slip away from: what to type, and the function's name. */
@@ -437,18 +443,11 @@ function namesShownTerm(entry: Pick<PaneCatalogEntry, "token" | "shortcut" | "al
   return [entry.token, entry.shortcut, ...entry.aliases].some((code) => !!code && glossaryNamesFunction(code, query));
 }
 
-/** The phrase starting a word of the text, so "funding rate" finds "funding rates" but "rate" is not found in "separate". */
-function containsPhrase(text: string, phrase: string): boolean {
-  for (let at = text.indexOf(phrase); at >= 0; at = text.indexOf(phrase, at + 1)) {
-    if (at === 0 || !/[a-z0-9]/.test(text[at - 1]!)) return true;
-  }
-  return false;
-}
-
 // A multi-word query ranks a function carrying the whole phrase in its name or keywords first, then in its
 // description, then one carrying every word in its name or description, then every word counting its flags;
 // the rest rank by how many words they match.
 const PHRASE_IN_NAME_BAND = 4000;
+const NAMED_VIEW_BAND = 5000;
 const PHRASE_IN_DESCRIPTION_BAND = 3000;
 const ALL_WORDS_BAND = 2000;
 const ALL_WORDS_WITH_FLAGS_BAND = 1000;
@@ -473,16 +472,6 @@ function phraseBand(entry: PaneCatalogEntry, phrase: string): number {
   return descriptions.some((description) => containsPhrase(description, phrase)) ? PHRASE_IN_DESCRIPTION_BAND : 0;
 }
 
-/** Words that join a topic without naming it: "year to date" is year and date. */
-const QUERY_STOP_WORDS = new Set(["a", "an", "and", "at", "by", "for", "from", "in", "is", "of", "on", "or", "the", "to", "with"]);
-
-/** The words of a query that name something; a query of only joining words keeps them. */
-function queryTerms(query: string): string[] {
-  const words = query.toLowerCase().split(/\s+/).map((term) => term.trim()).filter(Boolean);
-  const named = words.filter((word) => !QUERY_STOP_WORDS.has(word));
-  return named.length > 0 ? named : words;
-}
-
 /** The texts that say what a function is called and does, apart from its flags, each on its own. */
 function nameAndDescriptionFields(entry: PaneCatalogEntry): string[] {
   return [
@@ -497,7 +486,7 @@ function nameAndDescriptionFields(entry: PaneCatalogEntry): string[] {
     ...entry.keywords,
     ...entry.capability.aliases,
     ...entry.capability.intents,
-    ...entry.capability.opens?.flatMap((opening) => opening.words) ?? [],
+    ...discoveryOpeningKeywords(entry.capability),
   ].filter((value): value is string => !!value).map((value) => value.toLowerCase());
 }
 
@@ -546,14 +535,18 @@ const SHOWN_TERM_SCORE = 20;
 function scorePaneCatalogEntry(entry: PaneCatalogEntry, query: string, { glossary = true }: CatalogScoring = {}): CatalogMatchScore {
   const terms = queryTerms(query);
   if (terms.length === 0) return { score: 1, terms: 0, named: 0, called: 0 };
+  if (discoveryOpening(entry.capability, query)?.label) {
+    return { score: NAMED_VIEW_BAND, terms: terms.length, named: terms.length, called: 0 };
+  }
   const none = { score: 0, terms: terms.length, named: 0, called: 0 };
+  const openingKeywords = discoveryOpeningKeywords(entry.capability);
 
   const exactTokens = [
     entry.token,
     entry.shortcut,
     ...entry.aliases,
     ...entry.capability.suggestFor ?? [],
-    ...entry.capability.opens?.flatMap((opening) => opening.words) ?? [],
+    ...openingKeywords,
     entry.templateId,
     entry.paneId,
   ].filter((value): value is string => !!value).map((value) => normalizeLookupToken(value));
@@ -567,7 +560,7 @@ function scorePaneCatalogEntry(entry: PaneCatalogEntry, query: string, { glossar
   const wholeQuery = query.toLowerCase().trim().replace(/\s+/g, " ");
   const called = identityFields(entry);
   // A word that opens one case of the function (CTM's `VX`) is typed as its code is.
-  const codes = [entry.token, entry.shortcut, ...entry.aliases, ...entry.capability.opens?.flatMap((opening) => opening.words) ?? []]
+  const codes = [entry.token, entry.shortcut, ...entry.aliases, ...openingKeywords]
     .filter((value): value is string => !!value).map((value) => normalizeLookupToken(value));
 
   let score = containsPhrase(`${named} ${flags}`, wholeQuery) ? 12 : 0;
@@ -645,9 +638,8 @@ function scorePaneCatalogEntry(entry: PaneCatalogEntry, query: string, { glossar
  * ECO through "purchasing managers' index" is one.
  */
 function isClosestCatalogMatch(entry: PaneCatalogEntry, query: string): boolean {
-  const pointed = [...entry.capability.suggestFor ?? [], ...entry.capability.opens?.flatMap((opening) => opening.words) ?? []]
-    .map((value) => normalizeLookupToken(value));
-  if (pointed.includes(normalizeLookupToken(query))) return false;
+  const wanted = normalizeLookupToken(query);
+  if (discoveryOpening(entry.capability, query) || entry.capability.suggestFor?.some((value) => normalizeLookupToken(value) === wanted)) return false;
   return scorePaneCatalogEntry(entry, query).called === 0;
 }
 
@@ -803,36 +795,133 @@ const QUESTION_WORDS = new Set([
   "this", "that", "these", "those", "there", "show", "tell", "give", "get", "about", "today", "yesterday", "tonight", "now", "last",
   "latest", "current", "currently", "doing", "happen", "happened", "going", "go", "went", "please", "the", "a", "an", "of", "on", "in",
   "for", "to", "and", "or", "at", "by", "with", "from", "up", "down",
+  // Words that date a question rather than name its topic: "this week" found ATS, the weekly OTC volume.
+  "week", "weeks", "month", "months", "year", "years", "day", "days", "morning", "afternoon", "evening", "since", "after", "before",
+  "between", "ago", "past", "so", "far", "any",
+  // Words of an opinion asked for, which no function gives: "Is now a good time to buy?" found Time and Sales.
+  "good", "bad", "time", "idea", "buy", "sell", "worth", "think", "explain", "mean", "means", "say", "says", "saying", "said",
+  // The word that sets two things side by side names neither: "altcoin rotation vs BTC" found ADR vs Home.
+  "vs", "versus",
 ]);
 
-/** A question's topic: its words without the ones it asks with ("dax" for "what did the DAX do yesterday?"); empty when it is all asking. */
-function questionTopic(question: string): string {
-  return question.toLowerCase().replace(/[?!.,;:"]/g, " ").split(/\s+/).filter((word) => word && !QUESTION_WORDS.has(word)).join(" ");
+/** Months and days of the week, and their short forms, which date a question rather than name its topic. */
+const DATE_WORDS = /^(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d+(?:st|nd|rd|th)?|\d{4}-\d{2}-\d{2})$/;
+
+/** The words that join a function's name, which name nothing in it: "time and sales" is "time sales". */
+const NAME_JOINERS = new Set(["and", "&", "of", "the", "a", "an", "for", "to", "in", "on", "by", "with"]);
+
+/**
+ * Where a question writes a function's name that has a word it asks with
+ * ("Time and Sales", "Earnings Days"): those words name the function there.
+ * Null for a name with no such word, which the topic keeps whole anyway.
+ */
+function nameWithQuestionWords(label: string): RegExp | null {
+  const words = label.toLowerCase().split(/[^a-z0-9&]+/).filter(Boolean);
+  if (words.length < 2 || !words.some((word) => !NAME_JOINERS.has(word) && (QUESTION_WORDS.has(word) || DATE_WORDS.test(word)))) return null;
+  const pattern = words.map((word) => word === "and" || word === "&" ? "(?:and|&)" : word).join(String.raw`[\s-]*`);
+  return new RegExp(String.raw`(?<![\p{L}\p{N}])${pattern}(?![\p{L}\p{N}])`, "gu");
+}
+
+/**
+ * A question's topic: its words without the ones it asks with, its dates and
+ * the tickers it names ("dax" for "what did the DAX do yesterday?", "report
+ * earnings" for "When does NVDA report earnings?"); empty when it is all
+ * asking. A function's name written in it (`names`) keeps its words: "time
+ * and sales" is TAS's, where "Is now a good time to buy?" asks about nothing.
+ */
+function questionTopic(question: string, tickers: readonly string[] = [], names: readonly RegExp[] = []): string {
+  const named = new Set(tickers.map((ticker) => ticker.toLowerCase()));
+  const text = question.toLowerCase().replace(/[?!.,;:"]/g, " ");
+  const kept = names.flatMap((name) => [...text.matchAll(name)].map((match) => [match.index, match.index + match[0].length] as const));
+  return [...text.matchAll(/\S+/g)].flatMap((match) => {
+    const word = match[0].replace(/^\$/, "").replace(/['’]s$/, "");
+    if (!word || named.has(word)) return [];
+    const inName = kept.some(([start, end]) => match.index >= start && match.index < end);
+    return (inName ? !NAME_JOINERS.has(word) : !QUESTION_WORDS.has(word) && !DATE_WORDS.test(word)) ? [word] : [];
+  }).join(" ");
 }
 
 /** A function a question names, as ASKG offers it signed out. */
 export interface FunctionForQuestion {
   code: string;
   label: string;
-  /** `gloom fn WEI`, `gloom fn CMP <tickers>`: the command that runs it. */
+  /** `gloom fn WEI`, `gloom fn CMP <tickers>`, `gloom fn GC jgb`: the command that runs it. */
   command: string;
+  /** What the command bar runs it with, where the question names its argument: `GC JGB`, `ECO JP,AU`. */
+  input?: string;
+}
+
+/**
+ * A question's catalog matches: those that carry every word of its topic, then
+ * those a word of it names (GUIDE for "guidance"). A topic no function carries
+ * every word of gets only the second, never the closest of the rest.
+ */
+function confidentQuestionMatches(entries: PaneCatalogEntry[], topic: string): PaneCatalogEntry[] {
+  const ranked = filterPaneCatalogEntries(entries, topic);
+  const { shown, loose } = selectPaneCatalogMatches(ranked, topic, LOOSE_NAMED_LIMIT);
+  // After those that carry every word, the ones a word names: ERN for "holdings report earnings", which RIPL carries whole.
+  const named = ranked.filter((entry) => scorePaneCatalogEntry(entry, topic).called > 0);
+  return [...new Set([...loose ? [] : shown, ...named])];
+}
+
+/** What a function the catalog found is run with for the tickers a question names: the one it asks about first, or all of them for a list. */
+function tickerArgument(entry: PaneCatalogEntry, asked: TickerQuestion | null): string | null {
+  if (!asked) return null;
+  if (entry.argKind === "tickers" || entry.argKind === "ticker-list" || /\btickers\b/i.test(entry.argPlaceholder ?? "")) return asked.tickers.join(",");
+  return entry.argKind === "ticker" || /\bticker\b/i.test(entry.argPlaceholder ?? "") ? asked.primary : null;
 }
 
 /**
  * The functions `catalog` finds for a question's topic, best first, up to
  * `limit`: what Ask Gloom offers without an account ("what did the DAX do
- * yesterday" finds WEI and CMP). Built from the templates alone, without a
- * market context, so the app's pane asks it as the command line does.
+ * yesterday" finds WEI and CMP). A question about policy rates, curves or the
+ * macro calendar gets CBR, GC and ECO first, run for the markets it names
+ * (`ratesQuestionFunctions`): "BoJ and RBA policy rates and JGB yields" found
+ * CBR, then MDAY and FIRST. A question naming tickers gets their prices, news
+ * and analysts, or what else it asks of them, run for them (`tickerQuestion`),
+ * and one that names only tickers gets DES, CN and ANR. A topic no function
+ * carries every word of gets only the functions a word of it names, so a
+ * question nothing answers gets none, not the closest noise. Built from the
+ * templates alone, without a market context, so the app's pane asks it as the
+ * command line does.
  */
 export async function functionsForQuestion(registry: PaneFunctionCatalog, question: string, limit = 3): Promise<FunctionForQuestion[]> {
-  const topic = questionTopic(question);
-  if (!topic) return [];
+  if (!questionTopic(question)) return [];
   const entries = await buildPaneCatalogEntries(registry, null);
-  const { shown } = selectPaneCatalogMatches(filterPaneCatalogEntries(entries, topic), topic, limit);
-  return shown.map((entry) => {
-    const argument = argumentHint(entry);
-    return { code: entry.token, label: entry.label, command: `gloom fn ${entry.token}${argument ? ` ${argument}` : ""}` };
-  });
+  const asked = await tickerQuestion(question, { functionCodes: new Set(entries.flatMap((entry) => [entry.token, ...entry.aliases])) });
+  const tickers = asked?.tickers ?? [];
+  const names = entries.flatMap((entry) => nameWithQuestionWords(entry.label) ?? []);
+  // "What moved the market today?" asks for its movers: MOST, not the money markets.
+  const topic = questionTopic(question.replace(/\bmov(?:ed|es|ing)\s+(?:the\s+)?(?:stock\s+)?(?:markets?|stocks)\b/i, "market movers"), tickers, names);
+  const run = (code: string, argument: string, input: string): FunctionForQuestion[] => {
+    const entry = entries.find((candidate) => candidate.token === code || candidate.aliases.includes(code));
+    return entry ? [{ code, label: entry.label, command: `gloom fn ${code}${argument ? ` ${argument}` : ""}`, ...(input ? { input: `${code} ${input}` } : {}) }] : [];
+  };
+  const forTickers = (asked?.functions ?? []).flatMap(({ code, argument, input }) => run(code, argument, input));
+  // What a question asks of the tickers it names is the answer: "Who holds the most AAL stock?" is HDS, not MOST.
+  if (forTickers.length > 0) return forTickers.slice(0, limit);
+  const stats = entries.find(({ token }) => token === "ECST");
+  const nowcast = stats && /\b(?:gdp\s*now|nowcasts?|nowcasting)\b/i.test(question)
+    ? [{ code: stats.token, label: "Atlanta Fed GDPNow", command: "gloom fn ECST gdpnow", input: "ECST gdpnow" }]
+    : [];
+  const rates = ratesQuestionFunctions(question).flatMap(({ code, argument, input }) => run(code, argument, input));
+  const calendar = rates.find(({ code }) => code === "ECO");
+  if (calendar && nowcast.length && /\bpmis?\b/i.test(question)) {
+    return [{ ...calendar, command: `${calendar.command} --impact all --search PMI` }, ...nowcast].slice(0, limit);
+  }
+  const preferred = rates[0]?.code === "ECO"
+    ? [rates[0], ...nowcast, ...rates.slice(1)]
+    : [...nowcast, ...rates];
+  const found = (topic ? confidentQuestionMatches(entries, topic) : [])
+    .filter((entry) => !preferred.some((named) => named.code === entry.token || entry.aliases.includes(named.code))).map((entry) => {
+      const named = tickerArgument(entry, asked);
+      const argument = named ?? argumentHint(entry);
+      return { code: entry.token, label: entry.label, command: `gloom fn ${entry.token}${argument ? ` ${argument}` : ""}`, ...(named ? { input: `${entry.token} ${named}` } : {}) };
+    });
+  const answers = [...preferred, ...found];
+  // A question that names tickers and asks nothing a function answers ("Tell me about DAL") is their description, news and analysts.
+  if (answers.length === 0 && asked) return ["DES", "CN", "ANR"].flatMap((code) => run(code, asked.primary, asked.primary)).slice(0, limit);
+  return answers.slice(0, limit);
 }
 
 const CATALOG_TEXT_WIDTH = 100;
@@ -869,7 +958,7 @@ function optionDescription(option: PaneFunctionOptionDef): string {
   const bounds = optionBounds(option);
   if (bounds) parts.push(bounds);
   if (option.defaultValue !== undefined && option.defaultValue !== "") parts.push(`Default ${String(option.defaultValue)}`);
-  return `${parts.join(". ")}.`;
+  return [`${parts.join(". ")}.`, optionValueAliasNote(option)].filter(Boolean).join(" ");
 }
 
 /**
@@ -914,11 +1003,34 @@ function packNames(names: readonly string[], width: number): string[] {
   return lines;
 }
 
+export function catalogExampleCommands(entry: PaneCatalogEntry): string[] {
+  const { capability, token } = entry;
+  const examples = entry.argExamples ?? [];
+  const needsArgument = Boolean(argumentHint(entry));
+  const invocation = [token, examples[0]].filter(Boolean).join(" ");
+  const commands: string[] = [];
+  if (capability.reportReadiness !== "unsupported") {
+    if (!needsArgument && examples.length === 0) commands.push(`gloom fn ${token}`);
+    for (const example of examples) commands.push(`gloom fn ${token} ${example}`);
+    for (const option of capability.options) {
+      for (const example of [option.example, ...(option.examples ?? [])]) {
+        if (example && (option.exampleWithoutArgument || !needsArgument || examples.length > 0)) {
+          commands.push(`gloom fn ${option.exampleWithoutArgument ? token : invocation} ${example}`);
+        }
+      }
+    }
+  }
+  if ((!needsArgument || examples.length > 0) && !entry.shotArgument && capability.screenshotReadiness !== "unsupported") {
+    commands.push(`gloom shot ${invocation} --output ${token.toLowerCase()}.png`);
+  }
+  return [...new Set(commands)].filter((command) => !/<[\w][\w -]*>/.test(command));
+}
+
 function renderCatalogEntry(entry: PaneCatalogEntry): string {
   const width = Math.min(cliTerminalWidth() ?? CATALOG_TEXT_WIDTH, CATALOG_TEXT_WIDTH);
   const capability = entry.capability;
   const argument = argumentHint(entry);
-  const invocation = `${entry.token}${argument ? ` ${argument}` : ""}`;
+  const invocation = [entry.token, argument].filter(Boolean).join(" ");
   const lines = [
     `${cliStyles.accent(entry.token)}  ${cliStyles.bold(entry.label)}`,
     ...wrapText(entry.description, width),
@@ -956,18 +1068,21 @@ function renderCatalogEntry(entry: PaneCatalogEntry): string {
     lines.push("", renderSection(title), ...packNames(items, width - 2).map((line) => `  ${line}`));
   }
 
-  lines.push("", renderSection("Examples"));
-  if (capability.reportReadiness !== "unsupported") {
-    lines.push(...wrapCommandLine(`gloom fn ${invocation}`, width));
-    for (const example of entry.argExamples ?? []) lines.push(...wrapCommandLine(`gloom fn ${entry.token} ${example}`, width));
+  const examples = catalogExampleCommands(entry);
+  if (examples.length > 0) lines.push("", renderSection("Examples"), ...examples.flatMap((example) => wrapCommandLine(example, width)));
+  lines.push("", renderSection("Usage"));
+  if (capability.reportReadiness !== "unsupported") lines.push(...wrapCommandLine(`gloom fn ${invocation}`, width));
+  const shotInvocation = entry.shotArgument ? `${entry.token} ${entry.shotArgument}` : invocation;
+  if (capability.screenshotReadiness !== "unsupported") {
+    lines.push(...wrapCommandLine(`gloom shot ${shotInvocation} --output ${entry.token.toLowerCase()}.png`, width));
+  }
+  if (capability.reportReadiness !== "unsupported" && argument && !entry.argExamples?.length) {
     for (const option of capability.options) {
       for (const example of [option.example, ...(option.examples ?? [])]) {
-        if (example) lines.push(...wrapCommandLine(`gloom fn ${option.exampleWithoutArgument ? entry.token : invocation} ${example}`, width));
+        if (example && !option.exampleWithoutArgument) lines.push(...wrapCommandLine(`gloom fn ${invocation} ${example}`, width));
       }
     }
   }
-  const shotInvocation = entry.shotArgument ? `${entry.token} ${entry.shotArgument}` : invocation;
-  lines.push(...wrapCommandLine(`gloom shot ${shotInvocation} --output ${entry.token.toLowerCase()}.png`, width));
   return lines.join("\n");
 }
 
@@ -979,7 +1094,7 @@ function optionValueCommand(entry: PaneCatalogEntry, query: string): string | nu
   const wanted = normalizeLookupToken(query);
   if (!wanted) return null;
   // A word that opens one case of the function (FA's `roic`) runs it with that case's options.
-  const opening = entry.capability.opens?.find((candidate) => candidate.words.some((word) => normalizeLookupToken(word) === wanted));
+  const opening = discoveryOpening(entry.capability, query);
   if (opening?.options && Object.keys(opening.options).length > 0) {
     const argument = opening.argument || argumentHint(entry);
     const flags = Object.entries(opening.options).map(([key, value]) => `${optionFlag(key)} ${value}`).join(" ");
@@ -996,7 +1111,16 @@ function optionValueCommand(entry: PaneCatalogEntry, query: string): string | nu
 }
 
 /** The functions a search lists, one row each. */
-function renderMatchesTable(shown: readonly PaneCatalogEntry[]): string {
+/**
+ * The functions as a table, a row each; `withCodes` adds a row in code order for each other code a function answers
+ * to (DES for T, Ticker Research), so the whole list finds a function under every code it is typed by.
+ */
+function renderMatchesTable(shown: readonly PaneCatalogEntry[], withCodes = false): string {
+  const rows = shown.flatMap((entry) => [
+    { code: entry.token, entry, alias: false },
+    ...withCodes ? entry.aliases.map((code) => ({ code, entry, alias: true })) : [],
+  ]);
+  if (withCodes) rows.sort((left, right) => left.code.localeCompare(right.code));
   return renderTable(
     [
       { header: "Function", shrink: false },
@@ -1006,12 +1130,12 @@ function renderMatchesTable(shown: readonly PaneCatalogEntry[]): string {
       // A scan list: the description is cut where it does not fit, and `catalog <function>` prints it whole.
       { header: "Description", shrink: true, minWidth: 20 },
     ],
-    shown.map((entry) => [
-      cliStyles.command(entry.token),
+    rows.map(({ code, entry, alias }) => [
+      cliStyles.command(code),
       entry.label,
       argumentHint(entry),
       reportCell(entry),
-      entry.description,
+      alias ? `Same as ${entry.token}: ${entry.description}` : entry.description,
     ]),
   );
 }
@@ -1092,10 +1216,14 @@ export function renderPaneCatalogReport(
   if (args.query && entries.length === 1) {
     // A value of one of its options (EQS's `compounders` preset) is run with that option; a function found only
     // through a word of its description or keywords is the closest there is, and says so.
+    // The closest one leads with the command that runs it ("spin-off": gloom fn EVT <ticker>), not a dead end.
     const run = optionValueCommand(entries[0]!, args.query);
+    const entry = entries[0]!;
+    const argument = argumentHint(entry);
+    const command = entry.capability.reportReadiness === "unsupported" ? "" : ` Try gloom fn ${entry.token}${argument ? ` ${argument}` : ""}.`;
     const closest = run ? `${cliStyles.muted(`"${args.query.trim()}": ${run}`)}\n\n`
-      : isClosestCatalogMatch(entries[0]!, args.query)
-        ? `${cliStyles.muted(`Closest match for "${args.query.trim()}": no function is named for it.`)}\n\n` : "";
+      : isClosestCatalogMatch(entry, args.query)
+        ? `${cliStyles.muted(`Closest match for "${args.query.trim()}": no function is named for it.${command}`)}\n\n` : "";
     return withTerms(`${closest}${renderCatalogEntry(entries[0]!)}`);
   }
 
@@ -1112,7 +1240,11 @@ export function renderPaneCatalogReport(
   }
 
   const { shown, hidden, loose } = selectPaneCatalogMatches(entries, args.query, args.limit);
-  const count = hidden > 0 ? `${shown.length} of ${entries.length}` : String(entries.length);
+  // The whole list also lists each function under its other codes: its rows outnumber the functions, and it says so.
+  const byCode = !args.query && hidden === 0;
+  const codes = byCode ? shown.reduce((total, entry) => total + 1 + entry.aliases.length, 0) : shown.length;
+  const count = hidden > 0 ? `${shown.length} of ${entries.length}`
+    : codes > entries.length ? `${entries.length}, under ${codes} codes` : String(entries.length);
   const title = args.query ? `Matches for "${args.query}"` : "Functions";
   const more = args.query
     ? `${hidden} more ${hidden === 1 ? "match" : "matches"}: refine the query, or add --all to list every match.`
@@ -1121,7 +1253,8 @@ export function renderPaneCatalogReport(
   const runs = args.query ? shown.flatMap((entry) => optionValueCommand(entry, args.query) ?? []).slice(0, 3) : [];
   const lines = [
     `${renderSection(title)} ${cliStyles.muted(`(${count})`)}`,
-    renderMatchesTable(shown),
+    // The whole list, read by code, lists each function under its other codes too.
+    renderMatchesTable(shown, byCode),
     "",
     ...runs.length > 0 ? [note(`"${args.query.trim()}": ${runs.join("; ")}`)] : [],
     note([

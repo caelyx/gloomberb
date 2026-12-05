@@ -23,9 +23,12 @@ import {
 import { useThemeColors } from "../../theme/theme-context";
 import { NATIVE_COMMAND_SURFACE, nativeCommandSurfaceBorder } from "../command-bar/panel/native-surface";
 import {
+  attachCommandBarPromptInput,
+  takeCommandBarPromptCaret,
   useCommandBarPromptBinding,
   type CommandBarPromptBinding,
 } from "../command-bar/panel/prompt-binding";
+import { placeInputCaret } from "../../ui/host";
 import { useAppDispatch, useAppSelector, type AppState } from "../../state/app/context";
 import { useViewport } from "../../react/input";
 import { canRetryUpdate } from "../../updater";
@@ -41,6 +44,7 @@ import { useWindowFullscreen } from "./window-fullscreen";
 import { WindowControls, WINDOWS_CONTROL_GROUP_WIDTH_PX } from "./window-controls";
 import { Button, terminalButtonColumns } from "../ui/button";
 import { KeyHints, keyHintsText } from "../ui/key-hints";
+import { PASTED_LIST_MAX_LENGTH } from "../../utils/pasted-lines";
 
 const UPDATE_NOTICE_DURATION_MS = 5_000;
 /** Kept clear after the terminal update status, so its last character never touches the Help pill. */
@@ -60,11 +64,7 @@ type HeaderActionEvent = {
   stopPropagation?: () => void;
 };
 
-/**
- * Chooses what the prompt can say at a given width. The descriptive label earns
- * its space before the shortcut hint does, because the prompt is what tells a
- * first-time user the command bar exists at all.
- */
+/** Chooses what the prompt can say at a given width. */
 function resolveHeaderPromptContent(width: number, shortcutLabel: string): {
   placeholder: string;
   shortcut: string;
@@ -79,33 +79,15 @@ function resolveHeaderPromptContent(width: number, shortcutLabel: string): {
 }
 
 const PROMPT_CARET = "> ";
-/** Room for a pasted list of a few thousand symbols. */
-const COMMAND_BAR_MAX_LENGTH = 20_000;
 /** Cells kept clear between what the open prompt shows and the keys it names at its end. */
 const PROMPT_HINT_GAP = 2;
 
-/**
- * The topbar's own fill in the terminal. The prompt used to be the only thing
- * wearing it, which left the bar reading as a pale input pasted onto a darker
- * strip; now the whole row carries it and the prompt paints nothing of its own.
- * Desktop has real chrome to sit on and uses the header colour directly.
- */
+/** The topbar's own fill in the terminal. */
 function headerSurface(colors: ReturnType<typeof useThemeColors>): string {
   return blendHex(colors.header, colors.bg, 0.55);
 }
 
-/**
- * Desktop chrome for the prompt. Closed it draws nothing: no fill and no edge,
- * so the caret and its placeholder sit straight on the header instead of in a
- * pale box pasted onto it. The hover fill is the whole affordance, and the
- * border stays in the box model as a transparent hairline so opening the bar
- * cannot shift the text by a pixel. Open it is the top half of the command
- * surface: same fill, same border and same shadow as the sheet, rounded only
- * where it is not touching it, and stretched to the header's full height so the
- * two meet with no gap. Both boxes take their left edge and width from
- * `resolveHeaderPromptGeometry`, so the seam is invisible rather than nearly
- * invisible.
- */
+/** Desktop chrome for the prompt. */
 function nativePromptSurfaceStyle(colors: ReturnType<typeof useThemeColors>, open: boolean) {
   if (!open) {
     return {
@@ -172,13 +154,18 @@ function HeaderPromptInput({
   const shownColumns = query ? displayWidth(query) + displayWidth(ghostSuffix ?? "") : displayWidth(placeholder);
   const hintColumns = keyHints ? displayWidth(keyHintsText(keyHints, formatKey)) : 0;
 
+  useLayoutEffect(() => attachCommandBarPromptInput(inputRef), []);
   // The buffer is the source of truth while typing; only an outside change,
-  // such as Ctrl+U or a popped route restoring its query, has to be written back.
+  // such as Ctrl+U or a popped route restoring its query, has to be written
+  // back, with the caret where that change asked for it (Ctrl+W cuts at the
+  // caret and leaves it there), else at the end.
   useLayoutEffect(() => {
     const input = inputRef.current;
-    if (!input || input.editBuffer.getText() === query) return;
-    input.editBuffer.setText?.(query);
-    input.setCursorOffset?.(query.length);
+    if (!input) return;
+    const caret = takeCommandBarPromptCaret(query);
+    if (input.editBuffer.getText() !== query) input.editBuffer.setText?.(query);
+    else if (caret === null) return;
+    placeInputCaret(input, caret ?? query.length);
   }, [query, screenKey]);
 
   const ghostLeft = Math.max(0, Math.min(query.length, width - 1));
@@ -201,7 +188,7 @@ function HeaderPromptInput({
         focused
         // A pasted list of symbols is one line of them, and may run past the field's stock thousand characters.
         joinPastedLines
-        maxLength={COMMAND_BAR_MAX_LENGTH}
+        maxLength={PASTED_LIST_MAX_LENGTH}
         data-gloom-remote-scope="command-bar"
         data-gloom-remote-surface="command-bar"
         width={nativePaneChrome ? "100%" : width}
@@ -814,7 +801,11 @@ function HeaderMarketSummary({ nativePaneChrome, width }: { nativePaneChrome: bo
   const colors = useThemeColors();
   const dispatch = useAppDispatch();
   const summary = useMarketSummary();
-  const fit = resolveMarketSummaryFit({ available: width, ...marketSummaryWidths(summary) });
+  // The terminal keeps a shut market's state over the quote's move. The desktop keeps the move first, as it keeps its
+  // market slot (chrome.ts): it draws the state bold, wider than the cells counted here.
+  const fit = resolveMarketSummaryFit({
+    available: width, ...marketSummaryWidths(summary), stateOverMove: !nativePaneChrome && !summary.marketOpen,
+  });
   const openPicker = useCallback(() => {
     dispatch({ type: "SET_COMMAND_BAR", open: true, query: "", launch: { kind: "ticker-search", query: "", payload: HEADER_MARKET_SEARCH } });
   }, [dispatch]);
@@ -890,25 +881,35 @@ export function Header({
     allowMarketExpansion: !updateStatus.view,
   });
   const shortcutLabel = useCommandBarShortcut();
+  const slotPaddingColumns = UPDATE_SLOT_PADDING_COLUMNS * (titleBarOverlay ? 2 : 1);
+  const helpColumns = commandInputAvailable && onOpenHelp ? terminalButtonColumns(helpButtonProps()) + TERMINAL_HELP_PADDING_COLUMNS : 0;
+  let promptWidth = prompt.width;
+  let showHelp = helpColumns > 0;
+  // A terminal too narrow for the Help pill beside the prompt (45 columns): the closed prompt gives it its empty
+  // room, down to its placeholder, so Help is never cut to `Hel`. Open, the prompt is the command bar's input and
+  // keeps its width, and the pill, still on `?`, is left out rather than cut.
+  if (!nativePaneChrome && showHelp && prompt.updateColumns < helpColumns + slotPaddingColumns) {
+    const short = helpColumns + slotPaddingColumns - prompt.updateColumns;
+    const spare = commandBarOpen ? 0 : Math.max(0, prompt.width - terminalClosedPromptFloor());
+    if (spare >= short) promptWidth -= short;
+    else showHelp = false;
+  }
   // The terminal lays the header out by cell counts, so it works out what is left
   // for the update status once the Help pill and the slot's padding are paid for.
   let updateStatusColumns = Math.max(
     0,
-    prompt.updateColumns
-      - (commandInputAvailable && onOpenHelp ? terminalButtonColumns(helpButtonProps()) + TERMINAL_HELP_PADDING_COLUMNS : 0)
-      - UPDATE_SLOT_PADDING_COLUMNS * (titleBarOverlay ? 2 : 1),
+    prompt.updateColumns + (prompt.width - promptWidth) - (showHelp ? helpColumns : 0) - slotPaddingColumns,
   );
   // Short of that, the closed prompt gives the status its empty room, down to
   // its placeholder, as the desktop's does: at 80 to 160 columns the slot alone
   // is too narrow to say anything. Open, the prompt is the command bar's input
   // and keeps its width.
   // The prompt's own right padding then stands for one of the slot's.
-  let promptWidth = prompt.width;
   let terminalSlotPadding = UPDATE_SLOT_PADDING_COLUMNS;
   if (!nativePaneChrome && !commandBarOpen && updateStatus.view) {
     const need = terminalUpdateStatusColumns(updateStatus.view, updateStatus.updateKey);
     if (need > updateStatusColumns) {
-      const spare = Math.max(0, prompt.width - terminalClosedPromptFloor());
+      const spare = Math.max(0, promptWidth - terminalClosedPromptFloor());
       const given = Math.min(need - updateStatusColumns - 1, spare);
       promptWidth -= Math.max(0, given);
       terminalSlotPadding -= 1;
@@ -1010,7 +1011,7 @@ export function Header({
           <UpdateStatus columns={updateStatusColumns} onRestart={onRestartForUpdate} status={updateStatus} />
         </Box>
       )}
-      {commandInputAvailable && onOpenHelp ? <HeaderHelpButton nativePaneChrome={nativePaneChrome} onPress={onOpenHelp} /> : null}
+      {showHelp && onOpenHelp ? <HeaderHelpButton nativePaneChrome={nativePaneChrome} onPress={onOpenHelp} /> : null}
       {marketSummary}
       {showWindowControls ? <WindowControls /> : null}
     </Box>

@@ -19,42 +19,63 @@ export const MAX_TOOL_RESULT_BYTES = 262_144;
 /** Source form for valid tool names advertised to ASKG. */
 export const TOOL_NAME_PATTERN = "^[a-z0-9][a-z0-9_.]{0,47}$";
 
-/**
- * The server tool that runs a script of tool calls in one step. The platform
- * owns the name: a client that advertises a tool called this is refused.
- */
+/** The server tool that runs a script of tool calls in one step. */
 export const SCRIPT_TOOL_NAME = "run_script";
 
-/**
- * Optional protocol features. A client offers them at session start, the
- * server answers with the ones it will use, and the client repeats the
- * accepted set on every turn of that session. A missing key, or a server that
- * sends nothing, means the feature is off; unknown keys are ignored.
- */
+/** Optional protocol features. */
 export interface ASKGCapabilities {
   /** 1: the turn may answer by running scripts of tool calls. */
   scripts?: 1;
-  /**
-   * 1: answers can be rated. Only the session start carries it; a turn never
-   * repeats it, and a reopened conversation says it on its own response.
-   */
+  /** 1: answers can be rated. */
   feedback?: 1;
   /**
-   * 1: every read gets a source number (`ref` on its `tool-call` and
-   * `tool-executed` frames and in the stored transcript), and the answer cites
-   * it after each figure as `[n]`. Numbers run on across a conversation.
+   * 1: every read gets a source number (`ref` on its `tool-call` and `tool-executed` frames and in the
+   * stored transcript), and the answer cites it after each figure as `[n]`.
    */
   sources?: 1;
-  /**
-   * 1: a finished answer is followed by a `follow-ups` frame with one to three
-   * questions to ask next. The model writes them after its answer; the server
-   * takes them out of the answer's text, so no client ever reads them there.
-   */
+  /** 1: a finished answer is followed by a `follow-ups` frame with one to three questions to ask next. */
   followUps?: 1;
+  /**
+   * 1: completed server tool calls also emit structured `artifact` frames
+   * (inline charts, tables, headline KPIs, highlighted excerpts, and source
+   * citations).
+   */
+  artifacts?: 1;
+  /**
+   * 1: the turn says what it is doing while it works, as `progress` frames:
+   * what the model is thinking about, one line on what it is checking, and
+   * what it has found when it needs another round of reads.
+   */
+  progress?: 1;
+  /**
+   * 1: the answer places its own blocks (needs `artifacts`). Every chart,
+   * table, figure and quote group in an `artifact` frame has a short ref for
+   * an id (`chart_1`), and the answer names the ones to draw in a tag alone
+   * on a line where each belongs: `[[chart:chart_1]]`. A block no tag names
+   * is not drawn. A reopened conversation carries the placed blocks on the
+   * read that produced them (`tools[].blocks`).
+   */
+  placement?: 1;
+  /**
+   * 1: the answer can hold panes of the app (needs `placement`). The client
+   * lists the functions it draws in `context.panes`, and the answer names
+   * one in a tag alone on a line, in the words `gloom fn` takes:
+   * `[[pane:GP NVDA --range 1Y]]`. A reopened conversation keeps these tags
+   * only for a read that asks with `panes=1`.
+   */
+  panes?: 1;
 }
 
 /** What this build offers at session start. */
-export const ASKG_CLIENT_CAPABILITIES: ASKGCapabilities = { scripts: 1, feedback: 1, sources: 1, followUps: 1 };
+export const ASKG_CLIENT_CAPABILITIES: ASKGCapabilities = {
+  scripts: 1,
+  feedback: 1,
+  sources: 1,
+  followUps: 1,
+  artifacts: 1,
+  progress: 1,
+  placement: 1,
+};
 
 /** A thumbs up or down on one answer. */
 export type ASKGFeedbackRating = "up" | "down";
@@ -67,11 +88,7 @@ export interface ASKGFeedbackRequest {
   rating: ASKGFeedbackRating;
   /** Only with a thumbs down. */
   reason?: ASKGFeedbackReason | null;
-  /**
-   * The person agreed to send this answer. The request carries the consent,
-   * not the text: the platform copies the question, the answer and the names
-   * of the tools that ran from its own transcript, and nothing else.
-   */
+  /** The person agreed to send this answer. */
   share?: boolean;
 }
 
@@ -99,12 +116,7 @@ export type WriteTier = RemoteWriteTier;
 type ASKGClientKind = "tui" | "desktop" | "web";
 
 /** Origin of an advertised client tool. */
-/**
- * Origin of a tool. This client only ever advertises "headless" and
- * "remote-op"; "server" describes the tools the platform runs itself and
- * reports back in `serverTools`, so a session response can describe its whole
- * tool surface.
- */
+/** Origin of a tool. */
 export type ToolManifestSource = "headless" | "remote-op" | "server";
 
 /** The subset this client is allowed to advertise at session start. */
@@ -141,11 +153,7 @@ interface ToolManifest {
   columns?: ToolManifestColumn[];
   inputSchema?: ToolInputSchema;
   confirm: "never" | "always";
-  /**
-   * How long the server may wait for the call. A tool that asks first
-   * declares the minute a person needs to answer; the server gives it that
-   * window (a server from before it, 10 s), and says which in each frame.
-   */
+  /** How long the server may wait for the call. */
   timeoutMs: number;
 }
 
@@ -156,14 +164,25 @@ export interface ASKGClientDescriptor {
 }
 
 /**
- * The user's portfolios, watchlists and broker accounts by id and display
- * name, so Gloom passes real ids to tools instead of guessing them. Never
- * positions, quantities or balances. Each list is optional and bounded.
+ * The user's portfolios, watchlists and broker accounts by id and display name, so Gloom passes real
+ * ids to tools instead of guessing them.
  */
 export interface ASKGUserData {
   portfolios?: Array<{ id: string; name: string; kind: "manual" | "broker" }>;
   watchlists?: Array<{ id: string; name: string; count?: number }>;
   brokerAccounts?: Array<{ id: string; name: string; portfolioId?: string }>;
+}
+
+/** A function the client can draw as a pane inside an answer (answer-panes.ts). */
+export interface ASKGPlaceablePane {
+  /** The function's code: `GP`. */
+  code: string;
+  /** What it runs on: one ticker, several, free text, or nothing. */
+  arg: "ticker" | "tickers" | "text" | "none";
+  /** What the pane shows, in a few plain words. */
+  shows: string;
+  /** The options an answer may set, each with the values it takes. */
+  options?: Record<string, string[]>;
 }
 
 /** Terminal context supplied to the model at session start and with each turn. */
@@ -174,6 +193,10 @@ export interface ASKGSessionContext {
   layout?: JsonValue;
   /** Optional: a server that does not know it ignores it. */
   userData?: ASKGUserData;
+  /** What the person wrote about how they invest (profile.ts). Optional: a server that does not know it ignores it. */
+  profile?: string;
+  /** The panes this client draws inside an answer, sent with the `panes` capability. Optional: a server that does not know it ignores it. */
+  panes?: ASKGPlaceablePane[];
 }
 
 /** Request used to negotiate tools and limits for an ASKG session. */
@@ -229,11 +252,7 @@ export interface ASKGTurnRequest {
   conversationId?: string;
   input: string;
   context?: ASKGSessionContext;
-  /**
-   * Only read for a turn that named no conversation. The platform stores the
-   * transcript, so once there is one it is the context, and two clients on one
-   * conversation cannot disagree about what was said.
-   */
+  /** Only read for a turn that named no conversation. */
   history?: Array<{ role: "user" | "assistant"; text: string }>;
   /** The features the session accepted, repeated because each turn decides alone. */
   capabilities?: ASKGCapabilities;
@@ -296,11 +315,7 @@ export type ToolResultStatus =
   | "partial"
   | "cancelled";
 
-/**
- * Reports a completed server tool or an accepted client execution. It also
- * reports a delegated call the turn gave up on (`timeout`, or `cancelled` when
- * its script ended), which closes a confirmation prompt still open for it.
- */
+/** Reports a completed server tool or an accepted client execution. */
 interface ASKGToolExecutedEvent extends ASKGEventBase {
   type: "tool-executed";
   turnId: string;
@@ -309,14 +324,113 @@ interface ASKGToolExecutedEvent extends ASKGEventBase {
   source: ToolManifestSource;
   status: ToolResultStatus;
   summary: ToolExecutionSummary;
-  /**
-   * What a tool the platform ran was asked, so its row can name the subject.
-   * Absent on an older server, on a tool this client ran, and on a call whose
-   * arguments were empty or too large to send.
-   */
+  /** What a tool the platform ran was asked, so its row can name the subject. */
   args?: Record<string, JsonValue>;
   /** The number the answer cites this read by, as on its `tool-call` frame. */
   ref?: number;
+}
+
+/** Headline KPI item extracted from a tool result. */
+export interface ASKGArtifactKpi {
+  id: string;
+  label: string;
+  value: string;
+  delta?: string | null;
+  tone?: "pos" | "neg" | "neutral";
+  source?: string | null;
+}
+
+/** One series inside an inline chart artifact. */
+interface ASKGArtifactChartSeries {
+  label: string;
+  unit?: string | null;
+  points: Array<{ x: string; y: number | null }>;
+}
+
+/** Time-series chart extracted from a tool result. */
+export interface ASKGArtifactChart {
+  id: string;
+  title: string;
+  subtitle?: string | null;
+  kind: "line" | "bar";
+  unit?: string | null;
+  source?: string | null;
+  series: ASKGArtifactChartSeries[];
+}
+
+/** Structured table extracted from a tool result. */
+export interface ASKGArtifactTable {
+  id: string;
+  title: string;
+  source?: string | null;
+  columns: Array<{ key: string; label: string; align?: "left" | "right" }>;
+  rows: Array<Record<string, string | number | null>>;
+}
+
+/** One quoted filing, transcript, or local-news excerpt with optional `<mark>` terms. */
+export interface ASKGArtifactExcerptItem {
+  id: string;
+  ticker?: string | null;
+  companyName?: string | null;
+  title?: string | null;
+  docType?: string | null;
+  date?: string | null;
+  excerpt: string;
+  url?: string | null;
+}
+
+/** Group of highlighted source excerpts extracted from a tool result. */
+export interface ASKGArtifactExcerpt {
+  id: string;
+  title: string;
+  source?: string | null;
+  items: ASKGArtifactExcerptItem[];
+}
+
+/** Rich citation metadata for a cited tool read. */
+export interface ASKGArtifactCitation {
+  index: number;
+  title: string;
+  source: string;
+  date?: string | null;
+  url?: string | null;
+  metric?: string | null;
+}
+
+/** Structured visual artifacts emitted for a completed server tool call. */
+interface ASKGArtifactEvent extends ASKGEventBase {
+  type: "artifact";
+  turnId: string;
+  toolCallId: string;
+  name: string;
+  ref?: number;
+  kpis?: ASKGArtifactKpi[];
+  charts?: ASKGArtifactChart[];
+  tables?: ASKGArtifactTable[];
+  excerpts?: ASKGArtifactExcerpt[];
+  citation?: ASKGArtifactCitation;
+}
+
+/** Which kind of line a `progress` frame is. */
+export type ASKGProgressStage = "thinking" | "opening" | "finding";
+
+/**
+ * What the turn is doing, for a reader waiting on it; only with `progress`,
+ * never stored, always before the answer's text.
+ * - `thinking`: what the model is turning over, a few words; each replaces
+ *   the one before.
+ * - `opening`: what the turn is checking, with its first reads.
+ * - `finding`: what the reads so far showed, when more are needed.
+ */
+interface ASKGProgressEvent extends ASKGEventBase {
+  type: "progress";
+  turnId: string;
+  /** Unique in the turn, in the order sent. */
+  id: string;
+  stage: ASKGProgressStage;
+  headline?: string;
+  body: string;
+  elapsedMs: number;
 }
 
 /** Confirms that one client tool result was accepted by the turn loop. */
@@ -381,6 +495,8 @@ export type ASKGSseEvent =
   | ASKGTextDeltaEvent
   | ASKGToolCallEvent
   | ASKGToolExecutedEvent
+  | ASKGArtifactEvent
+  | ASKGProgressEvent
   | ASKGToolResultAckEvent
   | ASKGErrorEvent
   | ASKGUsageEvent

@@ -8,6 +8,7 @@ import type {
   SeriesStyle,
   SeriesTransform,
 } from "../time-series/types";
+import type { ChartBarSize } from "../time-series/resolution";
 
 type CapabilityOperationKind = "read" | "query" | "action" | "stream";
 type CapabilitySideEffectLevel = "none" | "local-write" | "network-write" | "external-trade" | "external-side-effect";
@@ -25,6 +26,7 @@ export interface CapabilitySchema<T = unknown> {
 interface CapabilityHandlerContext {
   capability: PluginCapability;
   operationId: string;
+  renderer?: boolean;
   signal?: AbortSignal;
 }
 
@@ -91,7 +93,13 @@ export interface ChartSeriesCatalogRequest {
 
 export interface ChartSeriesResolveRequest {
   seriesId: string;
+  /** The chart's range, dates and bars. */
   viewport: ChartViewportSpec;
+  /**
+   * Set when the chart builds its bars from `viewport.resolution` ones rather than drawing those (`4h`
+   * from `1h`, `2d` from `1d`): the size it draws.
+   */
+  barSize?: ChartBarSize;
   signal?: AbortSignal;
 }
 

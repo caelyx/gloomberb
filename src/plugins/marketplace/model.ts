@@ -3,6 +3,7 @@ import { compareSemver, formatVersion, requiredGloomberb } from "../../utils/sem
 import { runsExternalPlugins } from "../current-target";
 import { BUILTIN_EDITORIAL } from "../builtin-editorial";
 import { builtinPluginGroupMembers } from "../ownership";
+import { isOfficialPluginRepo, reviewedPluginPin } from "../reviewed-pins";
 import type { FunctionAccess } from "../../cli/pane-functions/function-help";
 import { PACK_PLUGIN_IDS } from "./packs";
 
@@ -41,10 +42,7 @@ export interface RegistryPlugin {
   tier: PluginTier;
   bundled: boolean;
   featured?: boolean;
-  /**
-   * A sponsor's plugin, flagged by the feed from gloom.sh's sponsor list (never
-   * by the plugin itself). It is listed after the featured built-in.
-   */
+  /** A sponsor's plugin, flagged by the feed from gloom.sh's sponsor list (never by the plugin itself). */
   sponsored?: boolean;
   stars: number;
   updatedAt?: string;
@@ -77,6 +75,8 @@ export interface InstalledPlugin {
   /** Set when the plugin is installed but cannot run on this renderer. */
   unsupportedTarget?: PluginTarget;
   loadError?: string;
+  /** Another folder, named here, declares this plugin's id and loads instead; this one is skipped. */
+  duplicateOf?: string;
   /** The checkout declares a newer Gloomberb than this one, so it was not loaded. */
   needsGloomberb?: string;
   /** Declares a `configSchema` and is missing a required value. */
@@ -89,12 +89,7 @@ export interface InstalledPlugin {
   needsRestart?: boolean;
 }
 
-/**
- * In list order. `featured` is Gloom Cloud, then `sponsored` the plugins of
- * Gloom's sponsors, then what can be added. Built-ins follow: `research` holds
- * the ones starter packs switch, so a pack's reach is exactly that section,
- * and `builtin` the rest.
- */
+/** In list order. */
 export type MarketplaceSection = "featured" | "sponsored" | "installed" | "available" | "research" | "builtin";
 
 export interface MarketplaceEntry {
@@ -124,14 +119,13 @@ export interface MarketplaceEntry {
   /** The registry's tag, when the plugin is installable. */
   availableVersion?: string;
   availableCommit?: string;
-  /**
-   * Where the checkout's own remote is, for a plugin the registry does not
-   * pin. Filled in by a check the pane runs; absent until it answers.
-   */
+  /** Where the checkout's own remote is, for a plugin the registry does not pin. */
   remoteCommit?: string;
   minGloomberb?: string;
   contributes?: RegistryPlugin["contributes"];
   loadError?: string;
+  /** The folder that loads in this one's place, when two declare the same plugin id. */
+  duplicateOf?: string;
   /** What the installed checkout declares it needs, when this Gloomberb is older. */
   needsGloomberb?: string;
   needsSetup: boolean;
@@ -139,11 +133,7 @@ export interface MarketplaceEntry {
   errorCount: number;
   lastError?: string;
   needsRestart: boolean;
-  /**
-   * The plugin cannot run on the current renderer — IBKR Gateway in a browser,
-   * for example. Distinct from "not installed": the user may have it installed
-   * and working elsewhere.
-   */
+  /** The plugin cannot run on the current renderer — IBKR Gateway in a browser, for example. */
   unsupportedHere: boolean;
   section: MarketplaceSection;
 }
@@ -171,15 +161,7 @@ function isFeatured(id: string, bundled: boolean, feedFeatured: boolean | undefi
   return feedFeatured === true || (bundled && BUILTIN_EDITORIAL[id]?.featured === true);
 }
 
-/**
- * Merges the remote catalog with what is actually loaded.
- *
- * Three sources disagree in normal operation and all three matter: the registry
- * knows about plugins the user has not installed, the app knows about plugins
- * the registry has never heard of (installed straight from a git URL), and a
- * plugin can be installed but inert because this renderer cannot run it. The
- * merge keeps all three visible rather than showing whichever list is handy.
- */
+/** Merges the remote catalog with what is actually loaded. */
 /** The folder `gloom install owner/repo` creates, which is the repository name. */
 function repoDirectory(repo: string | undefined): string | null {
   const name = repo?.split("/")[1]?.replace(/\.git$/, "");
@@ -187,9 +169,8 @@ function repoDirectory(repo: string | undefined): string | null {
 }
 
 /**
- * Built-ins write their copy as sentences and registry plugins as labels, so a
- * row's short line is read without its closing period, whoever wrote it, and
- * the detail's paragraph always has one. An ellipsis stays as written.
+ * Built-ins write their copy as sentences and registry plugins as labels, so a row's short line is
+ * read without its closing period, whoever wrote it, and the detail's paragraph always has one.
  */
 function rowLine(text: string | undefined): string {
   return (text ?? "").trim().replace(/(?<!\.)\.$/, "");
@@ -293,6 +274,7 @@ export function mergeCatalog(options: {
       minGloomberb: plugin.minGloomberb,
       contributes: plugin.contributes,
       loadError: local?.loadError,
+      duplicateOf: local?.duplicateOf,
       needsGloomberb: local?.needsGloomberb,
       needsSetup: local?.needsSetup === true,
       hasSetup: local?.hasSetup === true,
@@ -324,7 +306,7 @@ export function mergeCatalog(options: {
       name: local.name,
       tagline: rowLine(local.source === "builtin"
         ? builtinTagline(local)
-        : local.description ?? (local.linked ? "Linked from a local checkout" : "Installed outside the registry")),
+        : local.description ?? (local.duplicateOf ? `Duplicate of ${local.duplicateOf}` : local.linked ? "Linked from a local checkout" : "Installed outside the registry")),
       description: detailParagraph(local.description),
       categories: local.source === "builtin" ? [...BUILTIN_EDITORIAL[local.id]?.categories ?? []] : ["unlisted"],
       // Shipped by Gloom like every built-in, whether or not the feed lists it.
@@ -343,6 +325,7 @@ export function mergeCatalog(options: {
       installedCommit: local.commit,
       remoteCommit: remoteHeadFor(local),
       loadError: local.loadError,
+      duplicateOf: local.duplicateOf,
       needsGloomberb: local.needsGloomberb,
       needsSetup: local.needsSetup === true,
       hasSetup: local.hasSetup === true,
@@ -361,10 +344,15 @@ export function mergeCatalog(options: {
 export type UpdateFacts = Pick<
   MarketplaceEntry,
   "installed" | "bundled" | "linked" | "installedVersion" | "installedCommit" | "availableVersion" | "availableCommit" | "remoteCommit"
->;
+> & Partial<Pick<MarketplaceEntry, "repo" | "tier">>;
 
 /** The commit an update would land on: the reviewed one, or the remote's head. */
 function targetCommit(entry: UpdateFacts): string | undefined {
+  if (isOfficialPluginRepo(entry.repo)) {
+    return reviewedPluginPin({
+      tier: entry.tier ?? "community", repo: entry.repo, ref: entry.availableVersion, commit: entry.availableCommit,
+    })?.commit;
+  }
   // A registry-listed plugin moves between reviewed commits, never to whatever
   // its default branch holds today, so its own remote does not get a say.
   if (entry.availableVersion || entry.availableCommit) return entry.availableCommit;
@@ -383,6 +371,10 @@ function targetCommit(entry: UpdateFacts): string | undefined {
  */
 export function hasUpdate(entry: UpdateFacts): boolean {
   if (!entry.installed || entry.bundled || entry.linked) return false;
+  if (isOfficialPluginRepo(entry.repo)) {
+    const target = targetCommit(entry);
+    return !!target && target.toLowerCase() !== entry.installedCommit?.toLowerCase();
+  }
   const byVersion = compareSemver(entry.installedVersion, entry.availableVersion);
   if (byVersion !== null) return byVersion < 0;
   const target = targetCommit(entry);
@@ -401,6 +393,7 @@ export function needsRemoteCheck(entry: MarketplaceEntry): boolean {
     && !entry.bundled
     && !entry.linked
     && !!entry.directory
+    && !isOfficialPluginRepo(entry.repo)
     && !entry.availableVersion
     && !entry.availableCommit;
 }
@@ -419,6 +412,7 @@ export function versionLabel(entry: MarketplaceEntry): string {
 
 export type MarketplaceStatusKind =
   | "failed"
+  | "duplicate"
   | "needs-restart"
   | "unsupported"
   | "needs-setup"
@@ -451,6 +445,8 @@ export function statusOf(entry: MarketplaceEntry): MarketplaceStatus {
   // Also before `failed`: an update landed over modules this session already
   // imported, so any error on the row is from the old code.
   if (entry.needsRestart) return { kind: "needs-restart", text: "needs restart" };
+  // Not a failure: the plugin loads, from the other folder.
+  if (entry.duplicateOf) return { kind: "duplicate", text: "duplicate" };
   if (entry.loadError) return { kind: "failed", text: "failed" };
   const unsupported = unsupportedLabel(entry);
   if (unsupported) return { kind: "unsupported", text: unsupported.toLowerCase() };
@@ -557,7 +553,7 @@ export function isManaged(entry: MarketplaceEntry): boolean {
 }
 
 /** Short label for a plugin that cannot run on the current renderer. */
-export function unsupportedLabel(entry: MarketplaceEntry): string | null {
+function unsupportedLabel(entry: MarketplaceEntry): string | null {
   if (!entry.unsupportedHere) return null;
   if (entry.targets.length === 0) return "Unavailable here";
   const desktop = entry.targets.includes("desktop");
@@ -589,10 +585,12 @@ export function installConsent(
   return {
     title: `Install ${plugin.name}?`,
     body: [
-      `${plugin.name} runs with your full permissions. It is not sandboxed.`,
+      `${plugin.name} runs ${PLUGIN_PERMISSIONS}. It is not sandboxed.`,
       `Source: github.com/${plugin.repo}${pin?.ref ? ` at ${pin.ref}` : ""}${pin?.commit ? ` (${pin.commit.slice(0, 7)})` : ""}`,
       plugin.tier === "official" ? "Published by Gloom." : plugin.tier === "verified" ? "Reviewed by Gloom." : "Community plugin, not reviewed.",
       ...(plugin.hosts.length > 0 ? [`Declares access to ${plugin.hosts.join(", ")}.`] : []),
     ],
   };
 }
+
+export const PLUGIN_PERMISSIONS = "with your full permissions";

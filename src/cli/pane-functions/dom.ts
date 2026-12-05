@@ -1,5 +1,6 @@
 import type { DesktopPaneShotRenderedRow } from "../desktop-pane-shot";
-import { cliStyles, cliTerminalWidth, renderSection, renderTable, wrapText } from "../../utils/cli-output";
+import { cliStyles, cliTerminalWidth, renderCliText, renderSection, renderTable, wrapText } from "../../utils/cli-output";
+import { withoutControlCharacters } from "../../utils/untrusted-text";
 import { formatUtcTime, parseReportTime } from "../../utils/utc-time";
 import type { MarketContext } from "../types";
 import type { PaneFunctionReport } from "./report";
@@ -14,9 +15,15 @@ import { renderDesktopShot } from "./screenshot-render";
 import { resolvePersistedCloudSessionToken } from "./cloud-session";
 import type { PaneScreenshotResult } from "./screenshot-types";
 import { deriveRenderedFreshness, formatFreshnessLine, type ReportFreshness } from "./freshness";
-import { exportTextTable, reportFooterLines, type CliReportTables } from "../report-tables";
+import { exportRowsTable, exportTextTable, reportFooterLines, type CliReportTables } from "../report-tables";
 import { declaredReportFreshness, renderedLoadError, renderedReportFailure, renderedReportFreshness, renderedReportNotices, renderedReportObservations } from "./report-notices";
 import { DATA_SERVICE_UNREACHABLE_MESSAGE, DataServiceUnreachableError } from "../../utils/network-failure";
+import { windowRows, type RowWindowOptions } from "../row-window";
+import type { RemoteUiNodeSnapshot } from "../../remote/types";
+import { isRecord } from "../../utils/guards";
+import { labelWithUnit, rowAndColumnUnits } from "../../utils/display-number";
+import { isPriceHistoryLocked, PERPETUAL_HISTORY_LOCKED } from "../../sources/provider-errors";
+import { errorMessage } from "../../utils/errors";
 
 const DOM_REPORT_WIDTH = 1280;
 const DOM_REPORT_HEIGHT = 720;
@@ -28,6 +35,8 @@ const DOM_EVERY_ROW =
   "Every row of the pane's table is returned, including rows scrolled out of view.";
 const DOM_WHOLE_PANE =
   "The pane was grown to fit the page it has open, so all of its text is returned.";
+const DOM_WINDOWED =
+  "Only the requested rows from each rendered table are returned.";
 
 /** The sign-in wall's buttons, which a rendered view reads as words, with the key that presses one: `Sign up free ↩ Log in`. */
 const SIGN_IN_WALL_BUTTONS = /\s*\b(?:Log in|Sign up free|Resend Verification Email)(?:\s*[\u21A9\u21B5])?(?=\s|$)/g;
@@ -41,24 +50,48 @@ function asksToVerifyEmail(visibleText: string): boolean {
  * A pane behind the sign-in wall, as a report reads it: the wall's headline
  * without its buttons, and what it needs in place of them.
  */
-function signInWallText(visibleText: string): string {
+function signInWallText(visibleText: string, signInGate: "verify-email" | "pro" | "free" | undefined): string {
   const headline = visibleText.replace(SIGN_IN_WALL_BUTTONS, "").trim();
-  const needs = asksToVerifyEmail(visibleText)
+  const needs = signInGate === "verify-email" || (signInGate == null && asksToVerifyEmail(visibleText))
     ? "Requires a verified email on your Gloom account: open the app (gloom) and resend the verification email from the command bar (Ctrl+P, Resend Verification Email)."
-    : "Requires a free Gloom sign-in: open the app (gloom) and log in or sign up free from the command bar (Ctrl+P, Log In or Sign Up); this command then reads with that session.";
+    : signInGate === "pro" || (signInGate == null && /\bGloom Cloud Pro:\s*Sign in\b/i.test(headline))
+      ? "Sign in from the command bar (Ctrl+P, Log In or Sign Up), then upgrade if your account does not have Gloom Cloud Pro."
+      : "Requires a free Gloom sign-in: open the app (gloom) and log in or sign up free from the command bar (Ctrl+P, Log In or Sign Up); this command then reads with that session.";
   return headline ? `${headline} ${needs}` : needs;
 }
 
 const LIST_MARKER = /^\s*[\u2022\u25E6\u25AA\u00B7\u2013-]\s*$/;
 
+/** The width a rendered-view report wraps its words at: the terminal's or `--width`, 100 at most and where it has none. */
+function proseWidth(): number {
+  return Math.min(cliTerminalWidth() ?? 100, 100);
+}
+
 /**
- * The words of a pane that is prose, not a table, a line to each block it draws
- * and wrapped to the terminal's width (100 where it has none): the pane's own title,
- * which the report's heading says already, is left off its top.
+ * The tabs a view offers, a line to each tab row, the open one marked: `Tabs: Overview (open), Chart, Financials`.
+ * Nodes register inner first, so the outer row (a research pane's tabs) reads before a tab's own (a statement's).
+ */
+function tabLines(semanticUi: readonly RemoteUiNodeSnapshot[]): string[] {
+  return semanticUi.filter((node) => node.role === "tabs").reverse().flatMap((node) => {
+    const { activeValue, tabs } = (node.metadata ?? {}) as { activeValue?: unknown; tabs?: unknown };
+    const labels = Array.isArray(tabs) ? tabs.flatMap((tab) => isRecord(tab) && typeof tab.label === "string" && tab.label.trim()
+      ? [tab.value === activeValue ? `${tab.label.trim()} (open)` : tab.label.trim()] : []) : [];
+    return labels.length > 1 ? [`Tabs: ${labels.join(", ")}`] : [];
+  });
+}
+
+/**
+ * The words of a pane that is prose, not a table, a line to each line it draws
+ * and wrapped to the terminal's width (100 where it has none). Read as a
+ * reader takes them where the capture read them so (readReaderLines): the
+ * tabs it offers first, the open one marked, then its words without its
+ * chrome. The pane's own title, which the report's heading says already, is
+ * left off its top.
  */
 function proseLines(render: PaneScreenshotResult["render"], title: string): string[] {
-  const lines = render.visibleLines?.length ? render.visibleLines : [render.visibleText];
-  const width = Math.min(cliTerminalWidth() ?? 100, 100);
+  const reader = render.readerLines?.length ? [...tabLines(render.semanticUi ?? []), ...render.readerLines] : null;
+  const lines = reader ?? (render.visibleLines?.length ? render.visibleLines : [render.visibleText]);
+  const width = proseWidth();
   const titled = lines[0]?.trim() === title ? lines.slice(1) : lines;
   const body: string[] = [];
   // A stack's detail opens under its Back button, a control and not part of the page.
@@ -69,6 +102,43 @@ function proseLines(render: PaneScreenshotResult["render"], title: string): stri
     else body.push(line);
   }
   return body.flatMap((line) => wrapText(line, width));
+}
+
+/** Tickers a heading names; a view of more (a watchlist, a screen) is named by its title alone. */
+const HEADING_SYMBOLS = 3;
+
+/**
+ * The labels a node says the view is open on, each with how far in it sits: a tab row's active tab (0), a query bar's
+ * nested tab (1), then its heading choices (2). Nodes register inner first, so the depth puts them in reading order.
+ */
+function openViewLabels(node: RemoteUiNodeSnapshot): Array<{ depth: number; label: unknown }> {
+  const metadata = node.metadata;
+  if (!metadata) return [];
+  if (node.role === "tabs") {
+    const { activeValue, tabs } = metadata as { activeValue?: unknown; tabs?: unknown };
+    const active = Array.isArray(tabs) ? tabs.find((tab) => isRecord(tab) && tab.value === activeValue) : undefined;
+    return isRecord(active) ? [{ depth: 0, label: active.label }] : [];
+  }
+  if (node.role === "query-bar") {
+    const { selections } = metadata as { selections?: unknown };
+    return Array.isArray(selections) ? selections.flatMap((choice) => isRecord(choice) && choice.heading === true
+      ? [{ depth: choice.id === "view" ? 1 : 2, label: choice.label }] : []) : [];
+  }
+  return [];
+}
+
+/**
+ * A rendered-view report's heading: the view's title, the tickers it shows and the tabs it is open on, as a reader
+ * who cannot see the pane needs them (`Ticker Research · 9988:HKEX · Financials · Statements · Balance Sheet`). A tab
+ * the title already names (CCASS's) is not said twice.
+ */
+function renderedReportHeading(title: string, symbols: readonly string[], semanticUi: readonly RemoteUiNodeSnapshot[]): string {
+  const parts = [title, ...symbols.length <= HEADING_SYMBOLS ? symbols : []];
+  for (const { label } of semanticUi.flatMap(openViewLabels).sort((a, b) => a.depth - b.depth)) {
+    const text = typeof label === "string" ? label.trim() : "";
+    if (text && !parts.some((part) => part.toLowerCase().includes(text.toLowerCase()))) parts.push(text);
+  }
+  return parts.join(" · ");
 }
 
 function rowsContainEllipsis(rows: DesktopPaneShotRenderedRow[]): boolean {
@@ -125,40 +195,49 @@ interface DomTable {
   tableIndex: number;
   columns: Array<{ key: string; header: string }>;
   rows: Array<Map<string, DesktopPaneShotRenderedRow["cells"][number]>>;
+  selected?: boolean[];
 }
 
-function domTables(rows: DesktopPaneShotRenderedRow[]): DomTable[] {
+function rowsByTable(rows: readonly DesktopPaneShotRenderedRow[]): Map<number, DesktopPaneShotRenderedRow[]> {
   const byTable = new Map<number, DesktopPaneShotRenderedRow[]>();
   for (const row of rows) {
     const tableRows = byTable.get(row.tableIndex) ?? [];
     tableRows.push(row);
     byTable.set(row.tableIndex, tableRows);
   }
+  return byTable;
+}
 
-  return [...byTable.entries()].map(([tableIndex, tableRows]) => {
+function domTables(byTable: ReadonlyMap<number, DesktopPaneShotRenderedRow[]>, selected?: ReadonlySet<DesktopPaneShotRenderedRow>, text = false): DomTable[] {
+  return [...byTable].map(([tableIndex, tableRows]) => {
+    const cellsOf = (row: DesktopPaneShotRenderedRow) => text ? row.cells.filter((cell) => !cell.reportOnly) : row.cells;
     // Captured rows omit blank cells, so a cell's position is not its column.
     const columns: Array<{ key: string; header: string }> = [];
     for (const row of tableRows) {
       let previous = -1;
-      const keys = domCellKeys(row);
-      for (const [cellIndex, cell] of row.cells.entries()) {
+      const cells = cellsOf(row);
+      const keys = domCellKeys({ ...row, cells });
+      for (const [cellIndex, cell] of cells.entries()) {
         const key = keys[cellIndex]!;
         let position = columns.findIndex((column) => column.key === key);
         if (position < 0) {
           position = previous + 1;
-          columns.splice(position, 0, { key, header: cell.columnLabel });
+          columns.splice(position, 0, { key, header: cell.columnLabel.replace(/\s+/g, " ").trim() });
         }
         previous = position;
       }
     }
     const cellRows = tableRows.map((row) => {
-      const keys = domCellKeys(row);
-      return new Map(row.cells.map((cell, cellIndex) => [keys[cellIndex]!, cell]));
+      const cells = cellsOf(row);
+      const keys = domCellKeys({ ...row, cells });
+      return new Map(cells.map((cell, cellIndex) => [keys[cellIndex]!, cell]));
     });
     return {
       tableIndex,
-      columns: columns.map((column) => ({ ...column, header: reportedHeader(column.header, cellRows.map((cells) => cells.get(column.key))) })),
+      columns: [...columns.filter((column) => column.key !== GROUP_KEY), ...columns.filter((column) => column.key === GROUP_KEY)]
+        .map((column) => ({ ...column, header: reportedHeader(column.header, cellRows.map((cells) => cells.get(column.key))) })),
       rows: cellRows,
+      ...(selected ? { selected: tableRows.map((row) => selected.has(row)) } : {}),
     };
   });
 }
@@ -167,24 +246,35 @@ function domTableTitle(table: DomTable): string {
   return `Rendered table ${table.tableIndex + 1}`;
 }
 
-function renderDomTables(rows: DesktopPaneShotRenderedRow[]): string[] {
-  // A column only the JSON and CSV carry is no part of the text. A section header (FUT's sector) is the Group of the
-  // rows under it, as the CSV writes it, never a row of dashes of its own.
-  const tables = groupedDomTables(rows.map((row) => row.cells.some((cell) => cell.reportOnly)
-    ? { ...row, cells: row.cells.filter((cell) => !cell.reportOnly) } : row));
-  return tables.flatMap((table, index) => [
-    ...(index > 0 ? [""] : []),
-    ...(tables.length > 1 ? [renderSection(domTableTitle(table))] : []),
-    renderTable(
-      // Headed as the table's own columns are, in capitals where they are.
-      table.columns.map((column) => column.key === GROUP_KEY && table.columns.every((other) => other.key === GROUP_KEY
-        || other.header === other.header.toUpperCase()) ? { ...column, header: column.header.toUpperCase() } : column),
-      table.rows.map((cells) => table.columns.map((column) => {
-        const cell = cells.get(column.key);
-        return cell ? cellText(cell) : "";
-      })),
-    ),
-  ]);
+/**
+ * The rows of a drawn table that head the rows under them, by index: a row that draws its name and nothing beside
+ * it (a statement's Margins over its margin lines). A pane draws a value it lacks as a dash, so a row with every
+ * other cell blank has none to lack, and `--plain`, which writes a dash in each empty cell, printed
+ * `Margins  —  —  —` as if every period's were missing.
+ */
+export function headingRows(columns: ReadonlyArray<{ key: string }>, rows: ReadonlyArray<ReadonlyMap<string, unknown>>): Set<number> {
+  const first = columns[0]?.key;
+  return new Set(rows.flatMap((cells, index) => columns.length > 1 && first !== undefined && cells.size === 1 && cells.has(first) ? [index] : []));
+}
+
+function renderDomTables(tables: DomTable[]): string[] {
+  return tables.flatMap((table, index) => {
+    const rows = table.rows.filter((_, index) => table.selected?.[index] ?? true);
+    return [
+      ...(index > 0 ? [""] : []),
+      ...(tables.length > 1 ? [renderSection(domTableTitle(table))] : []),
+      renderTable(
+        // Headed as the table's own columns are, in capitals where they are.
+        table.columns.map((column) => column.key === GROUP_KEY && table.columns.every((other) => other.key === GROUP_KEY
+          || other.header === other.header.toUpperCase()) ? { ...column, header: column.header.toUpperCase() } : column),
+        rows.map((cells) => table.columns.map((column) => {
+          const cell = cells.get(column.key);
+          return cell ? cellText(cell) : "";
+        })),
+        { headings: headingRows(table.columns, rows) },
+      ),
+    ];
+  });
 }
 
 const GROUP_KEY = "__group";
@@ -205,34 +295,102 @@ function groupedRows(rows: readonly DesktopPaneShotRenderedRow[]): DesktopPaneSh
   });
 }
 
-/** The rendered tables with each section's rows grouped under it (`groupedRows`): the group closes each row, whichever cells a row left blank before it. */
-function groupedDomTables(rows: readonly DesktopPaneShotRenderedRow[]): DomTable[] {
-  return domTables(groupedRows(rows)).map((table) => ({
-    ...table, columns: [...table.columns.filter((column) => column.key !== GROUP_KEY), ...table.columns.filter((column) => column.key === GROUP_KEY)],
-  }));
+function selectedDomRows(tables: ReadonlyMap<number, DesktopPaneShotRenderedRow[]>, window: RowWindowOptions): Set<DesktopPaneShotRenderedRow> {
+  return new Set([...tables.values()].flatMap((table) => windowRows(table, window).rows));
+}
+
+/**
+ * The unit each row's figures are in, for its `currency_or_unit`: where the table's columns hold figures in units
+ * that differ by row (FA's money, per-share and percent lines), the one the row's figures in them share; where every
+ * figure is in one unit, that unit. Undefined for a row that does not say one. Where each of those columns is in a
+ * currency of its own (FA with a currency per column), the column's header names it (`columns`, by column key) and
+ * the row's unit is the rest (rowAndColumnUnits), as the pane's own Export CSV writes them.
+ */
+function domRowUnits(table: DomTable): { rows: Array<string | undefined>; columns: ReadonlyMap<string, string> } {
+  const unitsOf = (cells: Iterable<DesktopPaneShotRenderedRow["cells"][number] | undefined>) =>
+    new Set([...cells].flatMap((cell) => cell?.unit ? [cell.unit] : []));
+  const mixed = table.columns.filter((column) => unitsOf(table.rows.map((cells) => cells.get(column.key))).size > 1);
+  if (mixed.length === 0) {
+    const units = unitsOf(table.rows.flatMap((cells) => [...cells.values()]));
+    const unit = units.size === 1 ? [...units][0] : undefined;
+    return { rows: table.rows.map(() => unit), columns: new Map() };
+  }
+  const split = rowAndColumnUnits(table.rows.map((cells) => mixed.map((column) => cells.get(column.key)?.unit)));
+  return {
+    rows: split.rows,
+    columns: new Map(mixed.flatMap((column, at) => split.columns[at] ? [[column.key, split.columns[at]!] as const] : [])),
+  };
+}
+
+/**
+ * The tables a rendered view's rows export as (`--csv`, `--json`), every row read: one per table the pane drew, a
+ * section header as its rows' `Group`, each row's unit in `currency_or_unit` (domRowUnits). `rows` as the capture
+ * published them (`reportRows`).
+ */
+export function renderedRowTables(rows: readonly DesktopPaneShotRenderedRow[], title: string): CliReportTables["tables"] {
+  return domReportTables(domTables(rowsByTable(groupedRows(rows))), title, null, false, []).tables;
 }
 
 /** The rendered tables as `--csv` writes them, with the instant behind a shortened time. */
 function domReportTables(
-  rows: DesktopPaneShotRenderedRow[],
+  tables: DomTable[],
   title: string,
   freshness: ReportFreshness | null,
   incomplete: boolean | string,
   notices: readonly string[],
 ): CliReportTables {
-  const tables = groupedDomTables(rows);
   return {
     tables: tables.map((table) => {
-      const exported = exportTextTable(
+      const units = domRowUnits(table);
+      const full = exportTextTable(
         tables.length > 1 ? domTableTitle(table) : title,
-        table.columns.map((column) => column.header),
+        table.columns.map((column) => {
+          const currency = units.columns.get(column.key);
+          return currency ? labelWithUnit(column.header, currency) : column.header;
+        }),
         table.rows.map((cells) => table.columns.map((column) => cells.get(column.key))),
       );
+      const keep = (_: unknown, index: number) => table.selected?.[index] ?? true;
+      const identities = units.rows.some(Boolean)
+        ? units.rows.filter(keep).map((unit) => unit ? { currencyOrUnit: unit } : undefined) : undefined;
+      const exported = {
+        ...table.selected ? { ...full, rows: full.rows.filter(keep) } : full,
+        ...identities ? { rowIdentities: identities } : {},
+      };
       // The group column came after the fixed ones: it closes the row, so no earlier column moves.
       return table.columns.at(-1)?.key === GROUP_KEY ? { ...exported, appendedColumns: 1 } : exported;
     }),
     footer: reportFooterLines({ ...(freshness ? { freshness } : {}), incomplete, notes: notices }),
   };
+}
+
+/**
+ * Whether the view says its empty part is its answer (a `report-empty-answer` node): ETHA's Dividend Yield, its cash
+ * history read, lists no distribution, and "No cash distributions reported." is what it reports, read whole as any view
+ * without a table is. Figures beside an empty state are not that: a Period, or a count of 0, sits beside "No holders"
+ * in a view with no data, which a report fails.
+ */
+function explainedEmpty(render: PaneScreenshotResult["render"]): boolean {
+  return render.emptyStateDetected && !render.loadingStateDetected && !render.errorStateDetected && !render.accessGate
+    && (render.semanticUi ?? []).some((node) => node.role === "report-empty-answer");
+}
+
+/**
+ * The labelled figures a view draws beside its tables (OMON's ATM IV and Skew, DES Ownership's Period), which a report
+ * of the tables keeps: less any a notice of the view already gives (OMON's Expiry), each once. A view without a table
+ * is read whole (proseLines), figures and all.
+ */
+function renderedFigures(render: PaneScreenshotResult["render"], notices: readonly string[]): Array<{ label: string; value: string }> {
+  const noticed = new Set((render.semanticUi ?? []).flatMap((node) => node.role === "report-notice" && node.label ? [node.label.trim().toLowerCase()] : []));
+  const seen = new Set<string>();
+  return (render.visibleKeyValues ?? []).flatMap(({ label, text, value: figure, detail }) => {
+    const name = label.trim();
+    const value = figure ? [figure, detail].filter(Boolean).join(" · ") : (text.startsWith(label) ? text.slice(label.length) : text).trim();
+    const key = name.toLowerCase();
+    if (!name || !value || noticed.has(key) || seen.has(key) || notices.some((notice) => notice.includes(text))) return [];
+    seen.add(key);
+    return [{ label: name, value }];
+  });
 }
 
 function renderedFailureReason(
@@ -247,7 +405,7 @@ function renderedFailureReason(
     const marker = result.render.errorStateMarkers[0];
     return marker ? `The rendered pane reported: ${marker}` : "The rendered pane reported an error.";
   }
-  if (result.render.emptyStateDetected) {
+  if (result.render.emptyStateDetected && !explainedEmpty(result.render)) {
     const marker = result.render.emptyStateMarkers[0];
     return marker ? `The rendered pane reported: ${marker}` : "The rendered pane reported an empty state.";
   }
@@ -262,7 +420,7 @@ function reportRows(result: PaneScreenshotResult): DesktopPaneShotRenderedRow[] 
   if (
     result.render.loadingStateDetected
     || result.render.errorStateDetected
-    || result.render.emptyStateDetected
+    || (result.render.emptyStateDetected && !explainedEmpty(result.render))
     || !result.render.visibleText
   ) {
     return [];
@@ -275,28 +433,48 @@ function reportRows(result: PaneScreenshotResult): DesktopPaneShotRenderedRow[] 
   }];
 }
 
-export async function buildDomPaneReportFromRender(
+async function buildDomPaneReportFromRender(
   resolved: ResolvedPaneFunction,
   result: PaneScreenshotResult,
   /** Reads data for the lock note, which names a free route only when it has data for the symbol. */
   context?: HeadlessPaneContext,
 ): Promise<PaneFunctionReport> {
-  const rows = reportRows(result);
+  const sourceRows = reportRows(result);
   const hasStructuredRows = (result.render.reportRows ?? result.render.rows).length > 0;
+  const grouped = groupedRows(sourceRows);
+  const tables = rowsByTable(grouped);
+  const window = resolved.rowWindow;
+  const selected = window && hasStructuredRows ? selectedDomRows(tables, window) : undefined;
+  const rows = selected ? [...selected] : sourceRows;
+  const windowed = selected != null && selected.size < grouped.length;
   // A table that reported every row is whole, whatever the viewport cut from the capture.
   const truncationReasons = [...(result.render.reportTruncationReasons ?? result.render.truncationReasons)];
-  if (rowsContainEllipsis(rows) && !truncationReasons.includes("one or more cells are visibly clipped")) {
+  if (rowsContainEllipsis(sourceRows) && !truncationReasons.includes("one or more cells are visibly clipped")) {
     truncationReasons.push("one or more cells are visibly clipped");
   }
   const truncated = truncationReasons.length > 0
     || (result.render.reportTruncationReasons ? false : result.render.truncated);
-  const failureReason = renderedFailureReason(result, rows);
+  const failureReason = renderedFailureReason(result, sourceRows);
+  if (window && !hasStructuredRows && !failureReason && !result.render.accessGate) {
+    throw new RenderedReportFailure(`--${window.tail != null ? "tail" : "limit"} requires a rendered table; this view contains only text.`);
+  }
   // A pane that drew rows beside an error or empty marker ("Quote unavailable.") has data: only one with none has no data for its symbols.
   const unavailableSymbols = failureReason && rows.length === 0 && result.symbols.length > 0 ? result.symbols : [];
   // What the view leaves out and how to see more, such as OMON's strikes outside its window.
-  const rendered = renderedReportNotices(result.render.semanticUi ?? []);
-  const notices = [...(resolved.pane.reportNotices?.(resolved.instance.settings ?? {}) ?? []), ...rendered.notices];
-  const textLines = [resolved.label, "", ...notices, ...(notices.length > 0 ? [""] : [])];
+  const semanticUi = result.render.semanticUi ?? [];
+  const rendered = renderedReportNotices(semanticUi);
+  const conversions = semanticUi.flatMap((node) => {
+    const values = node.metadata?.conversions;
+    return node.role === "report-currency-conversions" && Array.isArray(values) ? values.filter(isRecord) : [];
+  });
+  const notices = [...(resolved.pane.reportNotices?.(resolved.instance.settings ?? {}) ?? []), ...rendered.notices,
+    ...windowed ? [`Showing ${rows.length} of ${grouped.length} rendered rows (--${window?.tail != null ? `tail ${window.tail}` : `limit ${window?.limit}`} per table).`] : []];
+  // A pane that opens on a ticker of its own when given none (CCASS on 0700:HKEX) names it as a typed one is named.
+  const binding = resolved.instance?.binding;
+  const headingSymbols = result.symbols.length || binding?.kind !== "fixed" ? result.symbols : [binding.symbol];
+  // The figures beside a table say what it is read with (OMON's ATM IV, DES Ownership's Period): the report keeps them.
+  const figures = hasStructuredRows ? renderedFigures(result.render, notices) : [];
+  const figureLines = figures.map((figure) => `${figure.label}: ${figure.value}`);
   // A wall in place of the whole pane: nothing was read, so the report says
   // what is locked and how to reach it, and cites no source.
   const gate = !hasStructuredRows ? result.render.accessGate ?? null : null;
@@ -305,30 +483,39 @@ export async function buildDomPaneReportFromRender(
       gate,
       symbol: result.symbols[0] ?? null,
       token: resolved.token,
-      ...gate === "sign-in" && asksToVerifyEmail(result.render.visibleText ?? "") ? { verifyEmail: true } : {},
+      ...gate === "sign-in" && (result.render.signInGate === "verify-email"
+        || (result.render.signInGate == null && asksToVerifyEmail(result.render.visibleText ?? ""))) ? { verifyEmail: true } : {},
       ...context ? { context } : {},
     }) ?? null
     : null;
   const locked = gate === "sign-in" || lockNote ? gate : null;
   const lockReason = lockNote ? lockNoteReason(lockNote) : null;
-  if (hasStructuredRows) {
-    textLines.push(...renderDomTables(rows));
-  } else if (lockNote) {
-    textLines.push(...lockNoteLines(lockNote));
-  } else if (gate !== "sign-in" && result.render.emptyStateText?.length) {
-    // A pane with nothing but its empty state says that, not its filters' labels (`No trials match ZZQX.`).
-    textLines.push(...result.render.emptyStateText.flatMap((line) => wrapText(line, Math.min(cliTerminalWidth() ?? 100, 100))));
-  } else if (result.render.visibleText) {
-    textLines.push(...(gate === "sign-in" ? [signInWallText(result.render.visibleText)] : proseLines(result.render, resolved.label)));
-  } else {
-    textLines.push(failureReason ?? "No rendered values were available.");
-  }
-  if (failureReason && rows.length > 0) textLines.push("", failureReason);
+  const text = renderCliText(() => {
+    const lines = [renderedReportHeading(resolved.label, headingSymbols, result.render.semanticUi ?? []), "", ...notices, ...(notices.length > 0 ? [""] : []),
+      ...figureLines.flatMap((line) => wrapText(line, proseWidth())), ...(figureLines.length > 0 ? [""] : [])];
+    if (hasStructuredRows) {
+      lines.push(...renderDomTables(domTables(tables, selected, true)));
+    } else if (lockNote) {
+      lines.push(...lockNoteLines(lockNote));
+    } else if (gate !== "sign-in" && result.render.emptyStateText?.length) {
+      // A pane with nothing but its empty state says that, not its filters' labels (`No trials match ZZQX.`).
+      lines.push(...result.render.emptyStateText.flatMap((line) => wrapText(line, proseWidth())));
+    } else if (result.render.visibleText) {
+      // The wall's own words, not the title and tab rows drawn above it, which the heading names.
+      lines.push(...(gate === "sign-in"
+        ? [signInWallText(result.render.signInWallText ?? result.render.visibleText, result.render.signInGate)]
+        : proseLines(result.render, resolved.label)));
+    } else {
+      lines.push(failureReason ?? "No rendered values were available.");
+    }
+    if (failureReason && rows.length > 0) lines.push("", failureReason);
+    return lines.join("\n").trimEnd();
+  });
   // A pane that knows its feed dates the report; the footer and cell times fill in the rest.
   const declared = { ...declaredReportFreshness(resolved), ...renderedReportFreshness(result.render.semanticUi ?? []) };
   const derived = deriveRenderedFreshness(declared, {
     footerText: result.render.footerText ?? "",
-    cellTimes: rows.flatMap((row) => row.cells.flatMap((cell) => cell.instant ?? [])),
+    cellTimes: sourceRows.flatMap((row) => row.cells.flatMap((cell) => cell.instant ?? [])),
     observed: renderedReportObservations(result.render.semanticUi ?? []),
   });
   // Drawn from copies saved earlier, its refresh having failed: dated as saved, never as delayed at the copy's time.
@@ -338,9 +525,21 @@ export async function buildDomPaneReportFromRender(
 
   const complete = failureReason === null && !truncated;
   // Each table published its rows and nothing else was cut: the report is the whole view.
-  const everyRow = complete && result.render.reportRows !== undefined;
+  const everyRow = complete && !windowed && result.render.reportRows !== undefined;
   // A reader grown to fit its page (a docs page) and not cut once grown is read whole.
-  const wholePane = complete && !everyRow && resolved.pane.shotFitsReader === true;
+  const wholePane = complete && !windowed && !everyRow && resolved.pane.shotFitsReader === true;
+  const exportTables = domReportTables(
+    domTables(tables, selected),
+    resolved.label,
+    locked ? null : freshness,
+    !complete && (lockReason ?? failureReason ?? (truncationReasons.length > 0 ? truncationReasons.join("; ") : true)),
+    figureLines.length > 0 ? [...notices, `Figures: ${figureLines.join("; ")}`] : notices,
+  );
+  if (conversions.length) exportTables.tables.push(exportRowsTable("Base currency conversions", [
+    { key: "metric", header: "Metric" }, { key: "nativeValue", header: "Native value" },
+    { key: "nativeCurrency", header: "Native currency" }, { key: "value", header: "Converted value" },
+    { key: "currency", header: "Converted currency" }, { key: "fxRate", header: "FX rate" }, { key: "fxTime", header: "FX time" },
+  ], conversions));
   return {
     data: {
       kind: "rendered-view",
@@ -353,24 +552,20 @@ export async function buildDomPaneReportFromRender(
       complete,
       unavailableSymbols,
       rows,
-      visibleText: result.render.visibleText,
+      visibleText: windowed ? "" : result.render.visibleText,
       truncated,
       truncationReasons,
       ...(everyRow ? { everyRow } : {}),
       ...(wholePane ? { wholePane } : {}),
-      limitation: everyRow ? DOM_EVERY_ROW : wholePane ? DOM_WHOLE_PANE : DOM_LIMITATION,
+      ...(windowed ? { renderedRowCount: grouped.length } : {}),
+      limitation: windowed && !truncated ? DOM_WINDOWED : everyRow ? DOM_EVERY_ROW : wholePane ? DOM_WHOLE_PANE : DOM_LIMITATION,
       ...(lockReason ?? failureReason ? { reason: lockReason ?? failureReason } : {}),
-      ...(notices.length > 0 ? { metadata: { ...rendered.facts, notices } } : {}),
+      ...(notices.length || figures.length || conversions.length ? { metadata: { ...rendered.facts,
+        ...(notices.length ? { notices } : {}), ...(figures.length ? { figures } : {}), ...(conversions.length ? { conversions } : {}) } } : {}),
       ...(locked ? { locked } : { freshness }),
     },
-    text: textLines.join("\n").trimEnd(),
-    tables: domReportTables(
-      rows,
-      resolved.label,
-      locked ? null : freshness,
-      !complete && (lockReason ?? failureReason ?? (truncationReasons.length > 0 ? truncationReasons.join("; ") : true)),
-      notices,
-    ),
+    text,
+    tables: exportTables,
   };
 }
 
@@ -380,20 +575,24 @@ export function appendDomReportFooter(
   view: DomReportView,
   freshness: ReportFreshness | undefined,
 ): string {
+  // Fitted to a narrow terminal or `--width`, as the words above it are.
+  const width = cliTerminalWidth();
+  const fit = (line: string) => (width ? wrapText(line, width) : [line]);
   return [
     text,
     "",
-    domReportNote(view),
-    ...(freshness ? [cliStyles.muted(formatFreshnessLine(freshness))] : []),
+    ...fit(domReportNote(view)),
+    ...(freshness ? fit(withoutControlCharacters(formatFreshnessLine(freshness))).map((line) => cliStyles.muted(line)) : []),
   ].join("\n");
 }
 
 /** How much of the pane a rendered-view report holds: none behind a wall, cut, every row its tables publish, all of a pane grown to fit, or what the viewport shows. */
-export type DomReportView = "locked" | "clipped" | "every-row" | "whole" | "visible";
+export type DomReportView = "locked" | "clipped" | "windowed" | "every-row" | "whole" | "visible";
 
 export function domReportView(data: Readonly<Record<string, unknown>>): DomReportView {
   if (data.locked) return "locked";
-  return data.truncated === true ? "clipped" : data.everyRow === true ? "every-row" : data.wholePane === true ? "whole" : "visible";
+  return data.truncated === true ? "clipped" : data.renderedRowCount != null ? "windowed"
+    : data.everyRow === true ? "every-row" : data.wholePane === true ? "whole" : "visible";
 }
 
 /**
@@ -408,21 +607,22 @@ export function domReportNote(view: DomReportView): string {
     ? "Rendered view: every row of the pane's table, including rows scrolled out of view."
     : view === "whole"
     ? "Rendered view: the pane grown to fit the whole page."
+    : view === "windowed"
+    ? "Rendered view: requested rows from each table."
     : `Rendered view: values come from the visible pane. ${view === "clipped" ? "The rendered view is clipped." : "The rendered view may be clipped."}`;
 }
 
-function failedDomReport(
+function emptyDomReport(
   resolved: ResolvedPaneFunction,
-  rawArg: string,
-  error: unknown,
+  { symbols, unavailableSymbols, reason, textLines, freshness, locked }: {
+    symbols: string[];
+    unavailableSymbols: string[];
+    reason: string;
+    textLines: string[];
+    freshness?: ReportFreshness;
+    locked?: "pro" | "sign-in";
+  },
 ): PaneFunctionReport {
-  const message = (error instanceof Error ? error.message : String(error))
-    .split("\n")[0]!
-    .replace(/^Error:\s*/, "")
-    .trim();
-  const reason = `The rendered view could not be read: ${message || "unknown renderer error"}`;
-  const symbols = collectShotSymbols(resolved, rawArg);
-  const freshness = deriveRenderedFreshness(declaredReportFreshness(resolved), { footerText: "", cellTimes: [] });
   return {
     data: {
       kind: "rendered-view",
@@ -433,18 +633,38 @@ function failedDomReport(
       rowCount: 0,
       empty: true,
       complete: false,
-      unavailableSymbols: symbols,
+      unavailableSymbols,
       rows: [],
       visibleText: "",
       truncated: false,
       truncationReasons: [],
       limitation: DOM_LIMITATION,
       reason,
-      freshness,
+      ...(freshness ? { freshness } : {}),
+      ...(locked ? { locked } : {}),
     },
-    text: [resolved.label, "", reason].join("\n"),
-    tables: { tables: [], footer: reportFooterLines({ freshness, incomplete: reason }) },
+    text: withoutControlCharacters([resolved.label, "", ...textLines].join("\n")).trimEnd(),
+    tables: { tables: [], footer: reportFooterLines({ ...(freshness ? { freshness } : {}), incomplete: reason }) },
   };
+}
+
+function failedDomReport(
+  resolved: ResolvedPaneFunction,
+  rawArg: string,
+  error: unknown,
+): PaneFunctionReport {
+  if (isPriceHistoryLocked(error)) {
+    return emptyDomReport(resolved, { symbols: collectShotSymbols(resolved, rawArg), unavailableSymbols: [],
+      reason: PERPETUAL_HISTORY_LOCKED, textLines: [PERPETUAL_HISTORY_LOCKED], locked: "pro" });
+  }
+  const message = (errorMessage(error))
+    .split("\n")[0]!
+    .replace(/^Error:\s*/, "")
+    .trim();
+  const reason = `The rendered view could not be read: ${message || "unknown renderer error"}`;
+  const symbols = collectShotSymbols(resolved, rawArg);
+  const freshness = deriveRenderedFreshness(declaredReportFreshness(resolved), { footerText: "", cellTimes: [] });
+  return emptyDomReport(resolved, { symbols, unavailableSymbols: symbols, reason, textLines: [reason], freshness });
 }
 
 /** A report the rendered pane says it cannot give; the command fails with the pane's words and advice line. */
@@ -495,28 +715,13 @@ async function signedOutDomReport(
     ...catalog ? { functionsFor: (question: string, limit: number) => functionsForQuestion(catalog, question, limit) } : {},
   });
   const reason = lockNoteReason(note);
-  return {
-    data: {
-      kind: "rendered-view",
-      target: resolved.token,
-      capabilityId: resolved.capability.id,
-      symbols,
-      options: resolved.options,
-      rowCount: 0,
-      empty: true,
-      complete: false,
-      unavailableSymbols: [],
-      rows: [],
-      visibleText: "",
-      truncated: false,
-      truncationReasons: [],
-      limitation: DOM_LIMITATION,
-      reason,
-      locked: "sign-in",
-    },
-    text: [resolved.label, "", ...lockNoteLines(note)].join("\n").trimEnd(),
-    tables: domReportTables([], resolved.label, null, reason, []),
-  };
+  return emptyDomReport(resolved, {
+    symbols,
+    unavailableSymbols: [],
+    reason,
+    textLines: lockNoteLines(note),
+    locked: "sign-in",
+  });
 }
 
 export async function buildDomFunctionReport(
@@ -557,6 +762,7 @@ export async function buildDomFunctionReport(
   try {
     return await buildDomPaneReportFromRender(resolved, result, createHeadlessPaneContext(resolved, context, new AbortController().signal));
   } catch (error) {
+    if (error instanceof RenderedReportFailure) throw error;
     return failedDomReport(resolved, rawArg, error);
   }
 }

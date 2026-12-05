@@ -15,8 +15,8 @@
  */
 export type InlineTickerFailureKind = "unknown" | "error" | "ambiguous";
 
-export const INLINE_TICKER_UNKNOWN_RETRY_MS = 10 * 60_000;
-export const INLINE_TICKER_ERROR_RETRY_MS = 30_000;
+const INLINE_TICKER_UNKNOWN_RETRY_MS = 10 * 60_000;
+const INLINE_TICKER_ERROR_RETRY_MS = 30_000;
 
 const RETRY_DELAYS_MS: Record<InlineTickerFailureKind, number> = {
   unknown: INLINE_TICKER_UNKNOWN_RETRY_MS,
@@ -36,16 +36,12 @@ export interface InlineTickerFailureCache {
   clear(symbol: string): void;
   /** When the soonest of these symbols becomes retryable, or null if none will. */
   nextRetryAt(symbols: readonly string[], now?: number): number | null;
-  /**
-   * Failures describe one market data provider. Rebinding the registry means a
-   * different provider, a reconnect, or a restored network, so its verdicts no
-   * longer apply and every symbol gets a fresh chance.
-   */
+  /** Failures describe one market data provider. */
   scopeTo(scope: unknown): void;
   reset(): void;
 }
 
-export function createInlineTickerFailureCache(): InlineTickerFailureCache {
+function createInlineTickerFailureCache(): InlineTickerFailureCache {
   const failures = new Map<string, CachedFailure>();
   let scope: unknown;
   let scoped = false;
@@ -93,8 +89,3 @@ export const inlineTickerResolutionFailures = createInlineTickerFailureCache();
 
 /** Tickers the provider could not quote. */
 export const inlineTickerQuoteFailures = createInlineTickerFailureCache();
-
-export function resetInlineTickerFailures(): void {
-  inlineTickerResolutionFailures.reset();
-  inlineTickerQuoteFailures.reset();
-}

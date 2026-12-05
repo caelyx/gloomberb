@@ -5,14 +5,12 @@ export { StaticChartSurface } from "./chart/static";
 export { CurveSurface, curveGhostColors, curveSlope, curveStrip, curveSurfaceMinRows, historyStatistics } from "./chart/curve";
 export type { CurveSurfaceProps, CurveSlopeReadout, CurvePoint, CurveSeries, CurveSeriesRole, CurveXScale, HistoryObservation, HistoryStatistics } from "./chart/curve";
 export type { StaticChartOverlay, StaticChartXMarker } from "./chart/static/chart-surface";
-// The time-series chart: one or more panels of resolved series with axes,
-// a cursor, and range selection. Ticker overview, polls, econ statistics,
-// and prediction markets all draw with it.
+// The time-series chart: one or more panels of resolved series with axes, a cursor, and range selection.
 export { CompositeChart, pricePointsToResolvedSeries } from "./chart/composite";
 // Figures, then a chart, then a table: the header zone, its size rule at every
 // pane size, and the selection the chart and the table share.
 export {
-  ChartRead, ChartStrip, ChartTableHeader, chartTableChromeRows, chartTableLayout, formatBpAxis, formatPercentAxis,
+  ChartRead, ChartStrip, ChartTableHeader, chartTableChromeRows, chartTableLayout, formatBpAxis, formatCompactAxis, formatPercentAxis,
   spanAxisFormatter, spanDigits, useChartReadRows, useChartTableLayout, useChartTableSelection,
 } from "./chart-table";
 export type {
@@ -36,6 +34,10 @@ export type {
 // are the same helpers the host's gauges and sparklines use to do that.
 export type { ProjectedChartPoint } from "./chart/core/data";
 export { resolveChartPalette } from "./chart/core/palette";
+export { getLocalPlotPointer, type ChartMouseEvent } from "./chart/core/pointer";
+export { resolveNativeBitmapSize, shouldRenderNativeBitmap } from "./chart/native/bitmap-support";
+export { drawCircle, drawLine, fillOpaque, parseHex } from "./chart/native/raster/primitives";
+export type { NativeChartBitmap } from "./chart/native/chart-rasterizer";
 export {
   buildMetricTreemapNavigationTiles,
   findMetricTreemapNeighbor,
@@ -47,19 +49,25 @@ export { SpeedometerGauge } from "./speedometer-gauge";
 export type { SpeedometerSegment } from "./speedometer-gauge";
 export { TickerListTableView, useTickerRowPaneMenu } from "./ticker/list-table-view";
 export type { TickerListVisibleRange } from "./ticker/list-table-view";
-// What `TickerListTableView` puts in each configured column, and the value it
-// sorts on. A pane that shows the user's own column set has to read them the
-// same way or its rows disagree with the portfolio's.
+// What `TickerListTableView` puts in each configured column, and the value it sorts on.
 export { getColumnValue, getSortValue } from "../portfolio/column-values";
 export type { ColumnContext } from "../portfolio/column-values";
 export { TickerBadgeList } from "./ticker/badge/list";
 export { TickerBadgeText } from "./ticker/badge/text";
-// One `useInlineTickers` catalog entry in running text. With `badgeQuotes`
-// the badge follows its own symbol's quote, so a tick re-renders the chip
-// rather than the document around it.
+// One `useInlineTickers` catalog entry in running text.
 export { InlineTickerBadge } from "./ticker/badge";
 export type { InlineTickerBadgeProps } from "./ticker/badge";
-export { InputSearchBar } from "./input-search-bar";
+export { InputSearchBar, useSearchFocusUp, useSearchUpRootKeyDown } from "./input-search-bar";
+export { DetailReader, type DetailFact } from "./reader/detail-reader";
+export { PriceSparkline } from "./price-sparkline/view";
+export { SplitBar } from "./ui/split-bar";
+export { openFormModal } from "./form-modal/request";
+export { compositeAxisTicks } from "./chart/composite/format";
+export { statToneColor } from "./ui/stat-grid";
+export {
+  humanLabel, listingCell, missingCell, NO_VALUE, PartsBar, shareCell, signedColor, toneColor, withoutQuietColumns,
+  type StateTone,
+} from "../plugins/builtin/shared/research-cells";
 export { isTableScrollNearEnd, useTableLoadMore } from "./table-view-shared";
 // An offset-paged list behind that scroll trigger: first page, appended pages,
 // dedupe, aborts and a failed page that keeps what is loaded.
@@ -103,9 +111,17 @@ export { usePaneTabs } from "./layout/pane/pane-tabs";
 export type { PaneTabs, PaneTabsOptions } from "./layout/pane/pane-tabs";
 // The common footer shapes on top of `usePaneFooter`: a status segment that
 // changes with loading/error state, and one that also carries a link.
-export { usePaneStatusFooter, usePaneStatusLinkFooter } from "./layout/pane/status-footer";
+export { useCompanyDataFooter, usePaneStatusFooter, usePaneStatusLinkFooter } from "./layout/pane/status-footer";
+export { timestampFooterSegment } from "./layout/pane/footer/freshness";
+export { useSavedCopyFooter } from "./layout/pane/footer/registration";
 export { usePaneNoticeFooter, type UsePaneNoticeFooterOptions } from "./use-pane-notice-footer";
-export { loadingErrorFooterInfo } from "./data-table/table-pane";
+export { handleRefreshKey, loadingErrorFooterInfo, usePaneRefreshKey } from "./data-table/table-pane";
+export { usePinnedList } from "./use-pinned-moment";
+export { ClippedText, NATIVE_CLIP_STYLE } from "./ui/display";
+export { FLAT_SURFACE_STYLE, TOOLTIP_SURFACE_STYLE } from "./ui/frame";
+export { cardSurfaceStyle } from "./ui/card";
+export { statGridWithin } from "./ui/stat-grid";
+export { dropColumnsToFit, getTableWidth, keepUnfittedTableColumns, markHiddenTableColumns, unfittedTableColumns } from "./ui/table-layout";
 export type { PaneFooterPressEvent, PaneFooterSegment, PaneHint } from "./layout/pane/footer";
 // Data a source delivers late: the footer's yellow clock, its detail on hover.
 export { DELAYED_SEGMENT, delayedFooterSegment, splitDelayedStatus } from "./layout/pane/footer";
@@ -129,14 +145,12 @@ export { useExternalLinkFooter } from "./use-external-link-footer";
 // Markdown as the app renders it, for panes that show text written by someone
 // else: a model's answer, a release note, a fetched article.
 export { MarkdownText } from "./markdown-text";
-// The shared UI kit. Listed by name rather than re-exported with `*` because
-// this file is the public `gloomberb/components` surface: a kit component
-// reaches plugins only once it is added here.
+// The shared UI kit.
 export {
-  ActionRow, Badge, BulletList, Button, ButtonActionScope, Card, Checkbox, ChoiceDialog, ColumnGrid, ColumnGridPair, ConfirmDialog, confirmDialog,
-  COUNTRY_FLAG_CELLS, CountryFlag, CountryFlagLead, DataTable,
+  ActionRow, Badge, BulletList, Button, ButtonActionScope, Card, Checkbox, ChoiceDialog, choiceDialog, ColumnGrid, ColumnGridPair, ConfirmDialog, confirmDialog,
+  COUNTRY_FLAG_CELLS, CountryFlag, CountryFlagLead, DataTable, dayCell,
   DetailScrollBody, DialogFrame, DisclosureMarker, Divider, EmptyState, ExternalLink, ExternalLinkText, FieldGrid, FieldLabel,
-  fieldFrameStyle, fieldGridColumns, FRAMED_TEXTAREA_DESKTOP_STYLE, fieldGridRows, FigureList, getMessageComposerBlockHeight, GridFieldView, Icon, ICON_GLYPHS,
+  fieldFrameStyle, fieldGridColumns, FRAMED_TEXTAREA_DESKTOP_STYLE, fieldGridRows, FigureList, formatDay, formatDayTime, getMessageComposerBlockHeight, GridFieldView, Icon, ICON_GLYPHS,
   IconButton, InlineQuickAddRow, KeyValueRow, ListView, loadingText, Menu, MenuPopover,
   MessageComposer, MultiSelectDialogButton, MultiSelectDialogContent, Notice, NumberField, RowNote,
   NumberPromptDialog, openUrl, PageStackView, PaneLinkMenu, PaneStatusBody, Popover, Prose,
@@ -147,7 +161,7 @@ export {
 export type {
   ActionRowProps, BadgeProps, BulletListProps, ButtonProps, ButtonVariant, CardProps, CheckboxProps, ChoiceDialogChoice, ColumnGridCell,
   ColumnGridColumn, ColumnGridLink, ColumnGridPairProps, ColumnGridProps, ConfirmDialogOptions, CountryFlagProps,
-  DataTableCell, DataTableColumn, DataTableColumnReorder, DataTableProps, DataTableVisibleRange, DetailScrollBodyProps, DialogFrameProps,
+  DataTableCell, DataTableColumn, DataTableColumnReorder, DataTableProps, DataTableRowSource, DataTableVisibleRange, DayCellForm, DetailScrollBodyProps, DialogFrameProps,
   DisclosureMarkerProps, DividerProps, EmptyStateProps, FieldGridProps, FieldLabelProps, FieldRing, FieldRingOptions,
   FigureListItem, FigureListProps, GridField,
   IconButtonPressEvent, IconButtonProps, IconName, IconProps, InlineQuickAddRowProps,

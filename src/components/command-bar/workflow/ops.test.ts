@@ -1,18 +1,21 @@
-import { describe, expect, test } from "bun:test";
-import { cloneLayout, createDefaultConfig, findPaneInstance, type LayoutConfig } from "../../../types/config";
+import { describe, expect, setSystemTime, test } from "bun:test";
+import { cloneLayout, createDefaultConfig, createPaneInstance, findPaneInstance, type LayoutConfig } from "../../../types/config";
 import { createInitialState, type AppState } from "../../../state/app/context";
 import { PANE_LOCK_SETTING_KEY } from "../../../pane-settings";
 import { createTestDataProvider } from "../../../test-support/data-provider";
 import { applyPaneSettingFieldValue, createPaneTemplateOrThrow, resolveTickerInput, resolveTickerInputOrThrow, resolveTickerListInput } from "./ops";
 import type { TickerRecord } from "../../../types/ticker";
-import { bringToFront } from "../../../layout/pane-manager/floating-actions";
+import { addPaneFloating, bringToFront } from "../../../layout/pane-manager/floating-actions";
 import { JsonTickerRepository } from "../../../data/json-ticker-repository";
 import { createTestTicker } from "../../../test-support/ticker";
 import { AppPersistence } from "../../../data/app-persistence";
 import { TickerRepository } from "../../../data/ticker-repository";
 import { PluginRegistry } from "../../../plugins/registry";
 import { PluginOffError } from "../../../plugins/plugin-off";
-import { insiderModule } from "../../../plugins/builtin/insider";
+import { holdersModule } from "../../../plugins/builtin/filings/holders";
+import { CCASS_MARKET_PANE_ID, CCASS_MARKET_TEMPLATE_ID } from "../../../plugins/builtin/filings/holders/ccass-market-pane";
+import { insiderModule } from "../../../plugins/builtin/filings/insider";
+import { openTypedDescription } from "../commands/direct/runtime";
 
 type TemplateDeps = Parameters<typeof createPaneTemplateOrThrow>[2];
 
@@ -123,6 +126,32 @@ test("command ticker resolution persists the verified future without switching t
   expect(resolved).toMatchObject({ symbol: "ES=F", source: "provider", created: true });
   expect(created[0]?.metadata).toMatchObject({ ticker: "ES=F", assetCategory: "FUTURE", currency: "USD", exchange: "CME" });
   expect(equity).toEqual(original);
+});
+
+// `DES SOL-USD` and Enter while its search was out (held 6 s): the bar stayed open, took the next key into its query
+// (`DES SOL-USDl`), and the pane opened under it, or not at all.
+test("a typed DES closes the bar before its ticker resolves, then opens it, or its search when none resolves", async () => {
+  const steps: string[] = [];
+  const run = (answer: Promise<string | null>) => openTypedDescription({
+    resolve: () => answer,
+    close: () => steps.push("close"),
+    progress: () => {
+      steps.push("progress");
+      return () => steps.push("clear progress");
+    },
+    open: (ticker) => steps.push(`open ${ticker}`),
+    search: () => steps.push("search"),
+  });
+  let settle!: (ticker: string | null) => void;
+  const held = run(new Promise((resolve) => { settle = resolve; }));
+  expect(steps).toEqual(["progress", "close"]);
+  settle("SOL-USD");
+  await held;
+  expect(steps).toEqual(["progress", "close", "clear progress", "open SOL-USD"]);
+  steps.length = 0;
+  await run(Promise.resolve(null));
+  await run(Promise.reject(new Error("search unreachable")));
+  expect(steps).toEqual(["progress", "close", "clear progress", "search", "progress", "close", "clear progress", "search"]);
 });
 
 describe("createPaneTemplateOrThrow", () => {
@@ -330,6 +359,56 @@ describe("createPaneTemplateOrThrow", () => {
     ]);
   });
 
+  test.each([
+    ["a new scanner", null],
+    ["a saved scanner", "older-scanner:7"],
+  ])("CCASSM keeps %s in one window as targets and timestamps change", async (_label, savedId) => {
+    const config = createDefaultConfig(":memory:");
+    const template = holdersModule.paneTemplates!.find((entry) => entry.id === CCASS_MARKET_TEMPLATE_ID)!;
+    const pane = holdersModule.panes!.find((entry) => entry.id === CCASS_MARKET_PANE_ID)!;
+    const empty: LayoutConfig = { dockRoot: null, instances: [], floating: [], detached: [] };
+    const layout = savedId ? addPaneFloating(empty, createPaneInstance(pane.id, {
+      instanceId: savedId,
+      params: { tab: "southbound", tabAt: "42" },
+    }), 160, 50, pane) : empty;
+    const state = createInitialState({ ...config, layout });
+    const deps = templateDeps(state, {
+      template: { ...template },
+      pane: { id: pane.id },
+      registry: {
+        updateLayout: (next: LayoutConfig) => { state.config.layout = next; },
+        focusPane: (id: string, next?: LayoutConfig) => {
+          state.config.layout = bringToFront(next ?? state.config.layout, id);
+          state.focusedPaneId = id;
+        },
+      },
+      buildPaneInstance: createPaneInstance,
+      placePaneInstance: (instance) => {
+        state.config.layout = addPaneFloating(state.config.layout, instance, 160, 50, pane);
+      },
+    });
+
+    try {
+      for (const [time, arg, params] of [
+        [100, undefined, { tab: "changes" }],
+        [101, undefined, { tab: "changes" }],
+        [102, "deposits", { tab: "deposits" }],
+        [103, "b01955", { tab: "broker", partId: "B01955" }],
+        [104, "b01955", { tab: "broker", partId: "B01955" }],
+      ] as const) {
+        setSystemTime(new Date(time));
+        await createPaneTemplateOrThrow(template.id, arg === undefined ? undefined : { arg }, deps);
+
+        expect(state.config.layout.floating).toHaveLength(1);
+        expect(state.config.layout.instances.map((instance) => instance.params)).toEqual([{ ...params, tabAt: String(time) }]);
+      }
+      expect(state.config.layout.floating[0]?.instanceId).toBe(savedId ?? CCASS_MARKET_PANE_ID);
+      expect(state.focusedPaneId).toBe(savedId ?? CCASS_MARKET_PANE_ID);
+    } finally {
+      setSystemTime();
+    }
+  });
+
   // `PDUFA` and `runway` in the bar open the view `fn` opens for them: one preset is a
   // setting the pane reads, the other view state, which a window already open on the ticker takes.
   test("applies a word's preset options as settings or view state, as fn does", async () => {
@@ -353,7 +432,7 @@ describe("createPaneTemplateOrThrow", () => {
 
     await open("financial-analysis-pane", "financial-analysis", { title: "FA AAPL", binding: { kind: "fixed", symbol: "AAPL" } }, { statement: "liquidity" });
     expect(created).toHaveLength(1);
-    expect(actions).toEqual([{ type: "UPDATE_PANE_STATE", paneId: "fa:AAPL", patch: { financialSubTab: "liquidity" } }]);
+    expect(actions).toEqual([{ type: "UPDATE_PANE_STATE", paneId: "fa:AAPL", patch: { activeTabId: "financials", financialSubTab: "liquidity" } }]);
   });
 });
 

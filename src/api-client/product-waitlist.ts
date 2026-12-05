@@ -1,14 +1,8 @@
+import { isRecord } from "../utils/guards";
 import { ApiRequestError } from "./errors";
 import type { CloudApiRequest } from "./request";
 
-/**
- * The no-charge waitlist for an add-on that is not built yet. The signed-in
- * account reads its place on the list, joins it (agreeing to one email if the
- * add-on launches) and leaves it. The service takes the account and its
- * address from the session: nothing here sends either. The address must be
- * verified, since joining consents to email it: the service refuses every
- * call of an unverified account with a 403.
- */
+/** The no-charge waitlist for an add-on that is not built yet. */
 export type WaitlistProduct = "pharma-signals";
 
 /** The service's 403 for an account whose address is not verified. */
@@ -24,10 +18,6 @@ export interface WaitlistState {
   joined: boolean;
   /** ISO time of the latest join while on the list; null off it. */
   joinedAt: string | null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseWaitlistState(value: unknown, product: WaitlistProduct): WaitlistState {

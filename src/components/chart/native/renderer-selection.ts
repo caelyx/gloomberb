@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
-import { type PixelResolution } from "../../../ui";
-import { type NativeRendererHost as CliRenderer } from "../../../ui";
+import { type PixelResolution, type NativeRendererHost as CliRenderer } from "../../../ui";
 import type { ChartRendererPreference, ResolvedChartRenderer } from "../core/types";
 
 export interface ResolvedChartRendererState {
@@ -9,7 +8,7 @@ export interface ResolvedChartRendererState {
   nativeReady: boolean;
 }
 
-export function resolveChartRendererState(
+function resolveChartRendererState(
   preference: ChartRendererPreference,
   kittySupport: boolean | null,
   resolution: PixelResolution | null,
@@ -56,10 +55,7 @@ function shouldQueryKittySupport(
   return !renderer.isDestroyed && preference !== "braille" && snapshot.kittySupport === null;
 }
 
-/**
- * One capabilities/resolution/resize trio per CliRenderer. Chart surfaces used to
- * each attach their own listeners, so multi-chart panes blew past MaxListeners(10).
- */
+/** One capabilities/resolution/resize trio per CliRenderer. */
 interface RendererReadinessHub {
   snapshot: NativeChartRendererSnapshot;
   consumers: Set<() => void>;

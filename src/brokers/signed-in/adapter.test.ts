@@ -218,6 +218,47 @@ describe("signedInBrokerAdapter, direct orders (SnapTrade)", () => {
     }
   });
 
+  test("a bracket or OCO pair goes on an account whose own brokerage runs it, though the broker names none for all", async () => {
+    const accounts = [
+      { accountId: "acct-1", name: "Alpaca Paper", tradingMode: "simulation", orderClasses: ["bracket", "oco"] },
+      { accountId: "acct-2", name: "Robinhood", tradingMode: "live" },
+    ];
+    const preview = { status: "preview", previewId: "p", expiresAt: new Date(240_000).toISOString(), impact: { source: "broker" } };
+    let snapshotFails = false;
+    const answer = (_method: string, path: string) => path === "" ? connection(true)
+      : path === "/snapshot" ? snapshotFails ? new ApiRequestError("SnapTrade is unavailable right now.", 502, undefined, "upstream") : { accounts, positions: [] }
+        : preview;
+    SNAPTRADE.capabilities = { ...SNAPTRADE.capabilities, orders: { mode: "direct", types: ["MKT", "LMT"], tif: ["DAY", "GTC"], linkedOrders: "group" } };
+    try {
+      const bracket = { ...order, orderClass: "bracket" as const, takeProfitPrice: 240, stopLossPrice: 220 };
+      const oco = { ...order, action: "SELL" as const, orderClass: "oco" as const, limitPrice: 240, stopLossPrice: 220 };
+      const { adapter, calls } = snaptrade(answer);
+      await adapter.connect!(profile);
+      const capabilities = adapter.getTradingCapabilities!(profile);
+      expect(capabilities.orderClasses).toBeUndefined();
+      expect(capabilities.linkedOrders).toBe("group");
+      // The account names its own, for the ticket to offer there alone.
+      expect((await adapter.listAccounts!(profile)).map((account) => account.orderClasses)).toEqual([["bracket", "oco"], undefined]);
+      for (const request of [bracket, oco]) await adapter.previewOrder!(profile, request);
+      await expect(adapter.previewOrder!(profile, { ...bracket, accountId: "acct-2" }))
+        .rejects.toMatchObject({ refused: true, message: "SnapTrade does not take bracket orders from Gloom on this account." });
+      expect(calls.filter((call) => call.path === "/orders").map((call) => (call.body as { accountId: string }).accountId)).toEqual(["acct-1", "acct-1"]);
+      expect(calls.filter((call) => call.path === "/snapshot")).toHaveLength(1);
+
+      // An app that has not read the accounts yet reads them once; a failed read sends nothing.
+      const fresh = snaptrade(answer);
+      await fresh.adapter.connect!(profile);
+      snapshotFails = true;
+      await expect(fresh.adapter.previewOrder!(profile, bracket)).rejects.toMatchObject({ refused: true, message: "SnapTrade is not responding. Try again shortly." });
+      snapshotFails = false;
+      await fresh.adapter.previewOrder!(profile, bracket);
+      await fresh.adapter.previewOrder!(profile, oco);
+      expect(fresh.calls.filter((call) => call.path !== "").map((call) => call.path)).toEqual(["/snapshot", "/snapshot", "/orders", "/orders"]);
+    } finally {
+      SNAPTRADE.capabilities = { ...SNAPTRADE.capabilities, orders: { mode: "direct", types: ["MKT", "LMT"], tif: ["DAY", "GTC"] } };
+    }
+  });
+
   test("a refused order leaves the profile connected; a lost answer is not a refusal", async () => {
     const { adapter } = snaptrade((method, path, body) => {
       if (path === "") return connection(true);
@@ -250,6 +291,24 @@ describe("signedInBrokerAdapter, direct orders (SnapTrade)", () => {
     await expect(createSignedInBrokerAdapter({ findBroker: () => IBKR }).getQuote!("AAPL", instance)).rejects.toThrow("gives no quotes to the ticket");
   });
 
+  test("asks Gloom not to read the accounts left out of the profile", async () => {
+    const { adapter, calls } = snaptrade((_method, path) => path === "" ? connection(true)
+      : path.startsWith("/snapshot") ? { accounts: [], positions: [] }
+        : path.startsWith("/quote") ? { symbol: "AAPL", price: 230, lastUpdated: 1, dataSource: "live" } : []);
+    const leftOut = { ...profile, excludedAccounts: [{ accountId: "acct 2", name: "Roth IRA" }, { accountId: "acct-3", name: "HSA" }] };
+    await adapter.connect!(leftOut);
+    await adapter.importPortfolioSnapshot!(leftOut);
+    await adapter.listOpenOrders!(leftOut);
+    await adapter.listExecutions!(leftOut);
+    await adapter.getQuote!("AAPL", leftOut);
+    expect(calls.slice(1).map((call) => call.path)).toEqual([
+      "/snapshot?exclude=acct%202,acct-3",
+      "/orders?exclude=acct%202,acct-3",
+      "/executions?period=DAYS_90&exclude=acct%202,acct-3",
+      "/quote?symbol=AAPL&exclude=acct%202,acct-3",
+    ]);
+  });
+
   test("changes and cancels an order by the broker's id behind its number", async () => {
     const { adapter, calls } = snaptrade((method, path) => {
       if (method === "GET" && path === "/orders") return [placed];
@@ -266,5 +325,77 @@ describe("signedInBrokerAdapter, direct orders (SnapTrade)", () => {
     // An order number nobody listed is refused, with nothing sent.
     await expect(adapter.cancelOrder!(profile, 99)).rejects.toMatchObject({ refused: true });
     expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(1);
+  });
+
+  test("carries extendedHours and extendedHoursTif from server capabilities, sends outsideRth, and surfaces modify refusals", async () => {
+    const serverMessage = "SnapTrade cannot change an extended-hours order in place. Cancel it and place a new one.";
+    const preview = { status: "preview", previewId: "sealed-ext", expiresAt: new Date(240_000).toISOString(), impact: { source: "broker", sourceLabel: "Sandbox via SnapTrade", disclosure: "Estimated results." } };
+    const { adapter, calls } = snaptrade((method, path, body) => {
+      if (path === "") return connection(true);
+      if (method === "GET" && path === "/orders") return [placed];
+      if (method === "POST" && !(body as { previewId?: string }).previewId) return preview;
+      if (method === "POST") return { status: "placed", order: placed };
+      if (method === "PUT") {
+        return new ApiRequestError(`${serverMessage} unsupported`, 422, undefined, "unsupported", { error: "unsupported", message: serverMessage });
+      }
+      return undefined;
+    });
+    await adapter.connect!(profile);
+
+    // A server that omits extendedHours/extendedHoursTif leaves both absent.
+    const withoutExt = adapter.getTradingCapabilities!(profile);
+    expect(withoutExt.extendedHours).toBeUndefined();
+    expect(withoutExt.extendedHoursTif).toBeUndefined();
+
+    const originalOrders = SNAPTRADE.capabilities.orders;
+    try {
+      // Server sends extendedHours and extendedHoursTif.
+      SNAPTRADE.capabilities = {
+        ...SNAPTRADE.capabilities,
+        orders: { mode: "direct", types: ["MKT", "LMT"], tif: ["DAY", "GTC"], extendedHours: true, extendedHoursTif: ["DAY", "GTC"] },
+      };
+      const withExt = adapter.getTradingCapabilities!(profile);
+      expect(withExt.extendedHours).toBe(true);
+      expect(withExt.extendedHoursTif).toEqual(["DAY", "GTC"]);
+
+      // extendedHours without extendedHoursTif leaves extendedHoursTif omitted; extendedHours: false drops both.
+      SNAPTRADE.capabilities = {
+        ...SNAPTRADE.capabilities,
+        orders: { mode: "direct", types: ["MKT", "LMT"], tif: ["DAY", "GTC"], extendedHours: true },
+      };
+      expect(adapter.getTradingCapabilities!(profile)).toMatchObject({ extendedHours: true });
+      expect(adapter.getTradingCapabilities!(profile).extendedHoursTif).toBeUndefined();
+
+      SNAPTRADE.capabilities = {
+        ...SNAPTRADE.capabilities,
+        orders: { mode: "direct", types: ["MKT", "LMT"], tif: ["DAY", "GTC"], extendedHours: false, extendedHoursTif: ["DAY"] },
+      };
+      expect(adapter.getTradingCapabilities!(profile).extendedHours).toBeUndefined();
+      expect(adapter.getTradingCapabilities!(profile).extendedHoursTif).toBeUndefined();
+
+      // An extended-hours limit order sends outsideRth on preview and confirm; flipping it requires a fresh review.
+      SNAPTRADE.capabilities = {
+        ...SNAPTRADE.capabilities,
+        orders: { mode: "direct", types: ["MKT", "LMT"], tif: ["DAY", "GTC"], extendedHours: true, extendedHoursTif: ["DAY", "GTC"] },
+      };
+      const extended = { ...order, outsideRth: true };
+      await adapter.previewOrder!(profile, extended);
+      await expect(adapter.placeOrder!(profile, { ...order, outsideRth: false }))
+        .rejects.toMatchObject({ refused: true, message: "Review this order again before placing it." });
+      await adapter.placeOrder!(profile, extended);
+      const orderPosts = calls.filter((call) => call.method === "POST" && call.path === "/orders");
+      expect(orderPosts).toHaveLength(2);
+      expect(orderPosts[0]!.body).toMatchObject({ orderType: "LMT", tif: "DAY", outsideRth: true });
+      expect(orderPosts[1]!.body).toMatchObject({ orderType: "LMT", tif: "DAY", outsideRth: true, previewId: "sealed-ext" });
+
+      // Modifying an extended-hours order surfaces the server's clear refusal without an error code and keeps the profile connected.
+      await adapter.listOpenOrders!(profile);
+      await expect(adapter.modifyOrder!(profile, 7, { ...extended, limitPrice: 230 }))
+        .rejects.toMatchObject({ refused: true, message: serverMessage });
+      expect(calls.at(-1)).toMatchObject({ method: "PUT", path: "/orders/66844501", body: { accountId: "acct-1", limitPrice: 230, outsideRth: true } });
+      expect(adapter.getStatus!(profile).state).toBe("connected");
+    } finally {
+      SNAPTRADE.capabilities = { ...SNAPTRADE.capabilities, orders: originalOrders };
+    }
   });
 });

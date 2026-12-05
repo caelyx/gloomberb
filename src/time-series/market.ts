@@ -1,10 +1,50 @@
 import type { PricePoint, TickerFinancials } from "../types/financials";
-import { pricePointIntegrity, pricePointOpenWithheld, pricePointValues, pricePointWicks, priceHistoryIntegrityNotice, mergePriceHistoryIntegrity, type PriceHistoryIntegrity } from "../utils/price-history-integrity";
+import {
+  pricePointIntegrity, pricePointOpenWithheld, pricePointValues, pricePointWicks, priceHistoryIntegrityNotice, priceOnlyPoint,
+  mergePriceHistoryIntegrity, type PriceHistoryIntegrity,
+} from "../utils/price-history-integrity";
 import { canonicalTimeSeriesFieldId, isFundamentalFieldId, isMarketFieldId } from "./field-catalog";
 import { extractFundamentalSeries } from "./fundamentals";
+import type { ValuationCurrencyContext } from "./valuation-currency";
 import type { ChartSeriesPriceHistoryIntegrity, ResolvedSeries, SecuritySeriesSource, SeriesPeriod, TimeSeriesPoint } from "./types";
-import type { ManualChartResolution } from "./resolution";
+import { chartBarSizeParts, chartBarSizeStepMs, type ChartBarSize, type ManualChartResolution } from "./resolution";
+import { utcDay } from "../utils/day-format";
 import { isFiniteNumber } from "../utils/guards";
+import type { HistorySession } from "../types/price-history";
+import { isAlwaysOpenExchange, regularSessionCloseOn } from "../market-data/market/freshness";
+import { zonedDateKey } from "../utils/zoned-date-time";
+import { calendarBarStart, isUsCashListing } from "./chart-data";
+import { isRoundTheClockCoin } from "../utils/crypto-pair";
+
+type DailyReadingSeries = Partial<Pick<ResolvedSeries, "historyResolution" | "listing" | "timeBasis">> & {
+  points: readonly { date: Date | string | number; partial?: boolean }[];
+};
+
+export function mixedDailyReadings(series: readonly DailyReadingSeries[], now = Date.now()) {
+  const daily = series.flatMap((entry) => {
+    if (entry.historyResolution !== "1d" || !entry.listing || !entry.points.length) return [];
+    const { symbol, exchange } = entry.listing;
+    const venue = entry.timeBasis?.exchange || exchange;
+    const coin = isAlwaysOpenExchange(venue) || isRoundTheClockCoin(symbol, exchange);
+    const cash = isUsCashListing(venue) && !symbol.startsWith("^");
+    return cash || coin ? [{ ...entry, symbol, venue, cash, coin }] : [];
+  });
+  if (!daily.some((entry) => entry.cash) || !daily.some((entry) => entry.coin)) return [];
+  return daily.flatMap(({ points, symbol, venue, cash }) => {
+    const point = points.at(-1)!;
+    const time = +new Date(point.date);
+    if (!Number.isFinite(time)) return [];
+    const day = calendarBarStart(time, "1d", venue);
+    const end = cash ? regularSessionCloseOn(venue, day) : Date.parse(`${day}T00:00:00Z`) + 86_400_000;
+    const cutoff = end === null ? null : new Date(end).toISOString();
+    const forming = end !== null && end > now;
+    const state = forming ? "forming" : point.partial || !cutoff ? "incomplete" : "close";
+    const session = cash ? "US session" : "UTC day";
+    const ends = !forming && cutoff ? ` · ${cash ? "" : `${cutoff.slice(5, 10)} `}${cutoff.slice(11, 16)} UTC` : "";
+    return [{ text: `${symbol} ${day} ${session}${ends} ${state}`,
+      short: `${symbol} ${day.slice(5)}${cash && !forming && cutoff ? ` ${cutoff.slice(11, 16)}Z` : ""} ${state}` }];
+  });
+}
 
 /** Field catalogue frequency is a default, not evidence for acquired bars. */
 export function marketSeriesFrequency(source: SecuritySeriesSource, historyResolution: ManualChartResolution | null | undefined): SeriesPeriod {
@@ -19,10 +59,6 @@ export function marketSeriesFrequency(source: SecuritySeriesSource, historyResol
 function pricePointDate(value: unknown): Date | null {
   const date = value instanceof Date ? new Date(value) : new Date(value as string | number);
   return Number.isFinite(date.getTime()) ? date : null;
-}
-
-function utcDay(date: Date): string {
-  return date.toISOString().slice(0, 10);
 }
 
 function periodKey(date: Date, period: SeriesPeriod): string {
@@ -105,14 +141,24 @@ function aggregatePriceHistory(
 export function extractPriceSeries(
   priceHistory: readonly PricePoint[],
   source: SecuritySeriesSource,
+  barSize?: ChartBarSize | null,
+  session?: HistorySession,
 ): TimeSeriesPoint[] {
   const fieldId = canonicalTimeSeriesFieldId(source.fieldId);
   if (!isMarketFieldId(fieldId)) return [];
   const aggregated = aggregatePriceHistory(priceHistory, source.period ?? "auto");
+  // A price on its own at the end of intraday bars (a closing auction's price) has no volume of its own, never 0.
+  const priceOnly = priceOnlyPoint(aggregated)?.index;
+  const size = chartBarSizeParts(barSize);
+  const step = barSize && (size?.unit === "m" || size?.unit === "h") && (!source.period || source.period === "auto")
+    ? chartBarSizeStepMs(barSize) : 0;
+  let sessionDay: string | undefined;
+  let sessionClose: number | null = null;
   return aggregated.map((point, index) => {
     // A roll is the contract changing from the bar before, which a window's first bar knows from the bars before it.
     const before = index > 0 ? aggregated[index - 1]!.contract : undefined;
-    const { integrity, ...values } = pricePointValues(point, point.integrity);
+    const { integrity, ...read } = pricePointValues(point, point.integrity);
+    const values = index === priceOnly && read.volume === 0 ? { ...read, volume: null } : read;
     const value = fieldId === "market.open"
       ? values.open
       : fieldId === "market.high"
@@ -122,12 +168,30 @@ export function extractPriceSeries(
           : fieldId === "market.volume"
             ? values.volume
             : values.close;
+    const date = new Date(point.date);
+    const start = date.getTime();
+    let end = start;
+    if (step && !point.partial && !point.quoteOnly && !point.sessionClose && index !== priceOnly) {
+      end += step;
+      if (session) {
+        const day = zonedDateKey(start, session.timeZone);
+        if (day !== sessionDay) {
+          sessionDay = day;
+          sessionClose = regularSessionCloseOn(session.exchange, day);
+        }
+        if (sessionClose != null && sessionClose > start) end = Math.min(end, sessionClose);
+      }
+    }
     return {
-      date: new Date(point.date),
+      date,
       observedAt: new Date(point.date),
-      availableAt: new Date(point.date),
+      availableAt: new Date(end),
+      ...(end !== start ? { barStart: date } : {}),
       value,
       ...values,
+      ...(point.priceVenue && point.priceAsOf ? { priceVenue: { venue: point.priceVenue, asOf: Date.parse(point.priceAsOf) } } : {}),
+      ...(point.priceDelayMinutes ? { priceDelayMinutes: point.priceDelayMinutes } : {}),
+      ...(point.quoteOnly || point.quoteDerived ? { quoteOnly: true as const } : {}),
       // A continuous future's bar names its contract, and the source marks a bar still forming.
       ...(point.contract ? { contract: point.contract } : {}),
       ...(point.contract && before && point.contract !== before ? { roll: true } : {}),
@@ -178,9 +242,11 @@ export function chartPriceHistoryIntegrityNotices(entries: readonly ChartSeriesP
 export function extractSecuritySeries(
   financials: TickerFinancials | null,
   source: SecuritySeriesSource,
+  currencies?: ValuationCurrencyContext,
+  barSize?: ChartBarSize | null,
 ): TimeSeriesPoint[] {
   if (!financials) return [];
-  if (isMarketFieldId(source.fieldId)) return extractPriceSeries(financials.priceHistory, source);
-  if (isFundamentalFieldId(source.fieldId)) return extractFundamentalSeries(financials, source);
+  if (isMarketFieldId(source.fieldId)) return extractPriceSeries(financials.priceHistory, source, barSize, financials.priceHistorySession);
+  if (isFundamentalFieldId(source.fieldId)) return extractFundamentalSeries(financials, source, currencies);
   return [];
 }

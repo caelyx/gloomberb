@@ -5,7 +5,7 @@ import { hasStatementGap } from "./statement-gaps";
 const DAY_MS = 86_400_000;
 
 /** A per-share amount the row reports: finite, not declared unavailable, and diluted EPS on a resolved share basis. */
-function reportedEarnings(row: FinancialStatement, field: EarningsField): number | null {
+export function reportedEarnings(row: FinancialStatement, field: EarningsField): number | null {
   if (hasStatementGap(row, field) || (field === "eps" && row.epsBasis?.status === "unresolved")) return null;
   const value = row[field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -17,16 +17,8 @@ const consecutiveQuarters = (earlier: string, later: string) => {
 };
 
 /**
- * The EPS of four consecutive quarters (oldest first) when one of them is a
- * fiscal fourth quarter with no EPS of its own, as since 2021 a 10-K states
- * the year but not its last quarter: the fiscal year's EPS, plus this fiscal
- * year's quarters to date, less the same quarters a year earlier. The quarter
- * itself is not given an EPS, since a year's EPS is not the sum of its
- * quarters'. Null unless exactly one quarter lacks the line without declaring
- * it unavailable, a fiscal year in the same currency ends with that quarter,
- * and the year and its three earlier quarters report the line. Any input on
- * an unresolved split basis, or two inputs on different share bases, leave it
- * unknown. `inputs` are the rows the value reads, for its availability.
+ * The EPS of four consecutive quarters (oldest first) when one of them is a fiscal fourth quarter with
+ * no EPS of its own, as since 2021 a 10-K states the year but not its last quarter: the fiscal year's EPS, plus this fiscal year's quarters to date, less the same quarters a year earlier.
  */
 export function trailingEpsAcrossFiscalYearEnd(
   window: readonly FinancialStatement[],

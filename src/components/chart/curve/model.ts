@@ -1,5 +1,6 @@
 import type { ResolvedSeries } from "../../../time-series/types";
 import { displayWidth } from "../../../utils/format";
+import { formatDay } from "../../../utils/day-format";
 import type { ChartStripSpec } from "../../chart-table/header";
 import { compositeAxisTagFormatter, compositeAxisTicks, type CompositeAxisValueFormatter } from "../composite/format";
 import { buildCompositeChartScene } from "../composite/scene";
@@ -13,12 +14,7 @@ export interface CurvePoint {
   asOf?: string | null;
 }
 
-/**
- * What a series is to the curve. The primary is the curve the rows, the
- * cursor and the readout follow; a ghost is a look-back read as a change
- * against it; a reference (a policy rate, a flat line) is drawn and named once
- * but is never a row; a marker is points at their own x, never a row or a step.
- */
+/** What a series is to the curve. */
 export type CurveSeriesRole = "primary" | "ghost" | "reference" | "marker";
 
 /** How x spreads across the plot: by value, by log value (maturities), or one slot per row. */
@@ -56,7 +52,9 @@ export function curvePrimarySeries(series: readonly CurveSeries[], primarySeries
 
 /** Look-backs read as how long ago they were: "1W" becomes "1W ago". */
 export function curveLookbackLabel(label: string): string {
-  return /^\d+[DWMY]$/i.test(label.trim()) ? `${label.trim()} ago` : label;
+  const trimmed = label.trim();
+  // A look-back reads as how long ago; a session compared with by its date reads day first, as tables write it.
+  return /^\d+[DWMY]$/i.test(trimmed) ? `${trimmed} ago` : /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? formatDay(trimmed) : label;
 }
 
 export interface CurvePalette {
@@ -320,10 +318,7 @@ function curveLegendRows(series: readonly CurveSeries[], width: number, caption?
   return caption ? 1 : curveLegendLayout(series, width).length;
 }
 
-/**
- * Rows a curve surface needs to read: its legend, four plot rows, the axis
- * and the readout. The chart-table kit drops the band to a strip below this.
- */
+/** Rows a curve surface needs to read: its legend, four plot rows, the axis and the readout. */
 export function curveSurfaceMinRows({ series, width, caption, slope = false }: {
   series: readonly CurveSeries[];
   width: number;
@@ -334,9 +329,8 @@ export function curveSurfaceMinRows({ series, width, caption, slope = false }: {
 }
 
 /**
- * The one-row stand-in for a curve in a short pane: the caption, the primary
- * curve's shape from the short end to the long, and the selected point's value
- * (the last one when nothing is selected).
+ * The one-row stand-in for a curve in a short pane: the caption, the primary curve's shape from the
+ * short end to the long, and the selected point's value (the last one when nothing is selected).
  */
 export function curveStrip(series: readonly CurveSeries[], formatValue: (value: number) => string, options: {
   caption?: string;

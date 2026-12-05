@@ -9,7 +9,7 @@ import { isPaneLocked, PANE_LOCK_SETTING_KEY } from "../../pane-settings";
 import type { PluginRegistry } from "../../plugins/registry";
 import { floatingPaneBg } from "../../theme/colors";
 import { useThemeColors } from "../../theme/theme-context";
-import { hasPaneFooterContent, PaneFooterBar, PaneFooterKeys, PaneFooterProvider } from "./pane/footer";
+import { hasPaneFooterContent, PaneFooterBar, PaneFooterKeys, PaneFooterProvider, getPaneFooter } from "./pane/footer";
 import { PaneBodyFrame, getPaneWindowAttributes } from "./pane/frame";
 import { PaneContent } from "./pane/content";
 import { PaneHeader } from "./pane/header";
@@ -38,7 +38,6 @@ import { useShellPaneCapture } from "./shell/pane/capture";
 import { captureStampFooter, usePaneCaptureStamp } from "./pane/capture-stamp";
 import { pluginContextMenuSlot, withPluginContextMenuItems } from "../../ui/context-menu";
 import { paneMenuButtonAnchor, ShellActionMenuOverlay, type ActionMenuState } from "./shell/action-menu-overlay";
-import { getPaneFooter } from "./pane/footer";
 import { requestPaneDocs } from "../../docs/requests";
 import { DOCS_PANE_TEMPLATE_ID } from "../../docs/content";
 import { paneHoldsUnsentWork } from "../../state/pane-unsent-work";
@@ -93,9 +92,7 @@ export function DetachedPaneShell({ pluginRegistry, desktopWindowBridge }: Detac
   const title = instance && paneDef
     ? getPaneDisplayTitle(titleState, instance, paneDef, pluginRegistry.panes)
     : "Detached Pane";
-  // A dialog owns the keyboard while it is open. The pane stays focused under
-  // its own menu, so the menu's sort and tab items still reach it; the menu
-  // keeps keys from the pane below.
+  // A dialog owns the keyboard while it is open.
   const focused = windowFocused && !dialogOpen;
 
   const focusPane = useCallback(() => {

@@ -1,5 +1,6 @@
-import { CLOUD_PLAN_KEY } from "../../shared/cloud-upgrade";
+import { CLOUD_PLAN_KEY, SignInWall } from "../../../cloud-ui";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -15,6 +16,7 @@ import {
   ScrollBox,
   Text,
   TextAttributes,
+  useCommandBarShortcut,
   useRendererHost,
   useUiCapabilities,
   type BoxRenderable,
@@ -23,7 +25,6 @@ import {
 } from "../../../../ui";
 import {
   Button,
-  ChoiceDialog,
   Divider,
   EmptyState,
   getPaneSidebarWidth,
@@ -35,7 +36,9 @@ import {
   usePaneFooter,
   type PaneHint,
 } from "../../../../components";
+import { choiceDialog, textPromptDialog } from "../../../../components/ui";
 import { MarkdownText } from "../../../../components/markdown-text";
+import { READER_MEASURE_CHARACTERS, ReaderMeasure } from "../../../../components/reader/reader-text";
 import { useShortcut } from "../../../../react/input";
 import {
   useAppDispatch,
@@ -50,29 +53,30 @@ import { useRemoteControlHandler } from "../../../../remote/app-host";
 import { RemoteUiScope } from "../../../../remote/semantic-tree";
 import { ASKG_PROMPT_SCOPE } from "../terminal-relay/policy";
 import { useThemeColors } from "../../../../theme/theme-context";
-import type { PaneProps } from "../../../../types/plugin";
+import type { PaneProps, PanePersonalData } from "../../../../types/plugin";
 import type { ContextMenuItem } from "../../../../types/context-menu";
-import type { AppConfig } from "../../../../types/config";
-import type { TickerRecord } from "../../../../types/ticker";
 import { collectUniqueTickerSymbols } from "../../../../tickers/tokenizer";
 import { countEscapeTowardClose } from "../../../../utils/double-escape-close";
 import { isPlainKey } from "../../../../utils/keyboard";
 import { truncateWithEllipsis, wrapTextLines } from "../../../../utils/text-wrap";
 import { usePluginAppActions, usePluginTickerActions } from "../../../runtime";
+import { usePluginRenderContext } from "../../../runtime/context";
+import { getSharedMarketDataCoordinator } from "../../../../market-data/coordinator";
+import { instrumentFromTicker } from "../../../../market-data/request-types";
+import { resolveEntryData } from "../../../../market-data/selectors";
 import { usePlanAccess } from "../../../../api-client/plan-access";
-import { SignInWall } from "../auth-actions";
 import { afterLayout, revealInScrollBox } from "../../../../components/ui/reveal-in-scroll-box";
-import { describePortfolioTab } from "../../analytics/portfolio-selection";
+import { describePortfolioTab } from "../../portfolio/analytics/portfolio-selection";
 import {
   buildASKGSourceShare,
   type ASKGSourceShare,
   resolveToolPaneTarget,
 } from "./host";
-import { createASKGPaneSession, disposeASKGPaneSession } from "./pane-session";
+import { askgDrawsPanes, createASKGPaneSession, disposeASKGPaneSession } from "./pane-session";
 import { getSharedRegistry } from "../../../registry";
 import {
   answerReadNothing,
-  answerSources,
+  answerSourcesByTurn,
   answerWithSourceLinks,
   createSourceResolver,
   formatSourceCommand,
@@ -83,22 +87,27 @@ import {
   type ASKGSourceTarget,
 } from "./sources";
 import { AnswerSources, answerSourceLabel } from "./answer-sources";
+import { AnswerArtifacts, PlacedBlock, useBlockColumn } from "./answer-artifacts";
+import { ANSWER_BLOCK_INSET_CELLS, ANSWER_LEAD_STYLE, ANSWER_TABLE_STYLE, answerLead } from "./answer-block";
+import { answerSegments, withoutBlockTags } from "./placed-blocks";
+import type { AppConfig } from "../../../../types/config";
+import { AnswerPane } from "./answer-pane";
+import { createAnswerPaneReader, type ASKGAnswerPane } from "./answer-panes";
 import { AnswerFollowUps, followUpKey } from "./answer-follow-ups";
 import { openSharedPane } from "../../../../shares/open";
 import { createShare, openLiveShareUrl } from "../../../../shares/api";
 import { ApiRequestError } from "../../../../api-client/errors";
 import { personalDataNotice } from "../../../../shares/pane-image";
 import { readyToShare } from "../../../../shares/ready";
-import type { PanePersonalData } from "../../../../types/plugin";
 import {
   askgConversationLabel,
   askgConversationListStore,
 } from "./conversation-store";
 import { confirmDialog } from "../../../../components/ui/confirm-dialog";
-import { useDialog, type PromptContext } from "../../../../ui/dialog";
-import { subscribeASKGPaneAttachments, subscribeASKGQuestions } from "./pending-question";
+import { useDialog } from "../../../../ui/dialog";
+import { subscribeASKGPaneAttachments, subscribeASKGProfileEdits, subscribeASKGQuestions } from "./pending-question";
 import type { AskGloomPaneAttachment } from "../../../../ask-gloom/pane-request";
-import { moveComposerCursorToOffset } from "../../chat/content/composer-cursor";
+import { moveComposerCursorToOffset } from "../chat/content/composer-cursor";
 import {
   ASKG_PANE_QUESTION,
   attachPane,
@@ -111,6 +120,24 @@ import {
   LEAVE_OUT_PANE_KEY,
 } from "./attached-pane";
 import { ASKGConversationSidebar } from "./sidebar";
+import { ASKG_FULL_VIEW_PANE_ID, askFullViewOffered, setAskFullViewAttention } from "./full-view";
+import { ASK_PROFILE_CLOUD_PLUGIN_ID, ASK_PROFILE_SETTING, askProfile, cleanAskProfile } from "./profile";
+import { askgStarters } from "./starters";
+import { askgNames, askgSignals, askgWatchedTickers, type ASKGSignal } from "./signals";
+import { AskFirstLook } from "./first-look";
+import type { TickerRecord } from "../../../../types/ticker";
+import {
+  ASK_COLUMN_CELLS,
+  ASK_CONVERSATION_COLUMN_STYLE,
+  ASK_HEADING_STYLE,
+  ASK_PROSE_STYLE,
+  ASK_RAIL_CELLS,
+  ASK_RAIL_MIN_VIEW_CELLS,
+  AskFullViewFrame,
+  AskRail,
+  AskSendControl,
+  useAskFullView,
+} from "./full-view-layout";
 import {
   activeTurn,
   canRateTurn,
@@ -141,6 +168,7 @@ import { TurnProgress, TurnQuestion } from "./turn-parts";
 import { logFailure } from "../../../../utils/log-failure";
 import { functionsForQuestion, type FunctionForQuestion } from "../../../../cli/pane-functions/catalog";
 import { ASKG_QUESTION_FUNCTIONS } from "./lock-note";
+import { errorMessage } from "../../../../utils/errors";
 
 export const ASKG_PANE_ID = "askg";
 
@@ -151,15 +179,18 @@ const MAX_COMPOSER_LINES = 6;
 const LOW_QUOTA = 20;
 /** What unlocks Ask Gloom: a free account with a verified email; a paid plan only changes the model. */
 const ASKG_WALL_HINT = "Free with a verified Gloom account.";
+/** The AI that runs on the reader's own provider key instead: AGENT, from the BYOK AI plugin, which typing AGENT installs. */
+const ASKG_WALL_OWN_KEY = "Or use your own AI provider key: AGENT, from the BYOK AI plugin.";
 
 /**
- * The wall's hint, with the functions the catalog finds for a question asked
- * behind it: "Without one, these functions answer it: WEI World Equity
- * Indices, CMP Comparison Chart." Each is typed by its code in the command bar.
+ * The wall's hint, the routes `fn ASKG`'s note gives (`askgLockNote`): the account, the AI on the
+ * reader's own key, and what answers without AI.
  */
-function askgWallHint(found: readonly FunctionForQuestion[]): string {
-  if (found.length === 0) return ASKG_WALL_HINT;
-  return `${ASKG_WALL_HINT} Without one, these functions answer it: ${found.map((entry) => `${entry.code} ${entry.label}`).join(", ")}.`;
+function askgWallHint(found: readonly FunctionForQuestion[], commandBarKey: string): string {
+  const withoutAi = found.length > 0
+    ? `Without AI, these functions answer it: ${found.map((entry) => `${entry.input ?? entry.code} ${entry.label}`).join(", ")}.`
+    : `Without AI, type a topic in the command bar${commandBarKey ? ` (${commandBarKey})` : ""} to find its function.`;
+  return `${ASKG_WALL_HINT} ${ASKG_WALL_OWN_KEY} ${withoutAi}`;
 }
 
 /** The functions the catalog finds for a question asked behind the sign-in wall (`functionsForQuestion`); none without one. */
@@ -205,39 +236,31 @@ function upgradeLiftsCap(error: ASKGErrorState): boolean {
   return error.code === "daily_turn_cap" && error.tier === "standard";
 }
 
-/**
- * Three questions a first look can send with one click, worded for what the
- * profile holds: a portfolio, a ticker on screen, a watchlist.
- */
-function askgExampleQuestions({
-  config,
-  tickers,
-  activeSymbol,
-}: {
-  config: Pick<AppConfig, "watchlists">;
-  tickers: Iterable<TickerRecord>;
-  activeSymbol: string | null;
-}): string[] {
-  let holding: string | null = null;
-  let watched = false;
-  for (const ticker of tickers) {
-    if (!holding && ticker.metadata.positions.some((position) => position.shares !== 0)) holding = ticker.metadata.ticker;
-    if (ticker.metadata.watchlists.length > 0) watched = true;
-  }
-  const symbol = activeSymbol ?? holding ?? "NVDA";
-  // Short enough to read whole in a phone-wide pane.
-  return [
-    holding ? "How is my portfolio doing today?" : "What moved the market today?",
-    `What moved ${symbol} today?`,
-    holding
-      ? "Which holdings report earnings this week?"
-      : watched && config.watchlists.length > 0
-        ? "Which watchlist names report this week?"
-        : "What is on this week's economic calendar?",
-  ];
-}
-
 const NO_EXAMPLES: string[] = [];
+const NO_SIGNALS: ASKGSignal[] = [];
+const NO_NAMES: Array<{ symbol: string; name: string | null }> = [];
+
+/** How soon the first look reads the prices again after it comes up (the app is still fetching them at launch), and how often after. */
+const FIRST_LOOK_EARLY_MS = [2_000, 6_000, 15_000];
+const FIRST_LOOK_EVERY_MS = 60_000;
+/** How often the tab's first look reads the prices of the person's names again. */
+const FIRST_LOOK_PRICES_EVERY_MS = 5 * 60_000;
+
+/** A count that goes up when the first look should read what is on hand again; still while `active` is false. */
+function useFirstLookClock(active: boolean): number {
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    const bump = () => setTick((value) => value + 1);
+    const early = FIRST_LOOK_EARLY_MS.map((delay) => setTimeout(bump, delay));
+    const every = setInterval(bump, FIRST_LOOK_EVERY_MS);
+    return () => {
+      for (const timer of early) clearTimeout(timer);
+      clearInterval(every);
+    };
+  }, [active]);
+  return tick;
+}
 const NO_SOURCES: readonly ASKGAnswerSource[] = [];
 const NO_FOLLOW_UPS: readonly string[] = [];
 
@@ -342,6 +365,7 @@ function AnswerFeedback({
                   variant="ghost"
                   compact
                   active={feedback?.reason === entry.reason}
+                  selected={feedback?.reason === entry.reason}
                   shortcut={entry.key}
                   onPress={() => onReason(entry.reason)}
                 />
@@ -469,7 +493,7 @@ function ASKGWelcome({
         {examples.map((question, index) => (
           <Button
             key={question}
-            label={truncateWithEllipsis(question, Math.max(10, width - 4))}
+            label={nativePaneChrome ? question : truncateWithEllipsis(question, Math.max(10, width - 4))}
             variant="ghost"
             active={selectedIndex === index}
             onPress={() => onAsk(question)}
@@ -478,6 +502,27 @@ function ASKGWelcome({
       </Box>
     </Box>
   );
+}
+
+/** A pane the answer placed, where this client draws panes and the words name one it has; nothing otherwise. */
+function AnswerPaneBlock({
+  words,
+  blockId,
+  width,
+  readPane,
+  getConfig,
+  onNotice,
+}: {
+  words: string;
+  blockId: string;
+  width: number;
+  readPane: (words: string) => ASKGAnswerPane | null;
+  getConfig: () => AppConfig;
+  onNotice: (message: string) => void;
+}) {
+  const { nativePaneChrome } = useUiCapabilities();
+  const pane = nativePaneChrome ? readPane(words) : null;
+  return pane ? <AnswerPane pane={pane} blockId={blockId} width={width} getConfig={getConfig} onNotice={onNotice} /> : null;
 }
 
 function TurnView({
@@ -502,6 +547,9 @@ function TurnView({
   onRate,
   onReason,
   onShare,
+  readPane,
+  getConfig,
+  onNotice,
 }: {
   turn: ASKGTurn;
   width: number;
@@ -530,44 +578,122 @@ function TurnView({
   onRate: (rating: ASKGFeedbackRating) => void;
   onReason: (reason: ASKGFeedbackReason) => void;
   onShare: () => void;
+  /** The pane a tag's words name, or null when this app draws none for them. */
+  readPane: (words: string) => ASKGAnswerPane | null;
+  getConfig: () => AppConfig;
+  onNotice: (message: string) => void;
 }) {
   const colors = useThemeColors();
-  // The server holds back the questions to ask next and leaves the blank
-  // lines before them, which would open a gap under the answer. A first
-  // line keeps its indent: it can start a block of code.
+  // The server holds back the questions to ask next and leaves the blank lines before them, which would open a gap under the answer.
   const answerText = turn.answer.replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
-  // A citation opens its source; one that opens nothing stays the text it was.
-  const answer = useMemo(() => linkCitations(answerText, new Set(sources.flatMap((source) => (
-    source.ref !== null && source.target.kind === "pane" ? [source.ref] : []
-  )))), [answerText, sources]);
+  // An answer that places its blocks reads as text and blocks in the order written; any other is its text, with its blocks under it.
+  const streaming = turn.status === "streaming";
+  const segments = useMemo(
+    () => (turn.placed ? answerSegments(answerText, turn.artifacts, streaming) : null),
+    [answerText, streaming, turn.artifacts, turn.placed],
+  );
+  // A citation opens its source and shows its chip's number; one that opens nothing stays text.
+  const answer = useMemo(() => linkCitations(answerText, sources), [answerText, sources]);
+  const segmentTexts = useMemo(
+    () => segments?.map((segment) => (segment.kind === "text" ? linkCitations(segment.text, sources) : "")) ?? null,
+    [segments, sources],
+  );
   const openLink = useCallback((href: string) => {
     const ref = sourceRefFromHref(href);
     const source = ref === null ? undefined : sources.find((entry) => entry.ref === ref);
     if (source) onOpenSource(source);
   }, [onOpenSource, sources]);
   const finished = turn.status === "complete" && answerText.length > 0;
+  // The desktop and the web wrap the answer in CSS, in the reading column; a
+  // table is laid out in characters, so it is fitted to that column's measure.
+  const { nativePaneChrome } = useUiCapabilities();
+  // The Ask tab's column is as wide as its blocks are; its prose is set in reading type.
+  const fullView = useAskFullView();
+  const columnWidth = nativePaneChrome && !fullView ? Math.min(width, READER_MEASURE_CHARACTERS) : width;
+  // A chart or a table is laid out in cells, so it takes the cells that column has.
+  const blockColumn = useBlockColumn(columnWidth);
+  // A table typed into the answer is laid out in characters. The tab's prose is set in the reading face,
+  // so there the table takes the app's face in a frame of its own, and the cells that frame leaves it.
+  const answerWidth = fullView ? Math.max(24, blockColumn.width - ANSWER_BLOCK_INSET_CELLS) : columnWidth;
+  const proseStyle = fullView ? ASK_PROSE_STYLE : undefined;
+  const tableStyle = fullView ? ANSWER_TABLE_STYLE : undefined;
+  // The Ask tab sets the sentence the answer opens on apart, as the answer.
+  const lead = useMemo(() => {
+    if (!fullView) return null;
+    const first = segments ? segments[0] : null;
+    if (segments && first?.kind !== "text") return null;
+    const text = segments ? segmentTexts?.[0] ?? "" : answer;
+    return answerLead(text, !!segments && segments.length > 1);
+  }, [answer, fullView, segmentTexts, segments]);
+  const prose = (text: string, key?: number) => (text ? (
+    <Box key={key} paddingTop={1} style={proseStyle}>
+      <MarkdownText
+        text={text}
+        lineWidth={answerWidth}
+        tableStyle={tableStyle}
+        headingStyle={fullView ? ASK_HEADING_STYLE : undefined}
+        catalog={catalog}
+        textColor={colors.text}
+        openTicker={openTicker}
+        onOpenLink={openLink}
+        readsLink={isSourceLink}
+        linkChips
+        badgeLogos
+      />
+    </Box>
+  ) : null);
+  const leadCard = lead ? (
+    <Box key="lead" paddingTop={1} flexShrink={0}>
+      <Box flexDirection="column" data-gloom-role="askg-lead" style={ANSWER_LEAD_STYLE}>
+        <MarkdownText
+          text={lead.lead}
+          catalog={catalog}
+          textColor={colors.textBright}
+          openTicker={openTicker}
+          onOpenLink={openLink}
+          readsLink={isSourceLink}
+          linkChips
+          badgeLogos
+        />
+      </Box>
+    </Box>
+  ) : null;
   return (
-    <Box flexDirection="column" paddingTop={1}>
+    <Box flexDirection="column" paddingTop={fullView ? 2 : 1}>
+      {blockColumn.rule}
       <TurnQuestion text={turn.prompt} width={width} />
       {tools}
-      {answerText ? (
-        <Box paddingTop={1}>
-          <MarkdownText
-            text={answer}
-            lineWidth={width}
-            catalog={catalog}
-            textColor={colors.text}
-            openTicker={openTicker}
-            onOpenLink={openLink}
-            readsLink={isSourceLink}
-            linkChips
-          />
-        </Box>
+      {segments ? segments.map((segment, index) => (segment.kind === "text" ? (
+        index === 0 && lead
+          ? <Fragment key={index}>{leadCard}{prose(lead.rest)}</Fragment>
+          : prose(segmentTexts?.[index] ?? segment.text, index)
+      ) : segment.kind === "pane" ? (
+        <AnswerPaneBlock
+          key={`pane:${segment.words}`}
+          words={segment.words}
+          blockId={`${turn.id}:${index}`}
+          width={blockColumn.width}
+          readPane={readPane}
+          getConfig={getConfig}
+          onNotice={onNotice}
+        />
+      ) : (
+        <PlacedBlock key={index} segment={segment} width={blockColumn.width} openTicker={openTicker} />
+      ))) : answerText ? (
+        lead ? <>{leadCard}{prose(lead.rest)}</> : prose(answer)
       ) : null}
-      {turn.status === "streaming" ? <TurnProgress turn={turn} /> : null}
+      {!segments && turn.artifacts ? (
+        <AnswerArtifacts
+          artifacts={turn.artifacts}
+          width={blockColumn.width}
+          openTicker={openTicker}
+        />
+      ) : null}
+      {turn.status === "streaming" ? <TurnProgress turn={turn} width={width} /> : null}
       {finished ? (
         <AnswerSources
           sources={sources}
+          citations={turn.artifacts?.citations}
           readNothing={answerReadNothing(turn)}
           width={width}
           context={displayContext}
@@ -645,6 +771,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
       config,
       remoteHandler,
       getAppState,
+      dispatch,
       context: { symbol: activeSymbol, paneId },
     }),
     disposeASKGPaneSession,
@@ -654,6 +781,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
   session.bindings.config = config;
   session.bindings.remoteHandler = remoteHandler;
   session.bindings.getAppState = getAppState;
+  session.bindings.dispatch = dispatch;
   session.bindings.context = { symbol: activeSymbol, paneId };
 
   // The pane the conversation on screen is about, read whenever a question
@@ -689,6 +817,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
   const queuedQuestionRef = useRef<string | null>(null);
   // A question asked behind the sign-in wall is offered the functions that answer it without an account.
   const wallFunctions = useWallQuestionFunctions(planAccess.emailVerified ? null : queuedQuestion);
+  const commandBarKey = useCommandBarShortcut();
   // The conversation list is a drawer: open only while it has the keyboard or
   // the pointer, so it never takes the left of the pane unasked.
   const [sidebarFocused, setSidebarFocused] = useState(false);
@@ -715,18 +844,26 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     askgConversationListStore.ensureLoaded();
   }, [planAccess.emailVerified]);
 
-  // Any stored conversation is worth going back to, including the only one
-  // when it is not the one on screen. A pane too narrow for the list beside
-  // the answer shows it in the answer's place until one is picked.
-  const listRoom = conversations.conversations.length > 0 && height >= 8;
+  // The Ask tab: this pane with the window to itself (full-view.ts), its
+  // conversations on a rail that stays until it is folded away.
+  const fullView = !!nativePaneChrome && paneId === ASKG_FULL_VIEW_PANE_ID;
+  const [railOpen, setRailOpen] = usePaneSessionState("askg:rail", true, paneId);
+  const railFits = width >= ASK_RAIL_MIN_VIEW_CELLS;
+  const railShown = fullView && railOpen && railFits;
+
+  // Any stored conversation is worth going back to, including the only one when it is not the one on screen.
+  const listRoom = conversations.conversations.length > 0 && height >= 8 && (!fullView || railFits);
   const listBeside = shouldShowPaneSidebar(conversations.conversations.length, width, height, 1);
+  // The list has the keyboard. In a layout that is also when it is drawn.
   const showSidebar = listRoom && sidebarFocused;
-  const listCoversBody = showSidebar && !listBeside;
-  const sidebarWidth = !showSidebar
-    ? 0
-    : listCoversBody
-      ? width
-      : getPaneSidebarWidth(width, !!nativePaneChrome, conversations.width);
+  const listCoversBody = !fullView && showSidebar && !listBeside;
+  const sidebarWidth = fullView
+    ? (railShown ? ASK_RAIL_CELLS : 0)
+    : !showSidebar
+      ? 0
+      : listCoversBody
+        ? width
+        : getPaneSidebarWidth(width, !!nativePaneChrome, conversations.width);
 
   const running = isTurnRunning(state);
   // The draft lives only as long as the pane does, and an answer coming in
@@ -750,10 +887,10 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
   // What j/k walk: each turn's tool rows (or their fold), then its answer's rating.
   const timelineIds = useMemo(
     () => state.turns.flatMap((turn) => [
-      ...turnTimelineIds(turn, openGroups),
+      ...turnTimelineIds(turn, openGroups, fullView),
       ...(canRateTurn(state, turn) ? [answerStopId(turn.id)] : []),
     ]),
-    [openGroups, state],
+    [fullView, openGroups, state],
   );
   const toolRows = useMemo(
     () => state.turns.flatMap((turn) => turn.tools),
@@ -786,14 +923,62 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     return turn?.status === "complete" && turn.followUps ? turn.followUps : NO_FOLLOW_UPS;
   }, [state]);
 
-  const profileExamples = useMemo(() => {
+  // Worded for what the profile holds and the prices on hand each time the first look comes up (a new
+  // conversation, the pane taking the keyboard again), not again with every tick: the Ask tab stays
+  // mounted for hours, and a move worded in the morning is not the afternoon's.
+  const firstLook = state.turns.length === 0;
+  // The tab's first look also says what is happening in the person's names, so it looks again while it is up.
+  const firstLookTick = useFirstLookClock(fullView && firstLook);
+  // It reads the prices of the person's names itself, in one batch as a watchlist's first load is, so what it finds does not
+  // wait on a pane that shows them; again every few minutes while it has the keyboard.
+  const profileTickers = useAppSelector((appState) => appState.tickers);
+  const [firstLookPrices, setFirstLookPrices] = useState(0);
+  const readsFirstLookPrices = fullView && firstLook && focused;
+  useEffect(() => {
+    if (!readsFirstLookPrices) return;
+    const coordinator = getSharedMarketDataCoordinator();
+    const instruments = askgWatchedTickers(profileTickers.values()).flatMap((ticker) => instrumentFromTicker(ticker) ?? []);
+    if (!coordinator || instruments.length === 0) return;
+    let live = true;
+    const read = () => {
+      coordinator.loadQuotesBatch(instruments).then(() => {
+        if (live) setFirstLookPrices((count) => count + 1);
+      }, logFailure("cloud.askg.first-look", "Reading the prices of the profile's names failed"));
+    };
+    read();
+    const timer = setInterval(read, FIRST_LOOK_PRICES_EVERY_MS);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [profileTickers, readsFirstLookPrices]);
+  const firstLookOffer = useMemo(() => {
     const appState = getAppState();
-    return askgExampleQuestions({
-      config: appState.config,
-      tickers: appState.tickers.values(),
-      activeSymbol,
-    });
-  }, [activeSymbol, config.portfolios, config.watchlists]);
+    const coordinator = getSharedMarketDataCoordinator();
+    const quoteOf = (ticker: TickerRecord) => {
+      const stored = appState.financials.get(ticker.metadata.ticker)?.quote;
+      if (stored) return stored;
+      const instrument = instrumentFromTicker(ticker);
+      return instrument && coordinator ? resolveEntryData(coordinator.getQuoteEntry(instrument)) : null;
+    };
+    const now = Date.now();
+    const tickers = [...appState.tickers.values()];
+    return {
+      starters: askgStarters({ config: appState.config, tickers, activeSymbol, quoteOf, now, cards: fullView }),
+      // Signals and names are the tab's: a pane's first look has no room for them.
+      signals: fullView
+        ? askgSignals({
+          config: appState.config,
+          tickers,
+          quoteOf,
+          nextEarningsOf: (ticker) => appState.financials.get(ticker.metadata.ticker)?.nextEarnings ?? null,
+          now,
+        })
+        : NO_SIGNALS,
+      names: fullView ? askgNames(tickers) : NO_NAMES,
+    };
+  }, [activeSymbol, config.portfolios, config.watchlists, firstLook, firstLookPrices, firstLookTick, focused, fullView]);
+  const profileExamples = useMemo(() => firstLookOffer.starters.map((starter) => starter.question), [firstLookOffer]);
   // With a pane attached, the question in the field is about it; the examples are not.
   const examples = attached ? NO_EXAMPLES : profileExamples;
 
@@ -861,14 +1046,14 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     const request = ++openRequestRef.current;
     let conversation: Awaited<ReturnType<typeof apiClient.askg.loadConversation>>;
     try {
-      conversation = await apiClient.askg.loadConversation(conversationId);
+      conversation = await apiClient.askg.loadConversation(conversationId, { panes: askgDrawsPanes() });
     } catch (error) {
       logFailure("cloud.askg.pane", "Load a conversation failed")(error);
       if (request !== openRequestRef.current) return;
       resetTimeline();
       setOpenFailure({
         conversationId,
-        message: error instanceof Error && error.message ? error.message : "Could not load this conversation.",
+        message: errorMessage(error, "Could not load this conversation."),
       });
       return;
     }
@@ -959,9 +1144,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     return true;
   }, [controller, conversations.conversations, dialog, resetTimeline, setAttached, state.conversationId]);
 
-  // Typing lands in the composer as soon as the pane has the keyboard: when it
-  // opens, when it is focused again, once the account is ready. Only this
-  // pane's own focus moves it, so no other pane loses the keyboard.
+  // Typing lands in the composer as soon as the pane has the keyboard: when it opens, when it is focused again, once the account is ready.
   const keyboardReady = focused && planAccess.emailVerified;
   const wasReadyRef = useRef(false);
   useEffect(() => {
@@ -978,12 +1161,16 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     dispatch({ type: "SET_INPUT_CAPTURED", captured: false });
   }, [dispatch]);
 
+  // Every Ask Gloom pane hears a hand-off, and one answers it: the Ask tab
+  // while it is on offer, which is where a question then opens.
+  const takesRequests = fullView || !askFullViewOffered(config);
+
   // A question typed at the command bar, either opening this pane or landing
   // in the conversation already open here.
-  useEffect(() => subscribeASKGQuestions((question) => {
+  useEffect(() => (takesRequests ? subscribeASKGQuestions((question) => {
     queuedQuestionRef.current = question;
     setQueuedQuestion(question);
-  }), []);
+  }) : undefined), [takesRequests]);
 
   useEffect(() => {
     // The restored cloud session arrives after the first render, so a question
@@ -995,14 +1182,12 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
   }, [ask, planAccess.emailVerified, queuedQuestion]);
 
   // A pane asked about, opening this pane or landing in it while it is open.
-  // It waits for the account, and for an answer still coming in the
-  // conversation on screen, so that answer is never cut off.
   const queuedPaneRef = useRef<AskGloomPaneAttachment | null>(null);
   const [queuedPane, setQueuedPane] = useState<AskGloomPaneAttachment | null>(null);
-  useEffect(() => subscribeASKGPaneAttachments((pane) => {
+  useEffect(() => (takesRequests ? subscribeASKGPaneAttachments((pane) => {
     queuedPaneRef.current = pane;
     setQueuedPane(pane);
-  }), []);
+  }) : undefined), [takesRequests]);
   useEffect(() => {
     if (!queuedPane || !planAccess.emailVerified || running) return;
     setQueuedPane(null);
@@ -1010,9 +1195,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     startPaneConversation(queuedPane);
   }, [planAccess.emailVerified, queuedPane, running, startPaneConversation]);
 
-  // Closing the pane is two Escs away, so the conversation it showed comes
-  // back with the next one this session opens. A question typed with the
-  // command that opened it starts a new one instead.
+  // Closing the pane is two Escs away, so the conversation it showed comes back with the next one this session opens.
   useEffect(() => {
     // Once per pane: a pane that comes back from a dock change has its
     // conversation already, and one that was started empty stays empty.
@@ -1020,7 +1203,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     session.restored = true;
     const remembered = askgConversationListStore.rememberedOpen();
     if (!remembered || queuedQuestionRef.current || queuedPaneRef.current || controller.getState().turns.length > 0) return;
-    void apiClient.askg.loadConversation(remembered).then((conversation) => {
+    void apiClient.askg.loadConversation(remembered, { panes: askgDrawsPanes() }).then((conversation) => {
       const current = controller.getState();
       // A pane asked about meanwhile has the pane to itself.
       if (!conversation || current.turns.length > 0 || current.conversationId || attachedRef.current || queuedPaneRef.current) return;
@@ -1062,7 +1245,15 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     const finished = wasRunningRef.current && !running;
     wasRunningRef.current = running;
     if (finished) askgConversationListStore.refresh();
-  }, [running]);
+    // The Ask tab says so when its answer came in while a layout was on screen.
+    if (finished && fullView && !focusedRef.current) setAskFullViewAttention(true);
+  }, [fullView, running]);
+  // So does an approval that waits there; looking at the tab clears the mark.
+  useEffect(() => {
+    if (!fullView) return;
+    if (focused) setAskFullViewAttention(false);
+    else if (confirmation) setAskFullViewAttention(true);
+  }, [confirmation, focused, fullView]);
 
   // A list that shrank below the point of switching leaves nothing to focus.
   useEffect(() => {
@@ -1144,12 +1335,14 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     return afterLayout(() => revealInScrollBox(scrollRef.current, selectedRowNodeRef.current));
   }, [expandedToolCallId, feedbackFollowUpTurnId, openGroups, selectedId]);
 
-  // Each read as the function, ticker and options that show its data. The
-  // functions can arrive after the pane (a plugin loading late), so the
-  // resolver is built again when they change.
+  // Each read as the function, ticker and options that show its data.
   const registry = getSharedRegistry() ?? null;
   const functionCount = registry?.paneTemplates.size ?? 0;
   const sourceResolver = useMemo(() => createSourceResolver(registry), [registry, functionCount]);
+  // The panes an answer holds, read against the same functions.
+  const readAnswerPane = useMemo(() => createAnswerPaneReader(registry), [registry, functionCount]);
+  const getSessionConfig = useCallback(() => session.bindings.config, [session]);
+  const noticeError = useCallback((body: string) => notify({ body, type: "error" }), [notify]);
 
   // A source is the pane share of the view it was read from, built here, and
   // opens the way a share link does (chat's chips), in a pane of its own.
@@ -1160,7 +1353,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
       const share = await buildASKGSourceShare(target.command, session.bindings.config);
       openSharedPane(share.data, () => failed("panes cannot open from here."));
     } catch (error) {
-      failed(error instanceof Error ? error.message : String(error));
+      failed(errorMessage(error));
     }
   }, [notify]);
   const openSource = useCallback((source: ASKGAnswerSource) => {
@@ -1204,10 +1397,52 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     if (!listRoom) return;
     if (inputFocused) blurInput();
     setResultFocused(false);
+    setRailOpen(true);
     setSidebarFocused(true);
     // The list opens on the conversation on screen, else on the newest one.
     setSidebarCursorId(state.conversationId ?? conversations.conversations[0]?.id ?? null);
-  }, [blurInput, conversations.conversations, inputFocused, listRoom, state.conversationId]);
+  }, [blurInput, conversations.conversations, inputFocused, listRoom, setRailOpen, state.conversationId]);
+
+  // What the person wrote about how they invest: read with every question, theirs to change or clear.
+  const { runtime: pluginRuntime } = usePluginRenderContext();
+  const profile = askProfile(config);
+  const editProfile = useCallback(() => {
+    textPromptDialog(dialog, {
+      title: "About you",
+      body: [
+        "Gloom reads this with every question: the markets you follow, how you invest, your horizon, how much to explain.",
+        "It is kept with your settings. Clear it and nothing is sent.",
+      ],
+      initialValue: profile,
+      placeholder: "Long only, Asia tech and semis, 6 to 12 months. Skip the basics.",
+      multiline: true,
+      rows: 5,
+      allowEmpty: true,
+      footer: "Enter save · Shift+Enter newline · Esc cancel",
+      logSource: "cloud.askg.profile",
+      logMessage: "Edit what Gloom knows about the person failed",
+    }).then((written) => {
+      if (written === undefined) return;
+      const next = cleanAskProfile(written);
+      if (next === profile) return;
+      // The Gloom Cloud plugin's own setting, whichever pane of it is asking.
+      return pluginRuntime.setConfigState(ASK_PROFILE_CLOUD_PLUGIN_ID, ASK_PROFILE_SETTING, next);
+    }).catch(logFailure("cloud.askg.profile", "Save what Gloom knows about the person failed"));
+  }, [dialog, pluginRuntime, profile]);
+
+  // The command that edits it, run from the bar: the pane that answers hand-offs asks, once the account is known.
+  const [profileEditAsked, setProfileEditAsked] = useState(false);
+  useEffect(() => (takesRequests ? subscribeASKGProfileEdits(() => setProfileEditAsked(true)) : undefined), [takesRequests]);
+  useEffect(() => {
+    if (!profileEditAsked || !planAccess.emailVerified) return;
+    setProfileEditAsked(false);
+    editProfile();
+  }, [editProfile, planAccess.emailVerified, profileEditAsked]);
+
+  const toggleRail = useCallback(() => {
+    leaveSidebar();
+    setRailOpen((open) => !open);
+  }, [leaveSidebar, setRailOpen]);
 
   // The row the sidebar's keyboard is on, or the open conversation.
   const sidebarTargetId = sidebarCursorId ?? state.conversationId;
@@ -1236,38 +1471,39 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
   }, [catalog, state.turns]);
   const chooseAnswerTicker = useCallback(async () => {
     if (answerTickers.length === 0) return;
-    const symbol = await dialog.prompt<string>({
-      closeOnClickOutside: true,
-      content: (context: unknown) => (
-        <ChoiceDialog
-          {...(context as PromptContext<string>)}
-          title="Tickers in the answer"
-          choices={answerTickers.map((entry) => ({
-            id: entry,
-            label: entry,
-            description: catalog[entry]?.ticker?.metadata.name,
-          }))}
-        />
-      ),
-    }).catch(logFailure("cloud.askg.pane", "The answer tickers prompt failed"));
+    const symbol = await choiceDialog(dialog, {
+      title: "Tickers in the answer",
+      choices: answerTickers.map((entry) => ({
+        id: entry,
+        label: entry,
+        description: catalog[entry]?.ticker?.metadata.name,
+      })),
+      logSource: "cloud.askg.pane",
+      logMessage: "The answer tickers prompt failed",
+    });
     if (symbol) openTicker(symbol);
   }, [answerTickers, catalog, dialog, openTicker]);
 
-  const upgrade = useCallback(() => openCommandBar("Upgrade to Pro"), [openCommandBar]);
+  const upgrade = useCallback(() => openCommandBar("UPGRADE"), [openCommandBar]);
 
   // The answer `g` and `b` rate: the one the keyboard is on (its rating, its
   // tool rows or their fold), else the newest answer, which is the one being read.
-  const feedbackTarget = useMemo<ASKGTurn | null>(() => {
-    if (selectedId) {
-      const turn = state.turns.find((entry) => (
+  const selectedTurnIndex = useMemo(() => (
+    selectedId
+      ? state.turns.findIndex((entry) => (
         selectedId === answerStopId(entry.id)
         || selectedId === toolGroupId(entry.id)
         || entry.tools.some((row) => row.toolCallId === selectedId)
-      ));
-      if (turn) return canRateTurn(state, turn) ? turn : null;
+      ))
+      : -1
+  ), [selectedId, state.turns]);
+  const feedbackTarget = useMemo<ASKGTurn | null>(() => {
+    if (selectedTurnIndex >= 0) {
+      const turn = state.turns[selectedTurnIndex]!;
+      return canRateTurn(state, turn) ? turn : null;
     }
     return state.turns.findLast((turn) => canRateTurn(state, turn)) ?? null;
-  }, [selectedId, state]);
+  }, [selectedTurnIndex, state]);
   // Open until the thumb changes, the answer is sent, or Esc.
   const feedbackFollowUp = useMemo<ASKGTurn | null>(() => {
     const turn = state.turns.find((entry) => entry.id === feedbackFollowUpTurnId);
@@ -1276,25 +1512,15 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
       : null;
   }, [feedbackFollowUpTurnId, state]);
 
-  // What each answer cites, as the commands that show it.
+  // What each answer cites, as the commands that show it, one per pane.
   const turnSources = useMemo(
-    () => state.turns.map((_turn, index) => answerSources(state.turns, index, sourceResolver)),
+    () => answerSourcesByTurn(state.turns, sourceResolver),
     [sourceResolver, state.turns],
   );
   // The answer `o` and Copy Answer with Source Links act on, as `g` and `b`
   // rate: the one the keyboard is on, else the newest, the one being read.
   // Its sources count once it is finished and shows them.
-  const sourcesTurnIndex = useMemo(() => {
-    if (selectedId) {
-      const index = state.turns.findIndex((entry) => (
-        selectedId === answerStopId(entry.id)
-        || selectedId === toolGroupId(entry.id)
-        || entry.tools.some((row) => row.toolCallId === selectedId)
-      ));
-      if (index >= 0) return index;
-    }
-    return state.turns.length - 1;
-  }, [selectedId, state.turns]);
+  const sourcesTurnIndex = selectedTurnIndex >= 0 ? selectedTurnIndex : state.turns.length - 1;
   const openableSources = useMemo(() => {
     const turn = state.turns[sourcesTurnIndex];
     if (!turn || turn.status !== "complete") return [];
@@ -1306,20 +1532,16 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
       return;
     }
     if (openableSources.length === 0) return;
-    const picked = await dialog.prompt<string>({
-      closeOnClickOutside: true,
-      content: (context: unknown) => (
-        <ChoiceDialog
-          {...(context as PromptContext<string>)}
-          title="Sources of the answer"
-          choices={openableSources.map((source, index) => ({
-            id: String(index),
-            label: answerSourceLabel(source, displayContext),
-            description: source.target.kind === "pane" ? source.target.label : undefined,
-          }))}
-        />
-      ),
-    }).catch(logFailure("cloud.askg.pane", "The answer sources prompt failed"));
+    const picked = await choiceDialog(dialog, {
+      title: "Sources of the answer",
+      choices: openableSources.map((source, index) => ({
+        id: String(index),
+        label: answerSourceLabel(source, displayContext),
+        description: source.target.kind === "pane" ? source.target.label : undefined,
+      })),
+      logSource: "cloud.askg.pane",
+      logMessage: "The answer sources prompt failed",
+    });
     const source = picked === undefined ? undefined : openableSources[Number(picked)];
     if (source) openSource(source);
   }, [dialog, displayContext, openSource, openableSources]);
@@ -1371,16 +1593,16 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
           links.set(key, openLiveShareUrl((await createShare(share)).id));
         } catch (error) {
           limited = error instanceof ApiRequestError && error.status === 429;
-          failure ??= error instanceof Error && error.message ? error.message : "Could not share a source.";
+          failure ??= errorMessage(error, "Could not share a source.");
         }
       }
       const linkOf = (source: ASKGAnswerSource) => (
         source.target.kind === "pane" ? links.get(formatSourceCommand(source.target.command)) ?? null : null
       );
-      const text = answerWithSourceLinks(turn.answer, sources.map((source) => ({
+      const text = answerWithSourceLinks(withoutBlockTags(turn.answer), sources, (source) => ({
         label: answerSourceLabel(source, displayContext),
         url: linkOf(source),
-      })));
+      }));
       await rendererHost.copyText(text);
       const unlinked = openableSources.filter((source) => linkOf(source) === null);
       if (unlinked.length === 0) {
@@ -1396,7 +1618,7 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
         });
       }
     } catch (error) {
-      notify({ body: error instanceof Error && error.message ? error.message : "Could not copy this answer.", type: "error" });
+      notify({ body: errorMessage(error, "Could not copy this answer."), type: "error" });
     } finally {
       copyingAnswerRef.current = false;
     }
@@ -1437,10 +1659,13 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     + Math.max(0, ...expandedTables.map((table) => table.rows.length));
   const attachedHeight = attachedPaneBlockHeight(attached);
   const draftLines = useMemo(() => {
-    const textWidth = Math.max(8, width - sidebarWidth - (nativePaneChrome ? 6 : 5));
+    const room = fullView ? Math.min(ASK_COLUMN_CELLS, width - sidebarWidth) - 6 : width - sidebarWidth;
+    const textWidth = Math.max(8, room - (nativePaneChrome ? 6 : 5));
     return Math.min(MAX_COMPOSER_LINES, Math.max(1, wrapTextLines(inputValue, textWidth).length));
-  }, [inputValue, nativePaneChrome, sidebarWidth, width]);
-  const composerHeight = nativePaneChrome ? draftLines + 2 : draftLines;
+  }, [fullView, inputValue, nativePaneChrome, sidebarWidth, width]);
+  // The tab's first look opens on a field with room to write a question out; a conversation's is one line until it is not.
+  const firstLookField = fullView && state.turns.length === 0;
+  const composerHeight = nativePaneChrome ? Math.max(draftLines, firstLookField ? 3 : 1) + (fullView && !firstLookField ? 1 : 2) : draftLines;
   const composerBlockHeight = nativePaneChrome ? composerHeight : composerHeight + 2;
   // The conversation keeps a readable slice no matter what else is open.
   const confirmationPreview = confirmation
@@ -1489,222 +1714,104 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
   useShortcut((event) => {
     // Behind the sign-in wall the keys are the wall's (Enter logs in).
     if (!focused || !planAccess.emailVerified) return;
-    const consume = () => {
+    const run = (action: () => void) => {
       event.preventDefault();
       event.stopPropagation();
+      action();
     };
     if (confirmation) {
-      if (isPlainKey(event, "y")) {
-        consume();
-        controller.resolveConfirmation(confirmation.toolCallId, true);
-        return;
-      }
-      if (isPlainKey(event, "n", "escape")) {
-        consume();
-        controller.resolveConfirmation(confirmation.toolCallId, false);
-        return;
-      }
+      if (isPlainKey(event, "y")) return run(() => controller.resolveConfirmation(confirmation.toolCallId, true));
+      if (isPlainKey(event, "n", "escape")) return run(() => controller.resolveConfirmation(confirmation.toolCallId, false));
     }
     // A pane's contents wait on a yes or a no, unless the field was clicked
     // into instead: then what is typed is the question.
     if (paneConsentPending && !inputFocused) {
-      if (isPlainKey(event, ATTACH_PANE_KEY)) {
-        consume();
-        answerPaneConsent(true);
-        return;
-      }
-      if (isPlainKey(event, LEAVE_OUT_PANE_KEY, "escape")) {
-        consume();
-        answerPaneConsent(false);
-        return;
-      }
+      if (isPlainKey(event, ATTACH_PANE_KEY)) return run(() => answerPaneConsent(true));
+      if (isPlainKey(event, LEAVE_OUT_PANE_KEY, "escape")) return run(() => answerPaneConsent(false));
     }
     // The sidebar owns the keyboard while it has focus, so the same arrows
     // that walk the tool timeline walk the conversation list instead.
     if (showSidebar) {
-      if (isPlainKey(event, "escape", "right")) {
-        consume();
-        leaveSidebar();
-        focusInput();
-      } else if (isPlainKey(event, "enter", "return")) {
-        consume();
-        const target = sidebarTargetId;
-        leaveSidebar();
-        if (target) openConversation(target);
-        else focusInput();
-      } else if (isPlainKey(event, "j", "down")) {
-        consume();
-        moveSidebarCursor(1);
-      } else if (isPlainKey(event, "k", "up")) {
-        consume();
-        moveSidebarCursor(-1);
-      } else if (isPlainKey(event, "n")) {
-        consume();
-        leaveSidebar();
-        newConversation();
-      } else if (isPlainKey(event, "d", "delete")) {
-        consume();
-        deleteSidebarConversation();
+      if (isPlainKey(event, "escape", "right")) return run(() => { leaveSidebar(); focusInput(); });
+      if (isPlainKey(event, "enter", "return")) {
+        return run(() => {
+          const target = sidebarTargetId;
+          leaveSidebar();
+          if (target) openConversation(target);
+          else focusInput();
+        });
       }
+      if (isPlainKey(event, "j", "down")) return run(() => moveSidebarCursor(1));
+      if (isPlainKey(event, "k", "up")) return run(() => moveSidebarCursor(-1));
+      if (isPlainKey(event, "n")) return run(() => { leaveSidebar(); newConversation(); });
+      if (isPlainKey(event, "d", "delete")) return run(deleteSidebarConversation);
       // `<` and `>` fall through to the sidebar kit, which resizes it.
       return;
     }
     if (inputFocused) {
       const empty = !readDraft().trim();
       if (isPlainKey(event, "escape")) {
-        consume();
         // Leaving an empty composer counts toward a double-Esc close; a draft does not.
-        if (empty) countEscapeTowardClose(event);
-        blurInput();
-        return;
+        return run(() => { if (empty) countEscapeTowardClose(event); blurInput(); });
       }
-      if (empty && isPlainKey(event, "up")) {
-        consume();
-        enterTimeline();
-        return;
-      }
-      if (empty && isPlainKey(event, "left") && listRoom) {
-        consume();
-        focusSidebar();
-      }
+      if (empty && isPlainKey(event, "up")) return run(enterTimeline);
+      if (empty && isPlainKey(event, "left") && listRoom) return run(focusSidebar);
       return;
     }
     if (resultActive) {
-      if (isPlainKey(event, "escape")) {
-        consume();
-        setResultFocused(false);
-        return;
-      }
+      if (isPlainKey(event, "escape")) return run(() => setResultFocused(false));
       // The result table walks and opens its own rows.
       if (isPlainKey(event, "j", "k", "up", "down", "enter", "return", "home", "end", "pageup", "pagedown")) return;
     }
     if (feedbackFollowUp) {
-      if (isPlainKey(event, "escape")) {
-        consume();
-        setFeedbackFollowUpTurnId(null);
-        return;
-      }
+      if (isPlainKey(event, "escape")) return run(() => setFeedbackFollowUpTurnId(null));
       const reason = FEEDBACK_REASONS.find((entry) => isPlainKey(event, entry.key));
-      if (reason) {
-        consume();
-        chooseFeedbackReason(feedbackFollowUp, reason.reason);
-        return;
-      }
-      if (isPlainKey(event, SHARE_ANSWER_KEY)) {
-        consume();
-        shareAnswer(feedbackFollowUp);
-        return;
-      }
+      if (reason) return run(() => chooseFeedbackReason(feedbackFollowUp, reason.reason));
+      if (isPlainKey(event, SHARE_ANSWER_KEY)) return run(() => shareAnswer(feedbackFollowUp));
     }
     // Each suggested question asks on its key, unless a thumbs down's reasons have them.
     const followUp = followUps.find((_question, index) => isPlainKey(event, followUpKey(index)));
-    if (followUp && !feedbackFollowUp && !running) {
-      consume();
-      askAndCompose(followUp);
-      return;
-    }
+    if (followUp && !feedbackFollowUp && !running) return run(() => askAndCompose(followUp));
     if (isPlainKey(event, GOOD_ANSWER_KEY, BAD_ANSWER_KEY) && feedbackTarget) {
-      consume();
-      rateAnswer(feedbackTarget, event.name === GOOD_ANSWER_KEY ? "up" : "down");
-      return;
+      return run(() => rateAnswer(feedbackTarget, event.name === GOOD_ANSWER_KEY ? "up" : "down"));
     }
     if (state.turns.length === 0 && examples.length > 0) {
       if (isPlainKey(event, "j", "down")) {
-        consume();
-        setExampleIndex((index) => (index === null || index >= examples.length - 1 ? null : index + 1));
-        if (exampleIndex === examples.length - 1) focusInput();
-        return;
+        return run(() => {
+          setExampleIndex((index) => (index === null || index >= examples.length - 1 ? null : index + 1));
+          if (exampleIndex === examples.length - 1) focusInput();
+        });
       }
       if (isPlainKey(event, "k", "up")) {
-        consume();
-        setExampleIndex((index) => (index === null ? examples.length - 1 : Math.max(0, index - 1)));
-        return;
+        return run(() => setExampleIndex((index) => (index === null ? examples.length - 1 : Math.max(0, index - 1))));
       }
       if (isPlainKey(event, "enter", "return") && exampleIndex !== null) {
-        consume();
-        const question = examples[exampleIndex];
-        setExampleIndex(null);
-        if (question) askAndCompose(question);
-        return;
+        return run(() => {
+          const question = examples[exampleIndex];
+          setExampleIndex(null);
+          if (question) askAndCompose(question);
+        });
       }
     }
     if (isPlainKey(event, "escape") && (selectedId || exampleIndex !== null)) {
-      consume();
-      setSelectedId(null);
-      setExampleIndex(null);
-      return;
+      return run(() => { setSelectedId(null); setExampleIndex(null); });
     }
-    if (isPlainKey(event, "left") && listRoom) {
-      consume();
-      focusSidebar();
-      return;
-    }
-    if (isPlainKey(event, "enter", "return")) {
-      consume();
-      focusInput();
-      return;
-    }
+    if (isPlainKey(event, "left") && listRoom) return run(focusSidebar);
+    if (isPlainKey(event, "enter", "return")) return run(focusInput);
     // With tool rows the arrows walk them; without, they scroll the answer.
-    if (isPlainKey(event, "j", "down") && timelineIds.length > 0) {
-      consume();
-      moveSelection(1);
-      return;
-    }
-    if (isPlainKey(event, "k", "up") && timelineIds.length > 0) {
-      consume();
-      moveSelection(-1);
-      return;
-    }
-    if (isPlainKey(event, "x") && selectedGroupTurn && !resultActive) {
-      consume();
-      toggleGroup(toolGroupId(selectedGroupTurn.id));
-      return;
-    }
-    if (isPlainKey(event, "x") && expandTarget) {
-      consume();
-      toggleResult(expandTarget);
-      return;
-    }
-    if (isPlainKey(event, "o") && paneRow && canOpenPane) {
-      consume();
-      openPaneForTool(paneRow);
-      return;
-    }
+    if (isPlainKey(event, "j", "down") && timelineIds.length > 0) return run(() => moveSelection(1));
+    if (isPlainKey(event, "k", "up") && timelineIds.length > 0) return run(() => moveSelection(-1));
+    if (isPlainKey(event, "x") && selectedGroupTurn && !resultActive) return run(() => toggleGroup(toolGroupId(selectedGroupTurn.id)));
+    if (isPlainKey(event, "x") && expandTarget) return run(() => toggleResult(expandTarget));
+    if (isPlainKey(event, "o") && paneRow && canOpenPane) return run(() => openPaneForTool(paneRow));
     // Off a call, `o` opens what the answer cites.
-    if (isPlainKey(event, "o") && !paneRow && openableSources.length > 0) {
-      consume();
-      void chooseAnswerSource();
-      return;
-    }
-    if (isPlainKey(event, UNDO_KEY) && selectedRow && canUndo(selectedRow)) {
-      consume();
-      void controller.undo(selectedRow.toolCallId);
-      return;
-    }
-    if (isPlainKey(event, "t") && answerTickers.length > 0) {
-      consume();
-      void chooseAnswerTicker();
-      return;
-    }
-    if (isPlainKey(event, "n") && state.turns.length > 0 && !confirmation) {
-      consume();
-      newConversation();
-      return;
-    }
-    if (event.name === UPGRADE_KEY && !event.ctrl && !event.meta && !event.alt && needsUpgrade) {
-      consume();
-      upgrade();
-      return;
-    }
-    if (isPlainKey(event, "r") && retryableTurn) {
-      consume();
-      retryAndCompose(retryableTurn.id);
-      return;
-    }
-    if (isPlainKey(event, "c") && running) {
-      consume();
-      controller.cancel();
-    }
+    if (isPlainKey(event, "o") && !paneRow && openableSources.length > 0) return run(() => { void chooseAnswerSource(); });
+    if (isPlainKey(event, UNDO_KEY) && selectedRow && canUndo(selectedRow)) return run(() => { void controller.undo(selectedRow.toolCallId); });
+    if (isPlainKey(event, "t") && answerTickers.length > 0) return run(() => { void chooseAnswerTicker(); });
+    if (isPlainKey(event, "n") && state.turns.length > 0 && !confirmation) return run(newConversation);
+    if (event.name === UPGRADE_KEY && !event.ctrl && !event.meta && !event.alt && needsUpgrade) return run(upgrade);
+    if (isPlainKey(event, "r") && retryableTurn) return run(() => retryAndCompose(retryableTurn.id));
+    if (isPlainKey(event, "c") && running) run(() => controller.cancel());
   }, { allowEditable: true });
 
   // Hints follow the keyboard: the composer keeps only the conversation's own
@@ -1873,24 +1980,27 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
     hints,
     menu: !planAccess.emailVerified
       ? []
-      : state.turns.length === 0
-        ? examples.map((question, index): ContextMenuItem => ({
-          id: `example-${index}`,
-          label: `Ask: ${question}`,
-          onSelect: () => askAndCompose(question),
-        }))
-        // The terminal cannot press a citation inside a line: the menu opens each.
-        : [
-          ...openableSources.map((source, index): ContextMenuItem => ({
-            id: `source-${index}`,
-            label: `Open ${answerSourceLabel(source, displayContext)}`,
-            onSelect: () => openSource(source),
-          })),
-          ...(openableSources.length > 0
-            ? [{ id: "copy-answer-sources", label: "Copy Answer with Source Links", onSelect: () => copyAnswerRef.current() }]
-            : []),
-        ],
-  }), [askAndCompose, confirmation, displayContext, examples, hints, openSource, openableSources, planAccess.emailVerified, quota, running, state]);
+      : [
+        ...(state.turns.length === 0
+          ? examples.map((question, index): ContextMenuItem => ({
+            id: `example-${index}`,
+            label: `Ask: ${question}`,
+            onSelect: () => askAndCompose(question),
+          }))
+          // The terminal cannot press a citation inside a line: the menu opens each.
+          : [
+            ...openableSources.map((source, index): ContextMenuItem => ({
+              id: `source-${index}`,
+              label: `Open ${answerSourceLabel(source, displayContext)}`,
+              onSelect: () => openSource(source),
+            })),
+            ...(openableSources.length > 0
+              ? [{ id: "copy-answer-sources", label: "Copy Answer with Source Links", onSelect: () => copyAnswerRef.current() }]
+              : []),
+          ]),
+        { id: "about-you", label: profile ? "Edit What Gloom Knows About You" : "Tell Gloom About You", onSelect: editProfile },
+      ],
+  }), [askAndCompose, confirmation, displayContext, editProfile, examples, hints, openSource, openableSources, planAccess.emailVerified, profile, quota, running, state]);
 
   if (!planAccess.emailVerified) {
     return (
@@ -1898,19 +2008,234 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
         placement="gp-signin"
         action="ask questions about anything on screen"
         needsVerification={planAccess.signedIn}
-        hint={askgWallHint(wallFunctions)}
+        hint={askgWallHint(wallFunctions, commandBarKey)}
       />
     );
   }
 
   const bodyWidth = listCoversBody ? width : Math.max(24, width - sidebarWidth);
-  const contentWidth = Math.max(24, bodyWidth - (nativePaneChrome ? 2 : 4));
+  // The Ask tab's column, and a pane's body less its inset.
+  const contentWidth = fullView
+    ? Math.max(24, Math.min(ASK_COLUMN_CELLS, bodyWidth - 4))
+    : Math.max(24, bodyWidth - (nativePaneChrome ? 2 : 4));
+  const promptWidth = fullView ? contentWidth : bodyWidth;
   const lastTurnId = activeTurn(state)?.id ?? null;
   const placeholder = running
     ? "Gloom is answering…"
     : state.turns.length > 0
       ? "Ask a follow-up…"
-      : "Ask Gloom a question…";
+      : fullView
+        ? "Ask about a holding, a ticker, a sector or the market…"
+        : "Ask Gloom a question…";
+
+  const turns = state.turns.map((turn, index) => (
+    <TurnView
+      key={turn.id}
+      turn={turn}
+      width={contentWidth}
+      latest={turn.id === lastTurnId}
+      rateable={canRateTurn(state, turn)}
+      feedbackSelected={selectedId === answerStopId(turn.id)}
+      feedbackKeysShown={focused && !inputFocused && !showSidebar && feedbackTarget?.id === turn.id}
+      feedbackFollowUpOpen={feedbackFollowUp?.id === turn.id}
+      selectedRowRef={selectedRowRef}
+      catalog={catalog}
+      openTicker={openTicker}
+      tools={(
+        <TurnTools
+          turn={turn}
+          width={contentWidth}
+          context={displayContext}
+          selectedId={selectedId}
+          expandedToolCallId={expandedToolCallId}
+          openGroups={openGroups}
+          selectedRowRef={selectedRowRef}
+          onPressRow={pressRow}
+          onPressGroup={pressGroup}
+          onUndo={(toolCallId) => void controller.undo(toolCallId)}
+        />
+      )}
+      sources={turnSources[index] ?? NO_SOURCES}
+      followUps={turn.id === lastTurnId ? followUps : NO_FOLLOW_UPS}
+      displayContext={displayContext}
+      onOpenSource={openSource}
+      onAskFollowUp={(question) => {
+        leaveSidebar();
+        askAndCompose(question);
+      }}
+      onRetry={() => retryAndCompose(turn.id)}
+      onUpgrade={upgrade}
+      // The controls keep their press from the column behind them, so
+      // they close the list themselves.
+      onRate={(rating) => {
+        leaveSidebar();
+        rateAnswer(turn, rating);
+      }}
+      onReason={(reason) => {
+        leaveSidebar();
+        chooseFeedbackReason(turn, reason);
+      }}
+      onShare={() => {
+        leaveSidebar();
+        shareAnswer(turn);
+      }}
+      readPane={readAnswerPane}
+      getConfig={getSessionConfig}
+      onNotice={noticeError}
+    />
+  ));
+
+  const openFailureBody = openFailure ? (
+    <PaneStatusBody
+      subject="Conversation"
+      error={openFailure.message}
+      retry={{ onRetry: () => showConversation(openFailure.conversationId) }}
+    />
+  ) : null;
+
+  // What waits on an answer, over the field.
+  const prompts = (
+    <>
+      {confirmation ? (
+        <ConfirmationPrompt
+          row={confirmation}
+          previewRows={confirmationPreview}
+          width={contentWidth}
+          onApprove={() => controller.resolveConfirmation(confirmation.toolCallId, true)}
+          onDecline={() => controller.resolveConfirmation(confirmation.toolCallId, false)}
+        />
+      ) : null}
+
+      {expandedRow && detailHeight > 0 ? (
+        <Box flexDirection="column" flexShrink={0}>
+          <Divider />
+          <ToolResultDetail
+            row={expandedRow}
+            view={describeToolRow(expandedRow, displayContext)}
+            width={nativePaneChrome ? promptWidth : promptWidth - 2}
+            height={detailHeight - 1}
+            focused={focused && resultActive}
+            canOpenPane={sourceResolver.target(expandedRow).kind === "pane"}
+            openPaneShortcut={paneRow?.toolCallId === expandedRow.toolCallId && canOpenPane ? "o" : undefined}
+            onOpenSymbol={openSymbol}
+            onOpenPane={() => openPaneForTool(expandedRow)}
+          />
+        </Box>
+      ) : null}
+
+      {attached ? (
+        <AttachedPaneBlock
+          attached={attached}
+          width={promptWidth}
+          onAttach={() => answerPaneConsent(true)}
+          onLeaveOut={() => answerPaneConsent(false)}
+          onRemove={() => {
+            setAttached(null);
+            if (focusedRef.current) focusInput();
+          }}
+        />
+      ) : null}
+    </>
+  );
+
+  const sendControl = (
+    <AskSendControl running={running} ready={inputValue.trim().length > 0} onSend={submitInput} onStop={() => controller.cancel()} />
+  );
+  const composer = (
+    <MessageComposer
+      inputRef={inputRef}
+      initialValue={inputValue}
+      focused={inputFocused && focused}
+      placeholder={placeholder}
+      width="100%"
+      height={composerHeight}
+      terminalPrefix=" > "
+      terminalBottomInset={nativePaneChrome ? 0 : 1}
+      onFocusRequest={focusInput}
+      onInput={setInputValue}
+      keyBindings={[
+        { name: "return", action: "submit" },
+        { name: "linefeed", action: "submit" },
+        { name: "return", shift: true, action: "newline" },
+        { name: "linefeed", shift: true, action: "newline" },
+      ]}
+      onSubmit={submitInput}
+      wrapText
+      // The Ask tab draws the field's surface. Its one control, which sends or stops, ends the field in a
+      // conversation and sits in the field's foot on the first look.
+      bare={fullView}
+      accessory={fullView && state.turns.length > 0 ? sendControl : undefined}
+    />
+  );
+
+  if (fullView) {
+    const openSummary = conversations.conversations.find((conversation) => conversation.id === state.conversationId);
+    const lowQuota = quota !== null && quota <= LOW_QUOTA;
+    return (
+      <AskFullViewFrame
+        rail={(
+          <AskRail
+            conversations={conversations.conversations}
+            openId={state.conversationId}
+            cursorId={showSidebar ? sidebarCursorId : null}
+            note={conversations.error
+              ? "List unavailable"
+              : conversations.conversations.length > 0
+                ? null
+                : conversations.loaded ? "No conversations yet" : "Loading"}
+            profile={profile}
+            onEditProfile={editProfile}
+            onNew={() => {
+              leaveSidebar();
+              newConversation();
+            }}
+            onOpen={openConversation}
+            onDelete={(conversationId) => {
+              deleteConversation(conversationId).catch(logFailure("cloud.askg.pane", "Delete a conversation failed"));
+            }}
+            onPress={() => {
+              if (inputFocused) blurInput();
+            }}
+          />
+        )}
+        railShown={railShown}
+        railFits={railFits}
+        conversationTitle={openSummary ? askgConversationLabel(openSummary) : null}
+        onToggleRail={toggleRail}
+        onNew={newConversation}
+        empty={state.turns.length === 0 && !openFailure}
+        title="Ask Gloom."
+        line="Your portfolio, any ticker, the whole market. Answers come with live panes and the sources behind them."
+        firstLook={attached ? null : (
+          <AskFirstLook
+            names={firstLookOffer.names}
+            signals={firstLookOffer.signals}
+            starters={firstLookOffer.starters}
+            activeStarter={inputFocused ? null : exampleIndex}
+            onAsk={askAndCompose}
+            onAskAbout={(symbol) => askAndCompose(`What is happening with ${symbol}?`)}
+          />
+        )}
+        conversation={(
+          <ScrollBox ref={scrollRef} flexGrow={1} minHeight={0} scrollY focusable={false} paddingX={2}>
+            <Box flexDirection="column" style={ASK_CONVERSATION_COLUMN_STYLE}>
+              {openFailureBody ?? turns}
+            </Box>
+          </ScrollBox>
+        )}
+        prompts={prompts}
+        field={composer}
+        fieldFocused={inputFocused && focused}
+        fieldHint="Enter to ask · Shift+Enter for a new line"
+        send={sendControl}
+        caption={lowQuota
+          ? (quota === 0 ? "No questions left today" : `${quota} ${quota === 1 ? "question" : "questions"} left today`)
+          : null}
+        captionTone={lowQuota && quota === 0 ? "warning" : "muted"}
+        onPressColumn={leaveSidebar}
+      />
+    );
+  }
 
   return (
     <Box
@@ -1955,134 +2280,20 @@ export function ASKGPane({ paneId, focused, width, height }: PaneProps) {
         onMouseDown={() => setSidebarFocused(false)}
       >
       <ScrollBox ref={scrollRef} flexGrow={1} minHeight={0} scrollY focusable={false} paddingX={1}>
-        {openFailure ? (
-          <PaneStatusBody
-            subject="Conversation"
-            error={openFailure.message}
-            retry={{ onRetry: () => showConversation(openFailure.conversationId) }}
-          />
-        ) : state.turns.length === 0 ? (
+        {openFailureBody ?? (state.turns.length === 0 ? (
           <ASKGWelcome
             examples={examples}
             width={contentWidth}
             selectedIndex={inputFocused ? null : exampleIndex}
             onAsk={askAndCompose}
           />
-        ) : state.turns.map((turn, index) => (
-          <TurnView
-            key={turn.id}
-            turn={turn}
-            width={contentWidth}
-            latest={turn.id === lastTurnId}
-            rateable={canRateTurn(state, turn)}
-            feedbackSelected={selectedId === answerStopId(turn.id)}
-            feedbackKeysShown={focused && !inputFocused && !showSidebar && feedbackTarget?.id === turn.id}
-            feedbackFollowUpOpen={feedbackFollowUp?.id === turn.id}
-            selectedRowRef={selectedRowRef}
-            catalog={catalog}
-            openTicker={openTicker}
-            tools={(
-              <TurnTools
-                turn={turn}
-                width={contentWidth}
-                context={displayContext}
-                selectedId={selectedId}
-                expandedToolCallId={expandedToolCallId}
-                openGroups={openGroups}
-                selectedRowRef={selectedRowRef}
-                onPressRow={pressRow}
-                onPressGroup={pressGroup}
-                onUndo={(toolCallId) => void controller.undo(toolCallId)}
-              />
-            )}
-            sources={turnSources[index] ?? NO_SOURCES}
-            followUps={turn.id === lastTurnId ? followUps : NO_FOLLOW_UPS}
-            displayContext={displayContext}
-            onOpenSource={openSource}
-            onAskFollowUp={(question) => {
-              leaveSidebar();
-              askAndCompose(question);
-            }}
-            onRetry={() => retryAndCompose(turn.id)}
-            onUpgrade={upgrade}
-            // The controls keep their press from the column behind them, so
-            // they close the list themselves.
-            onRate={(rating) => {
-              leaveSidebar();
-              rateAnswer(turn, rating);
-            }}
-            onReason={(reason) => {
-              leaveSidebar();
-              chooseFeedbackReason(turn, reason);
-            }}
-            onShare={() => {
-              leaveSidebar();
-              shareAnswer(turn);
-            }}
-          />
+        ) : (
+          // The conversation reads in the reading column on the desktop and the web.
+          <ReaderMeasure>{turns}</ReaderMeasure>
         ))}
       </ScrollBox>
-
-      {confirmation ? (
-        <ConfirmationPrompt
-          row={confirmation}
-          previewRows={confirmationPreview}
-          width={contentWidth}
-          onApprove={() => controller.resolveConfirmation(confirmation.toolCallId, true)}
-          onDecline={() => controller.resolveConfirmation(confirmation.toolCallId, false)}
-        />
-      ) : null}
-
-      {expandedRow && detailHeight > 0 ? (
-        <Box flexDirection="column" flexShrink={0}>
-          <Divider />
-          <ToolResultDetail
-            row={expandedRow}
-            view={describeToolRow(expandedRow, displayContext)}
-            width={nativePaneChrome ? bodyWidth : bodyWidth - 2}
-            height={detailHeight - 1}
-            focused={focused && resultActive}
-            canOpenPane={sourceResolver.target(expandedRow).kind === "pane"}
-            openPaneShortcut={paneRow?.toolCallId === expandedRow.toolCallId && canOpenPane ? "o" : undefined}
-            onOpenSymbol={openSymbol}
-            onOpenPane={() => openPaneForTool(expandedRow)}
-          />
-        </Box>
-      ) : null}
-
-      {attached ? (
-        <AttachedPaneBlock
-          attached={attached}
-          width={bodyWidth}
-          onAttach={() => answerPaneConsent(true)}
-          onLeaveOut={() => answerPaneConsent(false)}
-          onRemove={() => {
-            setAttached(null);
-            if (focusedRef.current) focusInput();
-          }}
-        />
-      ) : null}
-
-      <MessageComposer
-        inputRef={inputRef}
-        initialValue={inputValue}
-        focused={inputFocused && focused}
-        placeholder={placeholder}
-        width="100%"
-        height={composerHeight}
-        terminalPrefix=" > "
-        terminalBottomInset={nativePaneChrome ? 0 : 1}
-        onFocusRequest={focusInput}
-        onInput={setInputValue}
-        keyBindings={[
-          { name: "return", action: "submit" },
-          { name: "linefeed", action: "submit" },
-          { name: "return", shift: true, action: "newline" },
-          { name: "linefeed", shift: true, action: "newline" },
-        ]}
-        onSubmit={submitInput}
-        wrapText
-      />
+      {prompts}
+      {composer}
       </Box>
     </Box>
   );

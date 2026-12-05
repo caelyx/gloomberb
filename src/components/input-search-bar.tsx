@@ -1,10 +1,39 @@
 import { useCallback, useEffect, useState, type RefObject } from "react";
 import { Box, Input, Text, useUiCapabilities, type InputRenderable } from "../ui";
+import { placeInputCaret } from "../ui/host";
 import { colors, placeholderText } from "../theme/colors";
 import { Icon } from "./ui/icon";
 import { useAppInputCapture } from "../state/app/input-capture";
+import { useFocusOwningPane } from "../state/app/context";
 import { useShortcut } from "../react/input";
-import { isPlainArrowDown, stopSearchFocusNavigation } from "../utils/search-focus-navigation";
+import { matchesNavigationKey, useKeybindings } from "../app/keybindings";
+import { isPlainArrowDown, isPlainArrowUp, stopSearchFocusNavigation, type SearchFocusNavigationEvent } from "../utils/search-focus-navigation";
+
+export function useSearchFocusUp() {
+  const bindings = useKeybindings();
+  return useCallback((event: SearchFocusNavigationEvent) => (
+    matchesNavigationKey(bindings, "up", event, { defaultMatches: isPlainArrowUp(event) })
+  ), [bindings]);
+}
+
+/** Moves focus from a table's first row back to its search field, delegating other keys to `fallback`. */
+export function useSearchUpRootKeyDown<
+  TEvent extends SearchFocusNavigationEvent,
+  TContext extends { selectedIndex: number },
+>(
+  focusSearch: () => void,
+  fallback?: (event: TEvent, context: TContext) => boolean,
+) {
+  const isSearchUp = useSearchFocusUp();
+  return useCallback((event: TEvent, context: TContext) => {
+    if (context.selectedIndex <= 0 && isSearchUp(event)) {
+      stopSearchFocusNavigation(event);
+      focusSearch();
+      return true;
+    }
+    return fallback ? fallback(event, context) : false;
+  }, [isSearchUp, focusSearch, fallback]);
+}
 
 export function InputSearchBar({
   value,
@@ -54,13 +83,17 @@ export function InputSearchBar({
 }) {
   const [draft, setDraft] = useState(value);
   const { nativePaneChrome } = useUiCapabilities();
+  const focusOwningPane = useFocusOwningPane();
   // Desktop and web: a field standing on its own (a plugin's table search) reads as the
   // query bar's search segment: the band, the pane's inset, the hairline under it.
   const band = nativePaneChrome === true && appearance === "strip";
   useAppInputCapture(focused && active);
+  const bindings = useKeybindings();
 
   useShortcut((event) => {
-    if (!onNavigateDown || !isPlainArrowDown(event)) return;
+    if (!onNavigateDown || !matchesNavigationKey(bindings, "down", { ...event, targetEditable: true }, {
+      allowEditable: true, defaultMatches: isPlainArrowDown(event),
+    })) return;
     stopSearchFocusNavigation(event);
     onNavigateDown();
   }, {
@@ -90,6 +123,15 @@ export function InputSearchBar({
   useEffect(() => {
     if (focused && active) inputRef.current?.focus?.();
   }, [active, focused, focusToken, inputRef]);
+
+  // The terminal's field scrolls to its cursor.
+  const editing = focused && active;
+  const terminal = nativePaneChrome !== true;
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!terminal || !input) return;
+    placeInputCaret(input, editing ? input.editBuffer.getText().length : 0);
+  }, [editing, inputRef, terminal, editing ? null : value]);
 
   useEffect(() => {
     if (normalizeValue(draft) === normalizeValue(value)) return;
@@ -125,6 +167,7 @@ export function InputSearchBar({
       onMouseDown={(event: any) => {
         event.preventDefault?.();
         event.stopPropagation?.();
+        focusOwningPane();
         onFocus();
         inputRef.current?.focus?.();
       }}
@@ -145,6 +188,9 @@ export function InputSearchBar({
         backgroundColor={appearance === "plain" || band ? "transparent" : colors.panel}
         focusedBackgroundColor={appearance === "plain" || band ? "transparent" : colors.panel}
         cursorColor={colors.textBright}
+        // The terminal's field keeps a fifth of its width clear after the cursor by default, so a value as wide as
+        // its field lost its first cells while typed in; it scrolls only once the cursor reaches an edge.
+        {...(terminal ? { scrollMargin: 0 } : {})}
         flexGrow={1}
         onFocus={onFocus}
         onBlur={onBlur}

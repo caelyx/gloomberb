@@ -105,11 +105,7 @@ function instrumentTypes(
   ];
 }
 
-/**
- * Explicit mutual-fund and money-market shares have neither listed options nor
- * 13F-reportable ownership. Use the kind resolver's type precedence; generic
- * funds, ETFs and closed-end funds stay eligible.
- */
+/** Explicit mutual-fund and money-market shares have neither listed options nor 13F-reportable ownership. */
 export function isKnownMutualFund(
   ticker: TickerRecord | null | undefined,
   financials?: Pick<TickerFinancials, "quote" | "quoteMetadata"> | null,
@@ -121,13 +117,7 @@ export function isKnownMutualFund(
   return ["MUTUALFUND", "MONEYMARKET", "MONEYMARKETFUND"].includes(normalizeInstrumentType(type));
 }
 
-/**
- * The ticker's instrument kind from its quote, broker contract, saved type and
- * listing syntax. Brokers file funds and stocks under one generic type (`STK`),
- * so a specific kind from any source outranks a generic equity type from a
- * higher-priority one. A ticker nothing classifies resolves to equity, the
- * common case for a bare symbol.
- */
+/** The ticker's instrument kind from its quote, broker contract, saved type and listing syntax. */
 export function resolveTickerInstrumentKind(
   ticker: TickerRecord | null | undefined,
   financials?: Pick<TickerFinancials, "quote" | "quoteMetadata"> | null,
@@ -139,10 +129,8 @@ export function resolveTickerInstrumentKind(
 }
 
 /**
- * A coin-typed listing named "<asset> (Derivatives)", such as NATGAS-USD
- * "Natural Gas (Derivatives) USD": the price perpetual futures on that asset
- * trade at on crypto venues, around the clock. It is neither the asset's
- * exchange-listed future nor its spot price, though its type reads as a coin.
+ * A coin-typed listing named "<asset> (Derivatives)", such as NATGAS-USD "Natural Gas (Derivatives)
+ * USD": the price perpetual futures on that asset trade at on crypto venues, around the clock.
  */
 export function isCryptoVenuePerpetual(type: string | null | undefined, name: string | null | undefined): boolean {
   return classifyInstrumentType(type) === "crypto" && /\(derivatives\)/i.test(name ?? "");
@@ -153,12 +141,7 @@ export function isIndicativeValueListing(symbol: string | null | undefined, type
   return /^\^[A-Z0-9.]{1,10}-IV$/i.test(parsePublicTickerKey(symbol ?? "").symbol) || normalizeInstrumentType(type) === "INDICATIVEVALUE";
 }
 
-/**
- * A crypto venue's copy of a fund's or a company's price: a token on its
- * shares ("... Tokenized ETF (Ondo)", typed as a coin) or a perpetual on it
- * ("... ETF (Derivatives)"). Neither is a listing of the fund or the company.
- * A fund or share whose own name says tokenized is a listing.
- */
+/** A crypto venue's copy of a fund's or a company's price: a token on its shares ("... */
 export function isCryptoVenueCopy(type: string | null | undefined, name: string | null | undefined): boolean {
   return normalizeInstrumentType(type) === "TOKENIZEDPRODUCT"
     || (classifyInstrumentType(type) === "crypto" && /\btokeni[sz]ed\b/i.test(name ?? ""))
@@ -166,10 +149,8 @@ export function isCryptoVenueCopy(type: string | null | undefined, name: string 
 }
 
 /**
- * A quote type's code in the words the other types are written in ("Common
- * Stock", "Depositary Receipt"), so one search lists one vocabulary. A generic
- * EQUITY is any share, a receipt's too, so it reads as Stock, never Common
- * Stock. A broker's own codes (STK, CASH) stay as the broker files them.
+ * A quote type's code in the words the other types are written in ("Common Stock", "Depositary
+ * Receipt"), so one search lists one vocabulary.
  */
 const TYPE_CODE_WORDS: Record<string, string> = {
   EQUITY: "Stock",
@@ -182,10 +163,14 @@ const TYPE_CODE_WORDS: Record<string, string> = {
   OPTION: "Option",
 };
 
+/** Types that say only "a share", which a note's or fund's own name says more than. */
+const PLAIN_SHARE_TYPES = new Set(["COMMONSTOCK", "STOCK", "EQUITY"]);
+/** An exchange-traded note's or fund's own name, in capitals as issuers write it: a sponsor's ("Global X ETFs") is not one. */
+const EXCHANGE_TRADED_NAMES: readonly [RegExp, string][] = [[/\bETN\b/, "ETN"], [/\bETF\b/, "ETF"]];
+
 /**
- * A listing's type, in plain words: a provider's type code as the words the
- * others use, and where the type misleads (a perpetual typed as a coin), what
- * it is. `detail` says what it is not, for a report line.
+ * A listing's type, in plain words: a provider's type code as the words the others use, and where the
+ * type misleads (a perpetual typed as a coin), what it is.
  */
 export function instrumentTypeLabel(
   type: string | null | undefined,
@@ -200,6 +185,9 @@ export function instrumentTypeLabel(
     return options.detail ? "Perpetual futures price (24/7 on crypto venues; not the listed future, not spot)" : "Perpetual futures price";
   }
   if (classifyInstrumentType(type) === "perpetual") return "Perpetual futures";
+  // A note or fund a source types as a plain share is what its own name says (STPP, "iPath US Treasury Steepener ETN").
+  const named = PLAIN_SHARE_TYPES.has(normalizeInstrumentType(type)) ? EXCHANGE_TRADED_NAMES.find(([pattern]) => pattern.test(name ?? ""))?.[1] : undefined;
+  if (named) return named;
   const written = type?.trim();
   // Only a code: a type written in words ("Equity Fund") stays as written.
   return (written && written === written.toUpperCase() ? TYPE_CODE_WORDS[written] : undefined) ?? (written || undefined);

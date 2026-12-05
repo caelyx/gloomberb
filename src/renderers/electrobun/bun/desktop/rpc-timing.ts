@@ -1,4 +1,4 @@
-import { measurePerf } from "../../../../utils/perf-marks";
+import { measurePerf, withoutLastStep } from "../../../../utils/perf-marks";
 
 interface RpcPacket {
   type?: unknown;
@@ -33,15 +33,15 @@ function requestName(packet: RpcPacket): string {
   return sectionPart(packet.method === "backend.request" ? params?.method : packet.method);
 }
 
+function measureTurn<T>(name: string, run: () => T): T {
+  return name === "rpc.request.runtime.clock" || name === "rpc.respond.runtime.clock"
+    ? withoutLastStep(() => measurePerf(name, run))
+    : measurePerf(name, run);
+}
+
 /**
- * Names every turn a window's channel takes on this process: the part of a
- * request answered before its first wait (`rpc.request.<method>`), a message
- * from the window (`rpc.message.<name>`), and the encoding, encryption and
- * sending of an answer (`rpc.respond.<method>`) or a message to the window
- * (`rpc.send.<name>`). A stall that follows one then says which, where the
- * report would otherwise name whatever was last measured minutes before.
- * Call before the channel's window is created: Electrobun hands it the
- * transport then.
+ * Names every turn a window's channel takes on this process: the part of a request answered before its
+ * first wait (`rpc.request.<method>`), a message from the window (`rpc.message.<name>`), and the encoding, encryption and sending of an answer (`rpc.respond.<method>`) or a message to the window (`rpc.send.<name>`).
  */
 export function measureRpcTraffic(rpc: { setTransport(transport: RpcTransport): void }): void {
   const setTransport = rpc.setTransport;
@@ -74,12 +74,12 @@ export function measureRpcTraffic(rpc: { setTransport(transport: RpcTransport): 
     const { send, registerHandler } = transport;
     setTransport.call(rpc, {
       ...transport,
-      ...(send ? { send: (packet: RpcPacket) => measurePerf(outgoing(packet), () => send.call(transport, packet)) } : {}),
+      ...(send ? { send: (packet: RpcPacket) => measureTurn(outgoing(packet), () => send.call(transport, packet)) } : {}),
       ...(registerHandler
         ? {
           registerHandler: (handler: (packet: RpcPacket) => unknown) => registerHandler.call(
             transport,
-            (packet: RpcPacket) => measurePerf(incoming(packet), () => handler(packet)),
+            (packet: RpcPacket) => measureTurn(incoming(packet), () => handler(packet)),
           ),
         }
         : {}),

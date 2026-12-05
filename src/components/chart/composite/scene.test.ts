@@ -11,10 +11,32 @@ import {
   unprojectCompositeValue,
 } from "./scene";
 import { buildCompositeColumnLayout } from "./column-layout";
-import { compositeAxisTicks, compositeGridRatios, formatCompositeAxisValue } from "./format";
+import { createTabCursorLink } from "../../../state/app/tab-cursor";
+import {
+  compositeAxisTicks,
+  compositeGridRatios,
+  fitCompositeAxisLabel,
+  formatCompositeAxisValue,
+  formatCompositeCursorValue,
+  formatCompositePinnedStamp,
+  formatCompositeSeriesValue,
+} from "./format";
+import { compositeAxisLabelWidth } from "./panel-labels";
 import { renderCompositeAxisText } from "./text-renderer";
 import { COMPOSITE_RIGHT_OFFSET_RATIO } from "./time-scale";
+import { buildCompositeTimeAxisLayout } from "./time-axis";
 import { createTestResolvedSeries as series, createTestSeriesPoint as point } from "../../../test-support/time-series";
+import { MAX_CHART_SERIES } from "../../../time-series/spec";
+import { displayWidth } from "../../../utils/format";
+import { fitLegendLine } from "./chart-layout";
+import { assignSeriesLineCues } from "./series-cues";
+
+test("a constrained percentage axis keeps a nonzero signed value and its unit", () => {
+  expect(fitCompositeAxisLabel("0.04000001%", 5)).toBe("0.04%");
+  expect(fitCompositeAxisLabel("-0.04000001%", 6)).toBe("-0.04%");
+  expect(fitCompositeAxisLabel("-0.00000042%", 6)).toBe("-4e-7%");
+  expect(fitCompositeAxisLabel("$1,234.56", 6)).toBe("…");
+});
 
 /** Ratio the newest observation lands on once the right offset is reserved. */
 const NEWEST_X_RATIO = 1 / (1 + COMPOSITE_RIGHT_OFFSET_RATIO);
@@ -248,6 +270,16 @@ describe("composite chart scene", () => {
     expect(logScene?.panels[0]?.series[0]?.points.map((entry) => entry.breakBefore)).toEqual([true, true]);
   });
 
+  test.each(["line", "area"] as const)("%s bars preserve both sides of a long history gap", (style) => {
+    const prices = series({ id: "price", dataShape: "ohlcv", style, points: [
+      point("1994-06-01", 1), point("1994-07-01", 1.1),
+      point("2003-12-01", 1.2), point("2004-01-01", 1.3), point("2004-02-01", 1.4),
+    ] });
+    const viewport = { start: new Date("1994-06-01"), end: new Date("2004-02-01") };
+    const scene = buildCompositeChartScene([prices], [{ id: "main" }], { width: 80, height: 10, viewport });
+    expect(scene?.panels[0]?.series[0]?.points.map((entry) => entry.breakBefore)).toEqual([true, false, true, false, false]);
+  });
+
   test("allocates every available row without starving a panel", () => {
     expect(allocateCompositePanelHeights(
       [{ id: "one", height: 3 }, { id: "two", height: 1 }, { id: "three", height: 1 }],
@@ -463,6 +495,38 @@ describe("composite chart scene", () => {
     expect(main?.lastPrice?.yRatio)
       .toBe(projectCompositeValue(102, main!.axes.left!));
     expect(volumePanel?.lastPrice).toBeUndefined();
+  });
+
+  test("a listing that trades on a finer tick than its currency's keeps it in the legend, the cursor and the last-price tag", () => {
+    // 3046:HKEX trades in steps of HK$0.002 under HK$10, as its quote prints it: HK$3.978, never HK$3.98.
+    const hkFund = (priceListingTickTable?: "hkex-reduced") => series({
+      id: "price",
+      unit: "HKD",
+      unitGroup: "currency",
+      dataShape: "ohlcv",
+      observationKind: "market",
+      ...(priceListingTickTable ? { priceListingTickTable } : {}),
+      points: [point("2026-11-27", 3.892), point("2026-11-30", 3.978)],
+    });
+    const axis = (price: ReturnType<typeof hkFund>) => buildCompositeChartScene([price], [{ id: "main" }], { width: 80, height: 12 })!.panels[0]!.axes.left!;
+    const ticked = hkFund("hkex-reduced");
+    expect(formatCompositeSeriesValue(3.978, ticked)).toBe("HK$3.978");
+    expect(formatCompositeCursorValue(3.978, axis(ticked))).toBe("HK$3.978");
+    // A line on its currency's cents alone keeps two decimals.
+    const cents = hkFund();
+    expect(formatCompositeSeriesValue(3.978, cents)).toBe("HK$3.98");
+    expect(formatCompositeCursorValue(3.978, axis(cents))).toBe("HK$3.98");
+  });
+
+  test("a series of counts reads a whole count under a thousand whole, and an average of them with its decimals", () => {
+    // CHOKE's legend read Suez 41.0, Hormuz 3.00 and Bosphorus 1.00 for 41, 3 and 1 vessels.
+    const vessels = (wholeValues?: true) => series({ id: "suez", unit: "vessels", unitGroup: "geo:vessels",
+      ...(wholeValues ? { wholeValues } : {}), points: [point("2026-11-28", 44), point("2026-11-29", 41)] });
+    const counts = vessels(true);
+    expect([41, 3, 1, 0, 204, 42.14, 2_345_678].map((value) => formatCompositeSeriesValue(value, counts)))
+      .toEqual(["41", "3", "1", "0", "204", "42.1", "2.3M"]);
+    // A measure that is not a count keeps compact formatting's three figures.
+    expect(formatCompositeSeriesValue(41, vessels())).toBe("41.0");
   });
 
   test("uses as-of values across mixed-frequency dates without looking ahead", () => {
@@ -808,6 +872,77 @@ describe("composite chart scene", () => {
     expect(withCursor.cursorValues[0]?.value).toBe(10);
     expect(applyCompositeChartCursor(withCursor, new Date("2025-01-01T00:00:00.000Z"))).toBe(withCursor);
   });
+});
+
+test("every line of a full chart has a dash, a weight, a mark and a legend sample no other line has", () => {
+  // `CMP MSFT,BRK.B,0700:HKEX,MC:EPA,SPY,ACWI`: with five cues the sixth line came back to the first's solid line.
+  const lines = Array.from({ length: MAX_CHART_SERIES }, (_, index) => series({ id: `leg-${index}`, points: [] }));
+  const cues = [...assignSeriesLineCues(lines).values()];
+  expect(cues.slice(0, 5).map((cue) => cue.id)).toEqual(["solid", "dashed", "dotted", "dash-dot", "heavy"]);
+  for (const mark of [
+    (cue: (typeof cues)[number]) => cue.id,
+    (cue: (typeof cues)[number]) => `${cue.dash.join(" ")} at ${cue.thickness}`,
+    (cue: (typeof cues)[number]) => cue.glyph,
+    (cue: (typeof cues)[number]) => cue.sample,
+  ]) expect(new Set(cues.map(mark)).size).toBe(MAX_CHART_SERIES);
+  // One cell for the mark, two for the sample, in every terminal font: the legend's columns are counted in them.
+  expect(cues.filter((cue) => displayWidth(cue.glyph) !== 1 || displayWidth(cue.sample) !== 2)).toEqual([]);
+  // Hiding a line restyles none of the others.
+  expect([...assignSeriesLineCues(lines.map((line, index) => ({ ...line, hidden: index === 2 }))).values()]).toEqual(cues);
+});
+
+test("a legend line with more entries than it holds ends on a whole entry and counts the rest", () => {
+  // CMP's third legend line at 100 columns, 41 cells: 0700, MC, SPY and ACWI. It read `× 0700 -44.08% in HKD o MC -37.84 6 series`.
+  expect(fitLegendLine([21, 19, 19, 20], 41)).toEqual({ shown: 1, width: 21, more: 3, countWidth: 3 });
+  expect(fitLegendLine([21, 19, 19, 20], 44)).toEqual({ shown: 2, width: 41, more: 2, countWidth: 3 });
+  expect(fitLegendLine([21, 19, 19, 20], 82)).toBeNull();
+  expect(fitLegendLine([21], 10)).toBeNull();
+  // Not even the first fits whole: it is the one entry cut, and the rest are counted.
+  expect(fitLegendLine([21, 19], 12)).toEqual({ shown: 0, width: 9, more: 1, countWidth: 3 });
+  // Ten or more past the edge take a wider count out of the line.
+  expect(fitLegendLine(Array(12).fill(10), 24)).toEqual({ shown: 1, width: 10, more: 11, countWidth: 4 });
+});
+
+test("a window to the end of its last day names that day once, under its observation", () => {
+  // `CMP BTC-USD,... --from 2026-11-23 --to 2026-11-29`: BTC-USD's UTC daily closes, the window to 29 Nov 23:59:59.
+  const closes = [61161.91, 61210.984, 59747.766, 60378.2, 60494.71, 59866.37, 59321.42, 59959.484];
+  const btc = series({ id: "btc", points: closes.map((close, day) => point(`2026-11-${22 + day}`, close)) });
+  const scene = buildCompositeChartScene([btc], [{ id: "main" }], {
+    width: 160, height: 20, clipToViewport: true,
+    viewport: { start: new Date("2026-11-22"), end: new Date("2026-11-29T23:59:59.999Z") },
+  })!;
+  const axis = buildCompositeTimeAxisLayout(scene, 160);
+  // Before, `28 29 29 Nov 2026`, the second over the empty margin after the last close.
+  expect(axis.ticks.map((tick) => tick.label)).toEqual(["22 Nov 2026", "23", "24", "25", "26", "27", "28", "29 Nov 2026"]);
+  const end = axis.ticks.at(-1)!;
+  const lastX = scene.panels[0]!.series[0]!.points.at(-1)!.xRatio * 159;
+  expect(end.start).toBeLessThanOrEqual(lastX);
+  expect(end.end).toBeGreaterThanOrEqual(lastX);
+});
+
+test("a chart opened after another's crosshair came to rest reads its latest values, and a pinned moment says its date", () => {
+  // Home's chart left on 1 Dec 2025 by the arrows, then a DES chart opened in the same tab.
+  const rested = Date.UTC(2025, 11, 1);
+  const home = createTabCursorLink("rest-test", "home-chart");
+  home.publish(rested);
+  const des = createTabCursorLink("rest-test", "des-chart");
+  expect(des.time()).toBeNull();
+  // The next move is shown, and a pin at once on a chart opened under it.
+  home.publish(Date.UTC(2025, 11, 2));
+  expect(des.time()).toBe(Date.UTC(2025, 11, 2));
+  home.pin!(rested);
+  expect(createTabCursorLink("rest-test", "later-chart").time()).toBe(rested);
+  expect(formatCompositePinnedStamp(new Date(rested), Date.UTC(2026, 10, 30), undefined, false)).toBe("1 Dec 2025");
+  expect(formatCompositePinnedStamp(new Date(Date.UTC(2026, 10, 26, 14, 30)), Date.UTC(2026, 10, 30), undefined, true)).toBe("26 Nov 14:30 UTC");
+  home.pin!(null);
+  home.publish(null);
+  // BTC-USD's volume that day, the value traded in dollars, tags at its scale as its legend reads.
+  const volume = series({ id: "volume", unit: "USD", unitGroup: "volume", style: "columns", points: [
+    point("2025-11-28", 342_118_220_100), point("2025-12-01", 457_343_640_300), point("2025-12-02", 401_904_552_700),
+  ] });
+  const domain = buildCompositeChartScene([volume], [{ id: "main" }], { width: 80, height: 10 })!.panels[0]!.axes.left!;
+  expect(formatCompositeCursorValue(457_343_640_300, domain)).toBe("$457.34B");
+  expect(compositeAxisLabelWidth(domain, undefined, true)).toBeLessThanOrEqual("$457.34B".length);
 });
 
 test("a missing step observation before the viewport prevents carrying an older known level into it", () => {

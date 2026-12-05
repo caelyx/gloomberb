@@ -7,6 +7,7 @@ import type { DesktopWindowBridge } from "../../types/desktop-window";
 import { isDialogOpen } from "../../ui/dialog-stack";
 import type { RendererHost } from "../../ui/host";
 import { recordFunctionOpen } from "../../telemetry/usage-counts";
+import { errorMessage } from "../../utils/errors";
 
 const OPENS_OVER_DIALOGS = new Set<string>(["open-command-bar", "open-plugin-workflow", "open-builtin-workflow"]);
 
@@ -31,9 +32,6 @@ export function useDesktopApplicationMenuRuntime({
     if (desktopWindowKind !== "main" || !desktopApplicationMenuBridge) return;
     return desktopApplicationMenuBridge.subscribe((command) => {
       // The native menu stays reachable over a dialog, accelerators included.
-      // A bar opened there would sit over the dialog without its keys, and Esc
-      // would close the dialog under it; a form would stack over one the user
-      // has not finished. Both wait for the dialog to close.
       if (OPENS_OVER_DIALOGS.has(command.type) && isDialogOpen()) return;
       switch (command.type) {
         case "open-command-bar":
@@ -47,7 +45,7 @@ export function useDesktopApplicationMenuRuntime({
           break;
         case "open-url":
           void rendererHost.openExternal(command.url).catch((error) => {
-            const message = error instanceof Error ? error.message : String(error);
+            const message = errorMessage(error);
             pluginRegistry.notify({ body: `Failed to open link: ${message}`, type: "error" });
           });
           break;

@@ -4,7 +4,7 @@ import { zonedWallClockMs } from "./zoned-date-time";
 const UTC_ALIAS = /^(?:etc\/)?(?:utc|uct|gmt|gmt[+-]?0|greenwich|universal|zulu)$/i;
 
 /** A zone that says where someone is: null for none, or for UTC itself. */
-export function reportableTimeZone(zone: string | null | undefined): string | null {
+function reportableTimeZone(zone: string | null | undefined): string | null {
   return zone && !UTC_ALIAS.test(zone) ? zone : null;
 }
 
@@ -19,7 +19,7 @@ function systemTimeZone(): string | null {
 }
 
 /** A zone's offset from UTC at an instant, in minutes east, daylight saving time included; null for a zone that does not exist. */
-export function utcOffsetMinutesAt(timeZone: string, utcMs: number): number | null {
+function utcOffsetMinutesAt(timeZone: string, utcMs: number): number | null {
   if (!Number.isFinite(utcMs)) return null;
   try {
     return Math.round((zonedWallClockMs(utcMs, timeZone) - utcMs) / 60_000);
@@ -29,11 +29,7 @@ export function utcOffsetMinutesAt(timeZone: string, utcMs: number): number | nu
   }
 }
 
-/**
- * This machine's offset from UTC right now, the one thing chat sends about
- * where its user is (never the zone or a place). Null when the machine names
- * no zone, so nothing is reported rather than a guess.
- */
+/** This machine's offset from UTC right now, the one thing chat sends about where its user is (never the zone or a place). */
 export function localUtcOffsetMinutes(utcMs = Date.now(), timeZone: string | null = systemTimeZone()): number | null {
   return timeZone ? utcOffsetMinutesAt(timeZone, utcMs) : null;
 }

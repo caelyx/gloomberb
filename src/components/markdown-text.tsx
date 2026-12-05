@@ -1,6 +1,5 @@
-import { Box, Span, Text } from "../ui";
+import { Box, Span, Text, TextAttributes, useUiCapabilities } from "../ui";
 import { useState } from "react";
-import { TextAttributes } from "../ui";
 import { InlineTickerBadge } from "./ticker/badge";
 import { PaneLinkMarker } from "./ui/pane-link-chip";
 import { tokenizeTickerText } from "../tickers/tokenizer";
@@ -8,41 +7,35 @@ import type { InlineTickerCatalogEntry } from "../state/hooks/inline-tickers";
 import { colors } from "../theme/colors";
 import { displayWidth } from "../utils/format";
 import { wrapSegmentLines } from "../utils/text-wrap";
-import { useUiCapabilities } from "../ui";
 import { MARKDOWN_HEADING_RE, markdownListItem, parseInlineMarkdown, type MarkdownSegment } from "../utils/markdown";
 
 export interface MarkdownTextProps {
   text: string;
-  /**
-   * Columns the terminal wraps at, and the width tables are fitted to. The
-   * desktop and the web wrap text at the width of the box it sits in.
-   */
+  /** Columns the terminal wraps at, and the width tables are fitted to. */
   lineWidth?: number;
   /** Desktop and web: the space a blank line leaves between paragraphs, in CSS units; one line when unset. */
   paragraphGap?: string;
   /** Desktop and web: the size, weight and space of a heading line, such as a reader's section heading; the text's own when unset. */
   headingStyle?: Readonly<Record<string, string | number>>;
+  /**
+   * Desktop and web: the box a table sits in. A table is laid out in characters, so prose set in a
+   * proportional face gives its tables the monospace one here, with whatever frame it draws them in.
+   */
+  tableStyle?: Readonly<Record<string, string | number>>;
   catalog?: Record<string, InlineTickerCatalogEntry>;
   textColor?: string;
   openTicker?: (symbol: string) => void;
-  /**
-   * Reads `[label](href)` as a link: the label drawn underlined, and on the
-   * desktop and the web a click hands `href` here. Without it a link stays
-   * the text it was written as.
-   */
+  /** Reads `[label](href)` as a link: the label drawn underlined, and on the desktop and the web a click hands `href` here. */
   onOpenLink?: (href: string) => void;
-  /**
-   * With `onOpenLink`, only the links whose href this accepts are read as
-   * links (Ask Gloom's citations of its sources); every other one stays the
-   * text it was written as. Every link is read when unset.
-   */
+  /** With `onOpenLink`, only the links whose href this accepts are read as links (Ask Gloom's citations of its sources). */
   readsLink?: (href: string) => boolean;
   /**
-   * Links drawn as the lead square of a pane-link chip rather than as
-   * underlined text: Ask Gloom's numbered citations, each the square of the
-   * source chip it opens.
+   * Links drawn as the lead square of a pane-link chip rather than as underlined text: Ask Gloom's
+   * numbered citations, each the square of the source chip it opens.
    */
   linkChips?: boolean;
+  /** Draws company logo icons inside inline ticker badges on desktop and web. */
+  badgeLogos?: boolean;
 }
 
 type LinkReading = boolean | ((href: string) => boolean);
@@ -309,11 +302,7 @@ function padLine(line: TableLine, width: number, align: TableAlign): TableLine {
   ];
 }
 
-/**
- * Natural widths when they fit. Otherwise the widest columns shrink first, so
- * a short label column keeps its width while long prose columns wrap. Returns
- * null when even the narrowest layout overflows.
- */
+/** Natural widths when they fit. */
 function tableColumnWidths(cells: StyledSegment[][][], lineWidth: number | undefined): number[] | null {
   const count = cells[0]?.length ?? 0;
   const natural = new Array<number>(count).fill(0);
@@ -371,11 +360,7 @@ function headerCell(text: string, links: LinkReading): StyledSegment[] {
   return parseInline(text, links).map((segment) => ({ ...segment, bold: true, color: colors.textDim }));
 }
 
-/**
- * Lays a table out as padded lines that fit `lineWidth`. A pane too narrow for
- * the columns gets one record per row instead: the first cell as a title, then
- * each other column as a labelled field.
- */
+/** Lays a table out as padded lines that fit `lineWidth`. */
 function layoutMarkdownTable(table: MarkdownTable, lineWidth?: number, links: LinkReading = false): TableLine[] {
   const header = table.header.map((cell) => headerCell(cell, links));
   const body = table.rows.map((row) => row.map((cell) => parseInline(cell, links)));
@@ -410,9 +395,8 @@ function wrappedTextStyle() {
 }
 
 /**
- * A wrapped line on the desktop and the web: a list item's later lines hang
- * under its text rather than its marker, measured in characters of its own
- * type.
+ * A wrapped line on the desktop and the web: a list item's later lines hang under its text rather than
+ * its marker, measured in characters of its own type.
  */
 function nativeLineStyle(parsed: ParsedLine) {
   const marker = parsed.segments[0]?.text ?? "";
@@ -510,6 +494,7 @@ function MarkdownLine({
   onHover,
   onOpenLink,
   linkChips,
+  badgeLogos,
 }: {
   parsed: ParsedLine;
   lineWidth?: number;
@@ -520,6 +505,7 @@ function MarkdownLine({
   onHover: (symbol: string | null) => void;
   onOpenLink?: (href: string) => void;
   linkChips?: boolean;
+  badgeLogos?: boolean;
 }) {
   const { nativePaneChrome } = useUiCapabilities();
   const parsed = nativePaneChrome ? readerLine(sourceLine) : sourceLine;
@@ -626,6 +612,7 @@ function MarkdownLine({
               key={`badge:${segIdx}:${tokIdx}:${token.symbol}`}
               symbol={token.symbol}
               entry={entry}
+              showLogo={badgeLogos}
               hovered={hoveredSymbol === token.symbol}
               onHoverStart={() => onHover(token.symbol)}
               onHoverEnd={() => onHover(null)}
@@ -647,8 +634,10 @@ export function MarkdownText({
   onOpenLink,
   readsLink,
   linkChips,
+  badgeLogos,
   paragraphGap,
   headingStyle,
+  tableStyle,
 }: MarkdownTextProps) {
   const { nativePaneChrome } = useUiCapabilities();
   const links: LinkReading = onOpenLink === undefined ? false : readsLink ?? true;
@@ -661,7 +650,7 @@ export function MarkdownText({
       {blocks.map((block, index) => {
         if (block.kind === "table") {
           return (
-            <Box key={index} flexDirection="column">
+            <Box key={index} flexDirection="column" data-gloom-role="markdown-table" style={nativePaneChrome ? tableStyle : undefined}>
               {layoutMarkdownTable(block.table, lineWidth, links).map((line, lineIndex) => (
                 <Text key={lineIndex} fg={textColor}>
                   {line.map((segment, segmentIndex) => (
@@ -694,6 +683,7 @@ export function MarkdownText({
             onHover={setHoveredSymbol}
             onOpenLink={onOpenLink}
             linkChips={linkChips}
+            badgeLogos={badgeLogos}
           />
         );
         // A line's height comes from --cell-h, in em of its own size.

@@ -1,3 +1,4 @@
+import { matchesNavigationKey, useKeybindings } from "../../app/keybindings";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useShortcut } from "../../react/input";
 import { scrollByLines } from "../../state/pane-scroll-registry";
@@ -31,10 +32,7 @@ import {
   type ReaderGeometry,
 } from "./reader-text";
 
-/**
- * The longest line the reader sets, in characters. Past about 70 the eye
- * loses its place on the way back to the start of the next line.
- */
+/** The longest line the reader sets, in characters. */
 const TERMINAL_MEASURE = 72;
 /** Fewer hidden words than this are shown rather than tucked behind Read more. */
 const COLLAPSE_MIN_HIDDEN_WORDS = 80;
@@ -66,9 +64,8 @@ export interface ArticleReaderProps {
   onNext?: (() => void) | null;
   onPrevious?: (() => void) | null;
   /**
-   * Labelled parts after the text and before `children`, each under its own
-   * label as `children` is under `childrenLabel`: a story's filings before its
-   * coverage. Empty parts are left out.
+   * Labelled parts after the text and before `children`, each under its own label as `children` is under
+   * `childrenLabel`: a story's filings before its coverage.
    */
   sections?: ReadonlyArray<{ label: string; content: ReactNode }>;
   /** After the text, such as a story's coverage by other outlets, under `childrenLabel`. */
@@ -77,15 +74,8 @@ export interface ArticleReaderProps {
 }
 
 /**
- * One article, laid out to be read: the headline, a line of source and time,
- * the tickers it names as chips, a lead set larger than the body, the facts
- * that carry its figures, then the text at a reading measure with air between
- * paragraphs. A long article shows about a screen and keeps the rest behind
- * Read more.
- *
- * Keys while focused: j/k and the arrows scroll a line, space and Shift+space
- * a page, `]` and `[` jump between sections (paragraphs when there are none),
- * and n/p move to the next or previous article when the pane passes them.
+ * One article, laid out to be read: the headline, a line of source and time, the tickers it names as
+ * chips, a lead set larger than the body, the facts that carry its figures, then the text at a reading measure with air between paragraphs.
  */
 export function ArticleReader(props: ArticleReaderProps) {
   return <ArticleReaderView key={props.articleKey} {...props} />;
@@ -332,10 +322,11 @@ function ArticleReaderView({
     if (direction > 0 && scrollBox.scrollTop === before && hiddenCount > 0) setExpanded(true);
   }, [height, hiddenCount]);
 
+  const navigation = useKeybindings();
   useShortcut((event) => {
     if (event.defaultPrevented || event.targetEditable) return;
     let handled = true;
-    const line = isPlainKey(event, "j", "down") ? 1 : isPlainKey(event, "k", "up") ? -1 : 0;
+    const line = matchesNavigationKey(navigation, "down", event) ? 1 : matchesNavigationKey(navigation, "up", event) ? -1 : 0;
     if (line && scrollRef.current) scrollByLines(scrollRef.current, line);
     else if (event.name === "space" && !event.ctrl && !event.meta && !event.alt) page(event.shift ? -1 : 1);
     else if (isPlainKey(event, "]")) jump(1);

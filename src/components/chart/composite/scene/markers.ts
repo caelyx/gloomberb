@@ -7,18 +7,10 @@ import { volumeProfile } from "../../../../time-series/trader-studies";
 import { normalizedSourcePoints } from "./points";
 import { projectCompositeValue } from "./projection";
 
-/**
- * Unit groups a price can wear, raw or transformed. Volume, oscillators and
- * other derived study outputs are deliberately absent: a level line there
- * would mark a quantity that has no last price to read.
- */
+/** Unit groups a price can wear, raw or transformed. */
 const PRICE_UNIT_GROUPS = /^(?:price|currency|percent|index|log)(?::|$)/;
 
-/**
- * The chart's primary price series: the first exchange-traded price, in
- * authored order. Study outputs are appended after the series they derive
- * from, so an overlay indicator never wins over the price it follows.
- */
+/** The chart's primary price series: the first exchange-traded price, in authored order. */
 function primaryPriceSeries(series: readonly ResolvedSeries[]): ResolvedSeries | null {
   return series.find((entry) => (
     entry.timeBasis?.kind === "market"
@@ -45,9 +37,9 @@ export function attachLastPriceMarker(
   const projected = panel?.series.find((entry) => entry.source.id === primary.id);
   const domain = panel?.axes[primary.axis];
   if (!panel || !projected || !domain) return;
-  // A rejected or missing latest bar cannot make an older close current.
+  // A missing latest close cannot make an older close current.
   const latest = normalizedSourcePoints(primary).at(-1);
-  if (latest?.point.provenance?.priceHistoryIntegrity || latest?.value === null) return;
+  if (latest?.value === null) return;
   const value = lastCloseOf(projected.points, primary.style === "heikin-ashi");
   if (value === null) return;
   const yRatio = projectCompositeValue(value, domain);

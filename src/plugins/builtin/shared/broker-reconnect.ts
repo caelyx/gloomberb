@@ -5,7 +5,7 @@ import { requestBrokerSignIn } from "../../../brokers/signed-in/sign-in-dialog";
 import type { PaneFooterSegment, PaneHint } from "../../../components/layout/pane/footer/model";
 import { t, tf } from "../../../i18n";
 import type { BrokerInstanceConfig } from "../../../types/config";
-import { formatShortDate } from "../../../utils/datetime-format";
+import { readerStampParts } from "../../../utils/datetime-format";
 import { usePluginAppActions, usePluginBrokerActions } from "../../runtime";
 
 /** A broker profile Gloom cannot reach right now, so what a pane shows of it is from its last sync. */
@@ -16,15 +16,9 @@ export interface OfflineBroker {
   syncedAt: number | null;
   /** Why it is offline, in the broker's words when it gave some. */
   reason: string;
-  /**
-   * False when no plugin connects it, so pressing a key could not help. For a
-   * disabled profile: whether enabling it can sync it too.
-   */
+  /** False when no plugin connects it, so pressing a key could not help. */
   reconnectable: boolean;
-  /**
-   * The profile is turned off. Nothing syncs or reconnects it while it is
-   * (`syncBrokerInstance` refuses it); its one key enables it.
-   */
+  /** The profile is turned off. */
   disabled?: boolean;
 }
 
@@ -54,10 +48,8 @@ function reasonOf(error: unknown): string | null {
 }
 
 /**
- * Turns a disabled broker profile back on, then syncs it when a plugin
- * connects it, as the app syncs every enabled profile when it starts. Resolves
- * to null when both worked, or to the step that failed and why: a sync that
- * fails leaves the profile enabled, and says so.
+ * Turns a disabled broker profile back on, then syncs it when a plugin connects it, as the app syncs
+ * every enabled profile when it starts.
  */
 export async function enableBrokerProfile(
   actions: Pick<ReturnType<typeof usePluginBrokerActions>, "updateBrokerInstance" | "syncBrokerInstance">,
@@ -90,14 +82,10 @@ export async function enableBrokerProfile(
   return null;
 }
 
-/** `as of 14:02` today, `as of Oct 17 14:02` before. */
+/** `as of 14:02` today, `as of 17 Oct 14:02` before, on the reader's clock (readerStampParts). */
 function formatBrokerSyncedAt(syncedAt: number, now = Date.now()): string {
-  const date = new Date(syncedAt);
-  const time = date.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: false });
-  const today = date.toDateString() === new Date(now).toDateString();
-  return today
-    ? tf("as of {time}", { time })
-    : tf("as of {date} {time}", { date: formatShortDate(date, { year: false }), time });
+  const { day, time } = readerStampParts(syncedAt, now, { year: false });
+  return day ? tf("as of {date} {time}", { date: day, time }) : tf("as of {time}", { time });
 }
 
 export interface OfflineBrokerFooter {
@@ -111,14 +99,8 @@ export interface OfflineBrokerFooter {
 const ONLINE: OfflineBrokerFooter = { asOf: [], status: [], hints: [] };
 
 /**
- * Footer status and key for a pane showing a broker that is offline: when its
- * positions were synced, why it is offline, and `[b] reconnect`. Reconnecting
- * does what Connect does in Brokers (a signed-in broker asks for a new
- * sign-in, any other connects), then syncs the profile so the positions are
- * current again. Nothing changes on screen until that sync lands.
- *
- * A disabled profile is never reconnected or synced: the footer says it is
- * disabled, and `[b] enable` turns it back on and syncs it.
+ * Footer status and key for a pane showing a broker that is offline: when its positions were synced,
+ * why it is offline, and `[b] reconnect`.
  */
 export function useOfflineBrokerFooter(offline: OfflineBroker | null): OfflineBrokerFooter {
   const brokerActions = usePluginBrokerActions();

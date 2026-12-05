@@ -1,3 +1,4 @@
+import { errorMessage } from "../utils/errors";
 import { logFailure } from "../utils/log-failure";
 import { readdir } from "fs/promises";
 import { basename, dirname, join } from "path";
@@ -16,6 +17,7 @@ import {
   settleDependencyInstalls,
 } from "./dependencies";
 import { declaredPeerPlugins, describePeerLink, installedPeerPlugins, isLinkedPeerModule, linkHostPackages, relinkPeerPlugin } from "./host-link";
+import { skipDuplicatePluginIds } from "./duplicates";
 import { importSiblingsFromTheirFolders } from "./peer-imports";
 import { refreshResolverFolders, rekeyedEntry, withoutRetryQuery } from "./peer-retry";
 import { redirectionGuard } from "./redirection-guard";
@@ -44,25 +46,22 @@ export interface LoadedExternalPlugin {
   /** A symlink to a local checkout (`gloom plugin link`) rather than a clone. */
   linked?: boolean;
   /**
-   * The plugin's logo as a `data:` URL (plugin-icon.ts), for the desktop and
-   * the web to draw beside what it contributes, such as its broker. The
-   * terminal draws no images and leaves it unread.
+   * The plugin's logo as a `data:` URL (plugin-icon.ts), for the desktop and the web to draw beside what
+   * it contributes, such as its broker.
    */
   icon?: string;
   error?: string;
-  /**
-   * The Gloomberb the checkout declares it needs, when this one is older. The
-   * plugin was not imported and `error` says so.
-   */
+  /** The Gloomberb the checkout declares it needs, when this one is older. */
   needsGloomberb?: string;
   /** Set when the plugin loaded but does not support the running renderer. */
   unsupportedTarget?: PluginTarget;
   /**
-   * Loaded in a way this session cannot fully apply: new files under modules
-   * it already imported, or an import Bun failed before a sibling plugin was
-   * linked. Never registered; the next launch loads it.
+   * Loaded in a way this session cannot fully apply: new files under modules it already imported, or an
+   * import Bun failed before a sibling plugin was linked.
    */
   needsRestart?: boolean;
+  /** Set on a folder whose plugin id another folder, named here, declares and loads instead (duplicates.ts). */
+  duplicateOf?: string;
 }
 
 export function getPluginsDir(): string {
@@ -73,15 +72,7 @@ export function getPluginCacheDir(): string {
   return PLUGIN_CACHE_DIR;
 }
 
-/**
- * Whether a directory inside the plugins folder is a plugin at all.
- *
- * Dot-directories are bookkeeping, not plugins: the desktop bundle cache used
- * to be written to `plugins/.cache`, and it showed up in `gloom plugins`
- * as an installed plugin and in `gloom update` as a repo to pull. The
- * cache has moved out, but old installs still have that directory, so this
- * stays as the single rule every reader shares.
- */
+/** Whether a directory inside the plugins folder is a plugin at all. */
 export function isPluginDirectory(name: string): boolean {
   return !name.startsWith(".");
 }
@@ -286,10 +277,6 @@ function recordLaunchedVersion(): void {
   } catch (error) {
     logFailure("plugin-loader", "Recording the loaded version failed")(error);
   }
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }
 
 /** The sibling plugin a failed import named, when the plugin declares it as a peer. */
@@ -580,14 +567,17 @@ export async function listPluginDirectories(pluginsDir: string = PLUGINS_DIR): P
   return dirs;
 }
 
-export async function loadExternalPlugins(target: PluginTarget = "cli"): Promise<LoadedExternalPlugin[]> {
+export async function loadExternalPlugins(
+  target: PluginTarget = "cli",
+  pluginsDir: string = PLUGINS_DIR,
+): Promise<LoadedExternalPlugin[]> {
   recordLaunchedVersion();
   const results: LoadedExternalPlugin[] = [];
-  for (const pluginDir of await listPluginDirectories()) {
+  for (const pluginDir of await listPluginDirectories(pluginsDir)) {
     const loaded = await loadExternalPlugin(pluginDir, target);
     if (loaded) results.push(loaded);
   }
-  return results;
+  return skipDuplicatePluginIds(results);
 }
 
 function isSymlink(path: string): boolean {

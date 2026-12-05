@@ -20,18 +20,13 @@ export {
   type MetricTreemapDirection,
   type MetricTreemapItem,
 } from "./layout";
-export { buildHeatTreemapScene, heatTreemapCanvas, HeatTreemapSurface, useHeatTreemapScene } from "./heat-surface";
+export { HeatTreemapSurface, useHeatTreemapScene } from "./heat-surface";
 export { formatHeatTileMove, settleTreemapLayoutItems } from "./heat-tiles";
 
 type PreventableMouseEvent = { preventDefault(): void };
 type PointerMoveEvent = { x?: number; y?: number; pixelX?: number; pixelY?: number };
 
-/**
- * Hover selects the tile under the pointer, but only when the pointer really
- * moved. The terminal re-sends "over" when tiles relayout under a resting
- * pointer, and a browser can replay a move after layout or scroll; either
- * would silently take the selection the keyboard just made.
- */
+/** Hover selects the tile under the pointer, but only when the pointer really moved. */
 function usePointerMoved(): (event: PointerMoveEvent | undefined) => boolean {
   const lastRef = useRef<string | null>(null);
   return useCallback((event) => {
@@ -89,7 +84,7 @@ function visibleLines(item: MetricTreemapItem): string[] {
   ].filter((line): line is string => !!line);
 }
 
-function Tile<T>({ tile, selected, onSelect, onActivate, pointerMoved }: {
+function TerminalTile<T>({ tile, selected, onSelect, onActivate, pointerMoved }: {
   tile: MetricTreemapTile<T>;
   selected: boolean;
   onSelect: () => void;
@@ -340,7 +335,7 @@ export function MetricTreemapSurface<T>({
     <Box width={width} height={height} paddingX={1} backgroundColor={colors.bg}>
       <Box position="relative" width={chartWidth} height={height} backgroundColor={colors.bg}>
         {tiles.map((tile) => (
-          <Tile
+          <TerminalTile
             key={tile.item.id}
             tile={tile}
             selected={tile.item.id === selectedId}

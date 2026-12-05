@@ -12,8 +12,9 @@ import {
 } from "../../../../team/model";
 import { openTeamPane, type TeamPaneSection } from "../../../../team/pane-request";
 import { teamStore } from "../../../../team/store";
+import { errorMessage } from "../../../../utils/errors";
 
-const TEAM_SUBCOMMAND = /^(invite|new|settings|members|channels|leave|focus|chat)\b\s*(.*)$/i;
+const TEAM_SUBCOMMAND = /^(invite|new|feed|names|settings|members|channels|leave|focus|chat)\b\s*(.*)$/i;
 
 function requireSignIn(ctx: GloomPluginContext): boolean {
   if (apiClient.isVerified()) return true;
@@ -30,33 +31,20 @@ function openTeamChannel(ctx: GloomPluginContext, teamId: string) {
   ctx.createPaneFromTemplate("new-chat-pane", { arg: teamChannelId(teamId) });
 }
 
-function errorText(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message ? error.message : fallback;
-}
-
-/** `TEAM invite @user` sends straight away; `TEAM invite link` copies a fresh link. */
-async function inviteFromCommand(ctx: GloomPluginContext, teamId: string, target: string | null) {
+/** `TEAM invite link` makes a fresh link; `TEAM invite` opens the links the team has. People join by a link, not by name. */
+async function inviteFromCommand(ctx: GloomPluginContext, teamId: string, link: boolean) {
   const team = teamStore.getTeam(teamId);
   if (!team) return;
-  if (target === "link") {
-    try {
-      const link = await apiClient.createTeamInviteLink(team.id);
-      ctx.notify({ body: `Invite link for ${team.name}: ${link.url}`, type: "success" });
-    } catch (error) {
-      ctx.notify({ body: errorText(error, "Could not create an invite link."), type: "error" });
-    }
+  if (!link) {
+    open(ctx, { teamId: team.id, section: "invites" });
     return;
   }
-  if (target) {
-    try {
-      const invitation = await apiClient.inviteTeamMemberByUsername(team.id, target.replace(/^@/, ""));
-      ctx.notify({ body: `Invited ${userHandle(invitation.invitee)} to ${team.name}.`, type: "success" });
-    } catch (error) {
-      ctx.notify({ body: errorText(error, "Could not send the invitation."), type: "error" });
-    }
-    return;
+  try {
+    const created = await apiClient.createTeamInviteLink(team.id);
+    ctx.notify({ body: `Invite link for ${team.name}: ${created.url}`, type: "success" });
+  } catch (error) {
+    ctx.notify({ body: errorMessage(error, "Could not create an invite link."), type: "error" });
   }
-  open(ctx, { teamId: team.id, section: "invites" });
 }
 
 function buildTeamCommandResults(ctx: GloomPluginContext, arg: string): CommandResultDef[] {
@@ -107,22 +95,17 @@ function buildTeamCommandResults(ctx: GloomPluginContext, arg: string): CommandR
         }];
       }
       const linkOnly = rest.toLowerCase() === "link";
-      const username = !linkOnly && rest.startsWith("@") ? rest : null;
       return teams.map((team) => ({
         id: `invite:${team.id}`,
-        label: linkOnly
-          ? `Copy an invite link for ${team.name}`
-          : username
-            ? `Invite ${username} to ${team.name}`
-            : `Invite people to ${team.name}`,
+        label: linkOnly ? `New invite link for ${team.name}` : `Invite people to ${team.name}`,
         detail: linkOnly ? "Anyone with the link joins as a member." : describeTeam(team),
         category,
         right: team.shortName,
         current: focused?.id === team.id,
-        execute: () => inviteFromCommand(ctx, team.id, linkOnly ? "link" : username),
+        execute: () => inviteFromCommand(ctx, team.id, linkOnly),
       }));
     }
-    if (verb === "settings" || verb === "members" || verb === "channels" || verb === "leave" || verb === "chat") {
+    if (verb === "feed" || verb === "names" || verb === "settings" || verb === "members" || verb === "channels" || verb === "leave" || verb === "chat") {
       const section: TeamPaneSection = verb === "leave" ? "settings" : verb === "chat" ? "channels" : verb;
       const teams = verb === "settings"
         ? snapshot.teams.filter((team) => canManageTeam(team.role))
@@ -172,7 +155,7 @@ function buildTeamCommandResults(ctx: GloomPluginContext, arg: string): CommandR
     results.push({
       id: `team:${team.id}`,
       label: teamLabel(team),
-      detail: `${describeTeam(team)} · members, invites, channels, settings`,
+      detail: `${describeTeam(team)} · feed, members, invites, channels, names, settings`,
       category,
       right: team.shortName,
       keywords: [team.name, team.shortName, team.slug],
@@ -263,12 +246,12 @@ export function registerTeamCommands(ctx: GloomPluginContext): void {
   ctx.registerCommand({
     id: "team",
     label: "Team",
-    description: "Your teams: members, invites, channels, settings",
-    keywords: ["team", "teams", "invite", "members", "channels", "collaborate", "share"],
+    description: "Your teams: feed, members, invites, channels, private names, settings",
+    keywords: ["team", "teams", "invite", "members", "channels", "feed", "activity", "private names", "collaborate", "share"],
     category: "navigation",
     shortcut: "TEAM",
     shortcutArg: {
-      placeholder: "[team | new | invite [@user|link] | members | channels | settings | leave | focus]",
+      placeholder: "[team | new | invite [link] | feed | members | channels | names | settings | leave | focus]",
       kind: "text",
       parse: (arg) => ({ query: arg.trim() }),
     },

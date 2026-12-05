@@ -1,35 +1,29 @@
 import type { GloomPlugin } from "../../../types/plugin";
 import { apiClient } from "../../../api-client";
 import { createGloomberbCloudCapabilities, createGloomberbCloudProvider } from "../../../sources/gloomberb-cloud";
-import { accountManagementModule } from "../account-management";
-import { buildoutModule } from "../buildout";
-import { chatModule } from "../chat";
-import {
-  CONGRESS_TRADES_PANE_ID,
-  CongressPane,
-} from "../congress-trades/pane";
-import { congressHeadless } from "../congress-trades/headless";
-import { cloudTweetsModule } from "../cloud-tweets";
+import { accountManagementModule } from "./account-management";
+import { chatModule } from "./chat";
 import { composeBuiltinPlugin, type PluginModule } from "../plugin-module";
 import { askgConversationListStore } from "./askg/conversation-store";
 import { ASKG_PANE_ID, ASKGPane } from "./askg/pane";
-import { askGloomQuestion, requestASKGPaneAttachment } from "./askg/pending-question";
+import { askGloomQuestion, requestASKGPaneAttachment, requestASKGProfileEdit } from "./askg/pending-question";
+import { openAskFullView, registerAskFullView } from "./askg/full-view";
 import { registerAskGloomPaneHandler } from "../../../ask-gloom/pane-request";
 import { registerCloudAuthCommands } from "./auth-commands";
 import { registerMcpConnectCommand } from "./mcp-connect/command";
 import { registerCloudUpgradeCommand } from "./upgrade-command";
 import { CloudUpgradeStatusWidget } from "./upgrade-status-widget";
-import { registerTrialOfferCommand, TrialOfferStatusWidget } from "./trial-offer-status-widget";
-import { OneTapPrompt } from "./one-tap/one-tap-prompt";
 import { CloudVerificationStatusWidget } from "./verification-status-widget";
-import { createPublicPaneShare } from "../shared/public-pane";
-import { teamModule } from "./team/module";
 import { registerMcpConnectSection } from "./mcp-connect/sections";
+import { teamModule } from "./team/module";
 import { TerminalControlSection } from "./terminal-relay/connect-section";
 import { terminalRelayGrants } from "./terminal-relay/grants";
 import { TerminalRelayStatusWidget } from "./terminal-relay/indicator";
 import { thesisModule } from "./thesis/module";
 import { askgLockNote } from "./askg/lock-note";
+import { loadCloudSiteMode, registerCloudPrompts } from "../../cloud-prompts";
+import { registerBuiltinCloudPromptUi } from "./prompt-ui";
+import { fireAndForget } from "../../../utils/fire-and-forget";
 
 function createCloudDataModule(): PluginModule {
   return {
@@ -48,27 +42,34 @@ function createCloudDataModule(): PluginModule {
   };
 }
 
-/**
- * Sign-in, upgrade and MCP setup commands, and the email verification,
- * upgrade and trial prompts, and the hosted terminal's Google One Tap, which
- * draws nothing in the status bar itself.
- */
+let removeCloudPrompts: (() => void) | null = null;
+let removeCloudPromptUi: (() => void) | null = null;
+
+/** Sign-in, upgrade and MCP setup commands, and the email verification and upgrade prompts. */
 const cloudAccountModule: PluginModule = {
   slots: {
     "status:widget": () => (
       <>
         <CloudVerificationStatusWidget />
         <CloudUpgradeStatusWidget />
-        <TrialOfferStatusWidget />
-        <OneTapPrompt />
       </>
     ),
   },
   setup: (ctx) => {
+    removeCloudPrompts?.();
+    removeCloudPrompts = registerCloudPrompts();
+    removeCloudPromptUi?.();
+    removeCloudPromptUi = registerBuiltinCloudPromptUi();
+    fireAndForget(loadCloudSiteMode(), "cloud.site-mode");
     registerCloudAuthCommands(ctx);
     registerCloudUpgradeCommand(ctx);
-    registerTrialOfferCommand(ctx);
     registerMcpConnectCommand(ctx);
+  },
+  dispose: () => {
+    removeCloudPromptUi?.();
+    removeCloudPromptUi = null;
+    removeCloudPrompts?.();
+    removeCloudPrompts = null;
   },
 };
 
@@ -76,6 +77,8 @@ const ASKG_TEMPLATE_ID = "askg-pane";
 
 /** While Ask Gloom is on, every pane offers to be asked about. */
 let removeAskGloomPaneHandler: (() => void) | null = null;
+/** Ask as a full view of the desktop app, where the profile turned its tab on. */
+let removeAskFullView: (() => void) | null = null;
 
 const askgModule: PluginModule = {
   setup(ctx) {
@@ -88,17 +91,34 @@ const askgModule: PluginModule = {
       requestASKGPaneAttachment(attachment);
       ctx.createPaneFromTemplate(ASKG_TEMPLATE_ID);
     });
+    removeAskFullView?.();
+    removeAskFullView = registerAskFullView(ctx, ASKG_PANE_ID);
+    ctx.registerCommand({
+      id: "askg-profile",
+      label: "Tell Gloom About You",
+      description: "The markets you follow, how you invest, your horizon: Ask Gloom reads it with every question",
+      keywords: ["ask", "gloom", "about", "you", "profile", "personal", "markets", "style", "horizon", "assistant", "ai"],
+      category: "config",
+      execute: () => {
+        // Ask Gloom asks once it is open: on its tab where that is on, else in its window.
+        requestASKGProfileEdit();
+        ctx.createPaneFromTemplate(ASKG_TEMPLATE_ID);
+      },
+    });
   },
   dispose() {
     removeAskGloomPaneHandler?.();
     removeAskGloomPaneHandler = null;
+    removeAskFullView?.();
+    removeAskFullView = null;
   },
   panes: [{
     id: ASKG_PANE_ID,
     reportFreshness: { status: "not-a-feed", basis: "generated answer", local: true },
     reportLockNote: askgLockNote,
-    // Without a session the wall is all there is, so `fn ASKG` prints it at once.
+    // Without a session the wall is all there is, so `fn ASKG` prints it at once, and the catalog says so.
     signInWall: true,
+    reportRequirements: ["Free Gloom sign-in"],
     name: "Ask Gloom",
     personalData: "messages",
     icon: "K",
@@ -125,6 +145,9 @@ const askgModule: PluginModule = {
       // The question is handed to the pane directly, so it is never persisted
       // with the layout and never replayed on the next launch.
       askGloomQuestion(options?.arg ?? "");
+      // With the Ask tab on, the question (or the pane asked about) goes
+      // there, and no window opens over the layout.
+      if (openAskFullView()) return null;
       // One assistant: a second question focuses the conversation already open
       // and asks there instead of stacking another pane.
       return { placement: "floating", instanceId: "askg:main" };
@@ -133,10 +156,8 @@ const askgModule: PluginModule = {
 };
 
 /**
- * Remote control from the Gloom Cloud MCP: which assistants were approved
- * live with the profile, and the status chip shows one at work. The relay
- * itself is mounted by the app (terminal-relay/host.tsx) and stays off while
- * this plugin is.
+ * Remote control from the Gloom Cloud MCP: which assistants were approved live with the profile, and
+ * the status chip shows one at work.
  */
 let removeTerminalControlSection: (() => void) | null = null;
 
@@ -160,35 +181,6 @@ const terminalRelayModule: PluginModule = {
   },
 };
 
-const congressTradesModule: PluginModule = {
-  panes: [{
-    id: CONGRESS_TRADES_PANE_ID,
-    name: "Congress",
-    icon: "G",
-    component: CongressPane,
-    defaultPosition: "right",
-    defaultMode: "floating",
-    defaultFloatingSize: { width: 112, height: 30 },
-    tableExport: true,
-  }],
-  paneTemplates: [{
-    id: "congress-trades-pane",
-    paneId: CONGRESS_TRADES_PANE_ID,
-    label: "Congress Trades",
-    description: "Track newly disclosed House and Senate periodic transaction reports.",
-    keywords: ["congress", "house", "senate", "trades", "ptr", "stock", "disclosures"],
-    shortcut: { prefix: "CG", argPlaceholder: "ticker", argKind: "ticker", argOptional: true },
-    headless: congressHeadless,
-    createInstance: (_context, options) => {
-      const symbol = (options?.symbol ?? options?.arg)?.trim().toUpperCase();
-      return symbol
-        ? { instanceId: `${CONGRESS_TRADES_PANE_ID}:${symbol}`, title: `Congress ${symbol}`, placement: "floating", settings: { ticker: symbol } }
-        : { placement: "floating" };
-    },
-    publicShare: createPublicPaneShare("Congress Trades"),
-  }],
-};
-
 export function createGloomberbCloudPlugin(): GloomPlugin {
   return composeBuiltinPlugin({
     id: "gloomberb-cloud",
@@ -197,8 +189,6 @@ export function createGloomberbCloudPlugin(): GloomPlugin {
     description: "Free market, macro, and chat services. Chat requires signup.",
     toggleable: true,
     order: 10,
-    // TheBuildout's panes read its API directly.
-    hosts: ["api.thebuildout.ai"],
     modules: [
       createCloudDataModule(),
       chatModule,
@@ -208,9 +198,6 @@ export function createGloomberbCloudPlugin(): GloomPlugin {
       cloudAccountModule,
       askgModule,
       terminalRelayModule,
-      buildoutModule,
-      congressTradesModule,
-      cloudTweetsModule,
     ],
   });
 }

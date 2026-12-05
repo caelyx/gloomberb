@@ -1,4 +1,5 @@
 import type { AppConfig } from "../../../types/config";
+import { includedBrokerAccounts } from "../../../brokers/account-choice";
 import { updateKeybindingsConfig } from "../../../app/keybindings/config";
 import { recordCommandBarOpen } from "../../../app/command-bar-intro";
 import { resolveTickerFinancialsQuoteState } from "../../../market-data/quotes/resolution";
@@ -24,6 +25,8 @@ import {
   syncConfigActiveLayoutState,
   withFocusedPane,
 } from "./layout";
+import { keepBusyPanes } from "./busy-panes";
+import { reduceFullView } from "./full-view";
 import { reduceLayoutAction } from "./layout-reducer";
 import { paneStateChoiceKeys, pluginChoiceKey, withPaneChoices } from "./pane-choices";
 import type { AppAction, AppState, CollectionSortPreference, PaneRuntimeState } from "./types";
@@ -41,6 +44,8 @@ export {
 };
 export type { AppAction, AppState, CollectionSortPreference, PaneRuntimeState };
 
+const defaultInputCaptureOwner = {};
+
 /** One more open of the empty command bar; past the introduction the count stays put. */
 function countEmptyCommandBarOpen(state: AppState): AppState {
   const commandBarOpens = recordCommandBarOpen(state.config.commandBarOpens);
@@ -50,6 +55,13 @@ function countEmptyCommandBarOpen(state: AppState): AppState {
 }
 
 export function appReducer(state: AppState, action: AppAction): AppState {
+  // A pane at work goes along when another layout takes the screen, or the
+  // change would release it with its work (busy-panes.ts). A full view gives
+  // the window back to a layout that is chosen or shown a pane (full-view.ts).
+  return reduceFullView(state, keepBusyPanes(state, reduceAppAction(state, action), action), action);
+}
+
+function reduceAppAction(state: AppState, action: AppAction): AppState {
   const layoutState = reduceLayoutAction(state, action);
   if (layoutState) return layoutState;
 
@@ -197,14 +209,17 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, refreshing };
     }
 
-    case "SET_BROKER_ACCOUNTS":
+    case "SET_BROKER_ACCOUNTS": {
+      // An account the user left out of the profile is shown nowhere, whoever read it.
+      const instance = state.config.brokerInstances.find((entry) => entry.id === action.instanceId);
       return {
         ...state,
         brokerAccounts: {
           ...state.brokerAccounts,
-          [action.instanceId]: action.accounts,
+          [action.instanceId]: instance ? includedBrokerAccounts(instance, action.accounts) : action.accounts,
         },
       };
+    }
 
     case "SET_BROKER_SYNC_ERROR": {
       if (!state.config.brokerInstances.some((instance) => instance.id === action.instanceId)) return state;
@@ -247,8 +262,15 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         : { ...state, config };
     }
 
-    case "SET_INPUT_CAPTURED":
-      return { ...state, inputCaptured: action.captured };
+    case "SET_INPUT_CAPTURED": {
+      const owner = action.owner ?? defaultInputCaptureOwner;
+      const owners = state.inputCaptureOwners ?? (state.inputCaptured ? [defaultInputCaptureOwner] : []);
+      const inputCaptureOwners = new Set(owners);
+      if (inputCaptureOwners.has(owner) === action.captured) return state;
+      if (action.captured) inputCaptureOwners.add(owner);
+      else inputCaptureOwners.delete(owner);
+      return { ...state, inputCaptureOwners, inputCaptured: inputCaptureOwners.size > 0 };
+    }
 
     case "SET_EXCHANGE_RATE": {
       const exchangeRates = new Map(state.exchangeRates);
@@ -361,6 +383,14 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "CHOOSE_PANE_STATE":
       return withPaneChoices(state, action.paneId, [action.key]);
 
+    case "SET_PANE_BUSY": {
+      if ((state.busyPaneIds?.has(action.paneId) ?? false) === action.busy) return state;
+      const busyPaneIds = new Set(state.busyPaneIds);
+      if (action.busy) busyPaneIds.add(action.paneId);
+      else busyPaneIds.delete(action.paneId);
+      return { ...state, busyPaneIds: busyPaneIds.size > 0 ? busyPaneIds : undefined };
+    }
+
     default:
       return state;
   }
@@ -407,5 +437,7 @@ export function createInitialState(config: AppConfig, sessionSnapshot: AppSessio
     updateCheckInProgress: false,
     updateNotice: null,
     layoutHistory: {},
+    // Where the app was closed; it shows only while that full view is on offer.
+    activeFullViewId: sessionSnapshot?.activeFullViewId ?? null,
   };
 }

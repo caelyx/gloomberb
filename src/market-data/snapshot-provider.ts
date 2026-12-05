@@ -173,10 +173,7 @@ export function createSnapshotDataProvider(snapshot: SnapshotMarketData, fallbac
     return { ...valid, resolution: captured.resolution };
   };
   const detailedPoints = (points: PricePoint[], start: Date, end: Date, symbol: string, exchange?: string, context?: MarketDataRequestContext) => {
-    // A saved chart's leading bars are calculation input, including the seed
-    // for recursive studies. Re-clipping them to a nominal warmup duration can
-    // change the saved result across exchange closures. The resolver still
-    // clips displayed output to its viewport; future bars are never included.
+    // A saved chart's leading bars are calculation input, including the seed for recursive studies.
     const hasBuffer = Array.isArray(intraday(symbol, exchange, context)?.bufferedPoints);
     return points.filter(point => (hasBuffer || getPricePointTimestamp(point) >= +start) && getPricePointTimestamp(point) < +end);
   };
@@ -243,12 +240,13 @@ export function createSnapshotDataProvider(snapshot: SnapshotMarketData, fallbac
       return fallback.getOptionsChain(symbol, exchange, expirationDate, context);
     },
     async getPriceHistory(symbol, exchange, range, context) {
-      const captured = history(symbol, exchange, undefined, context);
+      // A read asked afresh (what became of a listing with no quote, `loadNoQuoteEnding`) is the source's, not the capture's.
+      const captured = context?.cacheMode === "refresh" ? undefined : history(symbol, exchange, undefined, context);
       return captured ? clipPriceHistoryToRange(captured.points, range)
         : (await fetchHistoryResult(fallback, symbol, exchange, { kind: "range", range }, context))!.points;
     },
     async getPriceHistoryWithMetadata(symbol, exchange, range, context) {
-      const captured = history(symbol, exchange, undefined, context);
+      const captured = context?.cacheMode === "refresh" ? undefined : history(symbol, exchange, undefined, context);
       if (captured) return { ...captured, points: clipPriceHistoryToRange(captured.points, range), resolution: captured.resolution ?? null };
       return (await fetchHistoryResult(fallback, symbol, exchange, { kind: "range", range }, context))!;
     },

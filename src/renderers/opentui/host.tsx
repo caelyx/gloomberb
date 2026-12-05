@@ -14,6 +14,7 @@ import { provideKittyServices } from "./kitty-services";
 import { setTerminalReportsControlKeys } from "../../app/keybindings/terminal-keys";
 import { captureRendererFrame } from "./frame-capture";
 import { createFrameHits } from "./frame-hits";
+import { setSavedCopyFrameGate } from "../../data/pane-saved-copies";
 import {
   createTimerFrameDriver,
   installMarketDataFrameDriver,
@@ -24,6 +25,13 @@ import {
 export { useKeyboard, useTerminalDimensions };
 
 const terminalMedia = createTerminalMediaReaper({ stateFile: terminalMediaStateFile() });
+
+/** Frames a second while something follows the pointer: what the fastest common displays show. */
+const POINTER_FRAME_RATE = 120;
+
+function isRemoteSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return [env.SSH_CONNECTION, env.SSH_CLIENT, env.SSH_TTY].some((value) => (value ?? "").trim() !== "");
+}
 
 export interface OpenTuiHost {
   renderer: CliRenderer;
@@ -116,6 +124,24 @@ export async function createOpenTuiHost(): Promise<OpenTuiHost> {
     enableMouseMovement: true,
   });
   const root = createRoot(renderer);
+  let pendingSavedCopyFrame: PromiseWithResolvers<void> | null = null;
+  const finishSavedCopyFrame = () => {
+    const pending = pendingSavedCopyFrame;
+    pendingSavedCopyFrame = null;
+    pending?.resolve();
+  };
+  setSavedCopyFrameGate(() => {
+    if (!pendingSavedCopyFrame) {
+      pendingSavedCopyFrame = Promise.withResolvers<void>();
+      renderer.requestRender();
+    }
+    return pendingSavedCopyFrame.promise;
+  });
+  renderer.on("frame", finishSavedCopyFrame);
+  renderer.once("destroy", () => {
+    setSavedCopyFrameGate(null);
+    finishSavedCopyFrame();
+  });
   // Every mounted ScrollBox listens for `selection` and many components for
   // `resize`, so the counts grow with the panes on screen (14 and 18 with one
   // DES open at 80x24) and fall back when they close. Node's default warning
@@ -127,12 +153,14 @@ export async function createOpenTuiHost(): Promise<OpenTuiHost> {
   renderer.on("capabilities", (capabilities: { kitty_keyboard?: boolean } | null) => {
     setTerminalReportsControlKeys(capabilities?.kitty_keyboard === true);
   });
-  // Streamed quotes apply and notify on one clock of up to 10 Hz: every
-  // visible row stays live while a burst of ticks costs one terminal redraw,
-  // and a layout whose redraws are expensive gets fewer of them.
+  // Streamed quotes apply and notify at most four times a second: a burst
+  // costs one redraw, and an expensive layout gets fewer still.
   installMarketDataFrameDriver(withLoadPacing(createTimerFrameDriver(TERMINAL_DATA_FRAME_INTERVAL_MS)));
   const stopInteractionPerformanceRecorder = installInteractionPerformanceRecorder(renderer);
   renderer.once("destroy", stopInteractionPerformanceRecorder);
+  // What is following the pointer now, and the pace to go back to when nothing is.
+  let pointerFollowers = 0;
+  let restingMaxFps: number | null = null;
 
   const rendererHost: RendererHost = {
     requestExit: () => renderer.destroy(),
@@ -258,6 +286,23 @@ export async function createOpenTuiHost(): Promise<OpenTuiHost> {
       if (typeof capture === "function") {
         capture.call(renderer, renderable);
       }
+    },
+    followPointer() {
+      if (pointerFollowers === 0 && !isRemoteSession() && renderer.maxFps < POINTER_FRAME_RATE) {
+        restingMaxFps = renderer.maxFps;
+        renderer.maxFps = POINTER_FRAME_RATE;
+      }
+      pointerFollowers += 1;
+      let following = true;
+      return () => {
+        if (!following) return;
+        following = false;
+        pointerFollowers -= 1;
+        if (pointerFollowers === 0 && restingMaxFps !== null) {
+          renderer.maxFps = restingMaxFps;
+          restingMaxFps = null;
+        }
+      };
     },
     write(data) {
       if (renderer.isDestroyed) return false;

@@ -1,10 +1,7 @@
 import type { CloudShortRate } from "../api-client/types";
+import { signedFixed } from "../utils/format";
 
-/**
- * An FX forward implied by covered interest parity: the spot carried by each
- * currency's short rate over the tenor. Not a dealer's quote, and said so
- * wherever it is shown.
- */
+/** An FX forward implied by covered interest parity: the spot carried by each currency's short rate over the tenor. */
 
 /** What every forward says about itself. */
 export const IMPLIED_FORWARD_LABEL = "implied by rates, not a dealer quote";
@@ -20,11 +17,7 @@ export interface ForwardTenor {
   days: number;
 }
 
-/**
- * A tenor as days (`30d`), weeks (`4w`), months (`3m`) or years (`1y`). Months
- * and years count calendar days from `today` to the same day that many months
- * on (the month's last day when it has no such day), as a dated forward runs.
- */
+/** A tenor as days (`30d`), weeks (`4w`), months (`3m`) or years (`1y`). */
 export function parseForwardTenor(text: string, today: Date = new Date()): ForwardTenor | { error: string } {
   const match = /^\s*(\d{1,3})\s*([dwmy])\s*$/i.exec(text);
   if (!match) return { error: `"${text}" is not a tenor; write it as days, weeks, months or years, such as 30d, 2w, 3m or 1y.` };
@@ -144,8 +137,7 @@ function formatRatePercent(value: number): string {
 
 /** `+0.2416%`, signed, to four decimals. */
 export function formatSignedPercent(value: number, decimals = 4): string {
-  const fixed = value.toFixed(decimals);
-  return `${value >= 0 ? "+" : ""}${fixed}%`;
+  return `${signedFixed(value, decimals)}%`;
 }
 
 /** Forward points to a tenth of a point, signed: `+430.6`. */

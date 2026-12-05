@@ -14,7 +14,7 @@ export type AppPluginStateStorePort = Pick<
   "get" | "set" | "delete" | "keys" | "clear"
 > & Partial<Pick<PluginStateStore, "getStrict">>;
 
-export type AppResourceStorePort = Pick<ResourceStore, "get" | "list" | "set" | "delete">;
+export type AppResourceStorePort = Pick<ResourceStore, "get" | "list" | "set" | "delete" | "setProResourceAccess">;
 export type AppSessionStorePort = Pick<SessionStore, "get" | "set" | "delete">;
 
 export interface AppPersistencePort {
@@ -42,12 +42,7 @@ export interface AppRuntimeServices {
 export interface AppServicesFactoryOptions {
   config: AppConfig;
   plugins: readonly GloomPlugin[];
-  /**
-   * The entries behind the external plugins in `plugins`. One of them failing
-   * to register is recorded on its entry and shown in the marketplace; without
-   * this list the runtime cannot tell it apart from a built-in, whose failure
-   * is a bug that should stop startup.
-   */
+  /** The entries behind the external plugins in `plugins`. */
   externalPlugins?: readonly LoadedExternalPlugin[];
 }
 

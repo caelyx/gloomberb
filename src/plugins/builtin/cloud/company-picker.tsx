@@ -1,20 +1,7 @@
-/**
- * "Which companies do you follow?", asked once of a brand-new account whose
- * lists are still the ones the app seeded. Alerts on the seeded tickers bring
- * about 3.5% of idle people back, against 8.8% for tickers they chose and
- * 13.5% for positions, and the Monday brief only covers chosen tickers. So
- * the picks go on the watchlist and the seeded names nobody picked come off:
- * the list becomes theirs, and the server can tell (fewer than 7 starters
- * left means the list was made by hand).
- *
- * The native onboarding already asks for a holding or a followed company, so
- * this is for everyone who signs up without it, which is most people: the web
- * terminal and sign-ups from gloom.sh. It uses the onboarding's card so the
- * two read as one product.
- */
+/** "Which companies do you follow?", asked once of a brand-new account whose lists are still the ones the app seeded. */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiClient, type AuthUser } from "../../../api-client";
-import { useKeybindings } from "../../../app/keybindings";
+import { matchesNavigationKey, useKeybindings, type NavigationAction } from "../../../app/keybindings";
 import { resolveCompanyLogoSrc } from "../../../components/company-logo";
 import {
   keyReachesPastOnboardingModal,
@@ -29,6 +16,7 @@ import { Button } from "../../../components/ui/button";
 import { cardSurfaceStyle } from "../../../components/ui/card";
 import { TextField, fieldFrameStyle } from "../../../components/ui/fields";
 import { ListView, type ListViewItem } from "../../../components/ui/list-view";
+import { LogoInitial } from "../../../components/ui/logo-mark";
 import { t, tf } from "../../../i18n";
 import { useAppLanguage } from "../../../i18n/react";
 import { useShortcut } from "../../../react/input";
@@ -87,11 +75,10 @@ export interface CompanyPick {
 }
 
 /**
- * Whether this account still has only what the app seeded: nothing in a
- * portfolio (holding or followed) and a watchlist that is empty or the
- * untouched starter list.
+ * Whether this account still has only what the app seeded: nothing in a portfolio (holding or
+ * followed) and a watchlist that is empty or the untouched starter list.
  */
-export function needsCompanyPicks(tickers: Iterable<TickerRecord>, watchlistId: string | undefined): boolean {
+function needsCompanyPicks(tickers: Iterable<TickerRecord>, watchlistId: string | undefined): boolean {
   let starters = 0;
   for (const ticker of tickers) {
     if (ticker.metadata.portfolios.length > 0 || ticker.metadata.positions.length > 0) return false;
@@ -102,7 +89,7 @@ export function needsCompanyPicks(tickers: Iterable<TickerRecord>, watchlistId: 
   return starters === 0 || starters >= SEEDED_LIST_MIN_STARTERS;
 }
 
-export function isNewAccount(user: Pick<AuthUser, "createdAt"> | null, now = Date.now()): boolean {
+function isNewAccount(user: Pick<AuthUser, "createdAt"> | null, now = Date.now()): boolean {
   const created = user?.createdAt ? Date.parse(user.createdAt) : Number.NaN;
   return Number.isFinite(created) && now - created >= 0 && now - created < NEW_ACCOUNT_MS;
 }
@@ -115,7 +102,7 @@ export interface CompanyPickPlan {
 }
 
 /** The writes that make the watchlist the picks, minus seeded names nobody picked. */
-export function planCompanyPicks(
+function planCompanyPicks(
   tickers: ReadonlyMap<string, TickerRecord>,
   watchlistId: string,
   picks: readonly CompanyPick[],
@@ -168,6 +155,7 @@ function selectionHint(picks: readonly CompanyPick[]) {
 /** Logo tile for the desktop card; the first letter stands in until it loads. */
 function LogoTile({ symbol, assetCategory, size }: { symbol: string; assetCategory?: string; size: number }) {
   const colors = useThemeColors();
+  const { cellHeightPx = 18 } = useUiCapabilities();
   const src = resolveCompanyLogoSrc({ symbol, assetCategory });
   const tile = {
     width: size,
@@ -177,12 +165,8 @@ function LogoTile({ symbol, assetCategory, size }: { symbol: string; assetCatego
     overflow: "hidden",
     backgroundColor: "var(--gloom-hover-fill)",
   } as const;
-  // The letter is a stand-in for a picture, fitted to the tile it fills.
-  const letter = (
-    <Text fg={colors.textMuted} attributes={TextAttributes.BOLD} style={{ fontSize: Math.round(size * 0.45) }}>
-      {symbol.charAt(0)}
-    </Text>
-  );
+  // The letter is a stand-in for a picture, drawn as every logo tile's initial is on a tile this tall.
+  const letter = <LogoInitial name={symbol} tileRows={size / cellHeightPx} fg={colors.textMuted} />;
   if (!src) {
     return <Box alignItems="center" justifyContent="center" style={tile}>{letter}</Box>;
   }
@@ -260,7 +244,7 @@ function CompanyCard({
   );
 }
 
-export function CompanyPicker({
+function CompanyPicker({
   searchCompanies,
   onDone,
 }: {
@@ -343,10 +327,13 @@ export function CompanyPicker({
   // Required, so nothing behind the card takes a key. Arrows walk the grid
   // (or the results while searching), Space picks, Enter adds or finishes.
   useShortcut((event) => {
+    const navigate = (action: NavigationAction) => matchesNavigationKey(keybindings, action, event, {
+      allowEditable: true, defaultMatches: isPlainKey(event, action),
+    });
     const handled = ((): boolean => {
       if (showingResults) {
-        if (isPlainKey(event, "down")) { setResultIndex((index) => Math.min(results.length - 1, index + 1)); return true; }
-        if (isPlainKey(event, "up")) { setResultIndex((index) => Math.max(0, index - 1)); return true; }
+        if (navigate("down")) { setResultIndex((index) => Math.min(results.length - 1, index + 1)); return true; }
+        if (navigate("up")) { setResultIndex((index) => Math.max(0, index - 1)); return true; }
         if (isPlainKey(event, "enter", "return")) {
           const result = results[resultIndex];
           if (result) addResult(result);
@@ -362,10 +349,10 @@ export function CompanyPicker({
         });
         return true;
       };
-      if (isPlainKey(event, "right")) return move(1);
-      if (isPlainKey(event, "left")) return move(-1);
-      if (isPlainKey(event, "down")) return move(desktop ? GRID_COLUMNS : 6);
-      if (isPlainKey(event, "up")) return move(desktop ? -GRID_COLUMNS : -6);
+      if (navigate("right")) return move(1);
+      if (navigate("left")) return move(-1);
+      if (navigate("down")) return move(desktop ? GRID_COLUMNS : 6);
+      if (navigate("up")) return move(desktop ? -GRID_COLUMNS : -6);
       if (isPlainKey(event, "space", " ") && cursor !== null) {
         const suggestion = COMPANY_SUGGESTIONS[cursor];
         if (suggestion) toggleSuggestion(suggestion);

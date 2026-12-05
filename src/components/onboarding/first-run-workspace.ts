@@ -12,12 +12,11 @@ import { MAX_DESK_PICKS, type DeskKey } from "../../layout/desk-keys";
 import { DESKS, isDeskKey } from "../../layout/desks";
 import { buildDockStack } from "../../layout/pane-manager/dock-stack";
 import { SEEDED_LIST_MIN_STARTERS, STARTER_SYMBOLS } from "../../tickers/starter-symbols";
+import { slugifyName } from "../../utils/slugify";
 
 /**
- * The watchlist a first run lands with: the two index ETFs and the names most
- * people recognize, capped so the pane reads at a glance. Startup already
- * seeds a longer default list; this trims it to the cap and drops anything
- * the user holds, since holdings live in the heatmap next to it.
+ * The watchlist a first run lands with: the two index ETFs and the names most people recognize, capped
+ * so the pane reads at a glance.
  */
 export const FIRST_RUN_WATCHLIST: ReadonlyArray<Pick<TickerMetadata, "ticker" | "name" | "exchange" | "assetCategory">> = [
   { ticker: "SPY", name: "SPDR S&P 500 ETF", exchange: "NYSEARCA", assetCategory: "ETF" },
@@ -30,7 +29,7 @@ export const FIRST_RUN_WATCHLIST: ReadonlyArray<Pick<TickerMetadata, "ticker" | 
 ];
 const FIRST_RUN_WATCHLIST_SIZE = 7;
 
-export const FIRST_RUN_PANE_IDS = {
+const FIRST_RUN_PANE_IDS = {
   heatmap: "portfolio-list:home-heatmap",
   watchlist: "portfolio-list:home-watchlist",
   chart: "chart-composer:home",
@@ -48,6 +47,33 @@ export interface FirstRunPick {
   symbol: string;
   /** A suggestion the app has no ticker for yet: what its ticker is created with. */
   seed?: FirstRunTickerSeed;
+}
+
+/** The list a profile starts with (`createDefaultConfig`), which the first run fills when it holds nothing. */
+const STOCK_WATCHLIST = { id: "watchlist", name: "Watchlist" } as const;
+/** What the starter list is called when the user's own list already has the stock list's name. */
+const STARTER_WATCHLIST_NAME = "Starters";
+
+/** The watchlist the first run fills with its starter names, and the config that holds it. */
+export function firstRunWatchlist(
+  config: AppConfig,
+  tickers: ReadonlyMap<string, TickerRecord>,
+): { config: AppConfig; watchlistId: string } {
+  const first = config.watchlists[0];
+  if (!first) return { config: { ...config, watchlists: [{ ...STOCK_WATCHLIST }] }, watchlistId: STOCK_WATCHLIST.id };
+  const members = new Set([...tickers.values()]
+    .filter((ticker) => ticker.metadata.watchlists.includes(first.id))
+    .map((ticker) => ticker.metadata.ticker));
+  const appsOwn = members.size === 0
+    ? first.id === STOCK_WATCHLIST.id && first.name === STOCK_WATCHLIST.name
+    : members.size >= SEEDED_LIST_MIN_STARTERS && [...members].every((symbol) => STARTER_SYMBOLS.has(symbol));
+  if (appsOwn) return { config, watchlistId: first.id };
+  const taken = (name: string) => config.watchlists.some((watchlist) => watchlist.name.toLowerCase() === name.toLowerCase());
+  const name = taken(STOCK_WATCHLIST.name) ? STARTER_WATCHLIST_NAME : STOCK_WATCHLIST.name;
+  const base = slugifyName(name, "watchlist");
+  let id = base;
+  for (let suffix = 2; config.watchlists.some((watchlist) => watchlist.id === id); suffix += 1) id = `${base}-${suffix}`;
+  return { config: { ...config, watchlists: [...config.watchlists, { id, name }] }, watchlistId: id };
 }
 
 export interface FirstRunWatchlistPlan {
@@ -133,6 +159,9 @@ export function planFirstRunWatchlist(
  * "Main P...". 120x36 and up keep all five side by side.
  */
 const COMPACT_HOME_BELOW = { width: 100, height: 30 } as const;
+
+/** The list column's share of a compact Home's width, beside the chart. */
+export const COMPACT_HOME_LIST_SHARE = 0.42;
 
 /** The left column's share an empty portfolio keeps on a full-size Home: its empty state and footer at 120x36 (dock-tree.ts rounds it to rows). */
 const EMPTY_PORTFOLIO_SHARE = 0.2;
@@ -235,7 +264,7 @@ export function buildFirstRunLayout({
     const [list, other] = holdings
       ? [FIRST_RUN_PANE_IDS.heatmap, FIRST_RUN_PANE_IDS.watchlist]
       : [FIRST_RUN_PANE_IDS.watchlist, FIRST_RUN_PANE_IDS.heatmap];
-    const top = { kind: "split" as const, axis: "horizontal" as const, ratio: 0.42,
+    const top = { kind: "split" as const, axis: "horizontal" as const, ratio: COMPACT_HOME_LIST_SHARE,
       first: { kind: "pane" as const, instanceId: list }, second: { kind: "pane" as const, instanceId: FIRST_RUN_PANE_IDS.chart } };
     const below = buildDockStack([...(secondary ? [secondary.instanceId] : []), ...readIds, other]);
     return {

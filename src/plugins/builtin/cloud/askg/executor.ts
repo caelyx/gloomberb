@@ -47,7 +47,7 @@ import {
   type InProcessRemoteControlHandler,
 } from "./undo";
 import { logFailure } from "../../../../utils/log-failure";
-import { describeConfirmedOperation, planUiCall, UiCallRefusal, type UiCallPlan } from "../terminal-relay/policy";
+import { describeConfirmedOperation, FieldEdits, planUiCall, UiCallRefusal, type UiCallPlan } from "../terminal-relay/policy";
 
 interface HeadlessExecution {
   result: unknown;
@@ -109,11 +109,7 @@ export const CONFIRMATION_WAITING_NOTE = "Gloom is waiting for the person to ans
  */
 export type ASKGToolPreview =
   | { kind: "change"; summary: string; confirmKey: string }
-  /**
-   * Nothing would change (already on the list), so there is nothing to
-   * approve. The operation checks again when it runs and asks in the app
-   * itself if that is no longer so.
-   */
+  /** Nothing would change (already on the list), so there is nothing to approve. */
   | { kind: "no-change" }
   /** The app refuses the call as asked. */
   | { kind: "refusal"; message: string };
@@ -125,10 +121,7 @@ export interface ASKGToolExecutor {
   ): Promise<ToolResultPayload>;
   /** Null when the call has no dry run that says more than its arguments. */
   preview?(call: ASKGToolCallEvent, signal?: AbortSignal): Promise<ASKGToolPreview | null>;
-  /**
-   * Null when the policy has nothing to add for the call. Throws when it
-   * cannot tell (the screen could not be read): the call does not run.
-   */
+  /** Null when the policy has nothing to add for the call. */
   gate(call: ASKGToolCallEvent, options: { promptOpen: boolean; signal?: AbortSignal }): Promise<ASKGToolGate | null>;
   undo(token: string, signal?: AbortSignal): Promise<AppliedUndo>;
 }
@@ -160,11 +153,7 @@ function encodedSize(value: unknown): number {
 /** Room left for the note that says what was trimmed. */
 const TRIM_NOTE_RESERVE_BYTES = 1_024;
 
-/**
- * Keeps the posted payload under the server's byte cap. An oversized result
- * loses rows (one text value is cut only when no list can shrink), so what
- * reaches Gloom is still whole records and the note says what was shortened.
- */
+/** Keeps the posted payload under the server's byte cap. */
 function withBoundedPayload(payload: ToolResultPayload): ToolResultPayload {
   if (encodedSize(payload) <= MAX_TOOL_RESULT_BYTES) return payload;
 
@@ -397,6 +386,13 @@ export function createASKGToolExecutor(
     return response.data;
   };
 
+  // The fields set in the turn a call belongs to, for the confirmation of a press that sends them.
+  let turnEdits: { turnId: string; edits: FieldEdits } | null = null;
+  const editsOf = (turnId: string): FieldEdits => {
+    if (turnEdits?.turnId !== turnId) turnEdits = { turnId, edits: new FieldEdits() };
+    return turnEdits.edits;
+  };
+
   const gate = async (
     call: ASKGToolCallEvent,
     { promptOpen, signal }: { promptOpen: boolean; signal?: AbortSignal },
@@ -406,7 +402,7 @@ export function createASKGToolExecutor(
     if (binding?.kind !== "operation") return null;
     const read = (resource: string) => readResource(resource, signal);
     try {
-      const plan = await planUiCall(binding.operation, call.args, { read, promptOpen });
+      const plan = await planUiCall(binding.operation, call.args, { read, promptOpen, edits: editsOf(call.turnId) });
       if (plan) {
         return plan.confirm
           ? {

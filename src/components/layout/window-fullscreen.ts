@@ -1,52 +1,31 @@
 import { useSyncExternalStore } from "react";
+import { createListenerSet } from "../../utils/listeners";
 
 let windowFullscreen = false;
-const listeners = new Set<() => void>();
+let windowMaximized = false;
+const listeners = createListenerSet();
 
 /**
- * Whether the window hosting this view is in the platform's own fullscreen,
- * which is not the same as a pane being maximized inside the workspace. Only
- * the desktop host knows: a webview cannot see its window's style mask, and
- * macOS hides the traffic lights there, so the header has to stop holding
- * columns for controls that are no longer on screen.
+ * Whether the window hosting this view is in the platform's own fullscreen, which is not the same as a
+ * pane being maximized inside the workspace.
  */
 export function setWindowFullscreen(next: boolean): void {
   if (windowFullscreen === next) return;
   windowFullscreen = next;
-  for (const listener of [...listeners]) listener();
-}
-
-function isWindowFullscreen(): boolean {
-  return windowFullscreen;
-}
-
-function subscribeWindowFullscreen(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+  listeners.notify();
 }
 
 export function useWindowFullscreen(): boolean {
-  return useSyncExternalStore(subscribeWindowFullscreen, isWindowFullscreen, () => false);
+  return useSyncExternalStore(listeners.subscribe, () => windowFullscreen, () => false);
 }
 
-let windowMaximized = false;
-
-/**
- * Whether the window hosting this view is maximized. On Windows it then has
- * no edge to resize from, and its buttons run to the screen's top edge.
- */
+/** Whether the window hosting this view is maximized. */
 export function setWindowMaximized(next: boolean): void {
   if (windowMaximized === next) return;
   windowMaximized = next;
-  for (const listener of [...listeners]) listener();
-}
-
-function isWindowMaximized(): boolean {
-  return windowMaximized;
+  listeners.notify();
 }
 
 export function useWindowMaximized(): boolean {
-  return useSyncExternalStore(subscribeWindowFullscreen, isWindowMaximized, () => false);
+  return useSyncExternalStore(listeners.subscribe, () => windowMaximized, () => false);
 }

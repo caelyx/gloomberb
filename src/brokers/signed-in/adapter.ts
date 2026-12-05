@@ -1,10 +1,4 @@
-/**
- * The built-in adapter behind every signed-in broker profile. The connection
- * lives in the Gloom account, so a profile only names the backend broker
- * (see `profile.ts`) and every call goes to Gloom.
- * This runs wherever broker adapters run, the desktop's Bun process included,
- * so it never opens the connect dialog: failures say what to press instead.
- */
+/** The built-in adapter behind every signed-in broker profile. */
 import { apiClient } from "../../api-client";
 import { ApiRequestError } from "../../api-client/errors";
 import { openUrl } from "../../components/ui/external-link";
@@ -15,21 +9,20 @@ import type {
   BrokerAccount,
   BrokerExecution,
   BrokerOrder,
+  BrokerOrderClass,
   BrokerOrderPreview,
   BrokerOrderRequest,
   BrokerPortfolioPerformance,
   BrokerTradingCapabilities,
 } from "../../types/trading";
+import { excludedAccountIds } from "../account-choice";
 import { findSignedInBroker, refreshSignedInBrokersAndWait } from "./catalog";
 import type { SignedInBroker, SignedInBrokerConnection } from "./client";
 import { SIGNED_IN_BROKER_TYPE, signedInBrokerId } from "./profile";
 
 const METHOD = "Sign in";
 
-/**
- * The message Gloom wrote for the client. The request error's own `message`
- * has the error code appended to it, so this reads the body's field first.
- */
+/** The message Gloom wrote for the client. */
 function writtenMessage(error: ApiRequestError): string | null {
   const written = error.details?.message;
   if (typeof written === "string" && written.trim()) return written.trim();
@@ -192,6 +185,16 @@ function orderBody(request: BrokerOrderRequest): BrokerOrderRequest {
 
 const DIRECT_TIF = ["DAY"];
 
+/**
+ * A read of the profile's accounts, without those the user left out of it:
+ * Gloom then does not read their balances, positions or orders at all.
+ */
+function withAccountChoice(instance: BrokerInstanceConfig, path: string): string {
+  const excluded = [...excludedAccountIds(instance)];
+  if (excluded.length === 0) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}exclude=${excluded.map(encodeURIComponent).join(",")}`;
+}
+
 export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAdapterDeps> = {}): BrokerAdapter {
   const deps: SignedInBrokerAdapterDeps = {
     request: (broker, path, options) => apiClient.brokerRequest(broker, path, options),
@@ -209,6 +212,8 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
   const previews = new Map<string, { order: string; previewId: string; expiresAt: number }>();
   /** Direct mode: the broker's own id behind each order number the app holds, per profile. */
   const handles = new Map<string, Map<number, { accountId: string; brokerOrderId: string }>>();
+  /** The brackets and OCO pairs each account's own brokerage runs, per profile, as its last snapshot named them. */
+  const accountClasses = new Map<string, Map<string, BrokerOrderClass[]>>();
 
   const brokerName = (instance: BrokerInstanceConfig) =>
     deps.findBroker(signedInBrokerId(instance))?.name ?? instance.label;
@@ -253,7 +258,25 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
     }));
 
   const snapshot = (instance: BrokerInstanceConfig) =>
-    track(instance, () => get<PortfolioSnapshot>(instance, "/snapshot"));
+    track(instance, async () => {
+      const read = await get<PortfolioSnapshot>(instance, withAccountChoice(instance, "/snapshot"));
+      accountClasses.set(instance.id, new Map(read.accounts.map((account) => [account.accountId, account.orderClasses ?? []])));
+      return read;
+    });
+
+  /**
+   * Whether an account's own brokerage runs this bracket or OCO pair (an aggregator's accounts sit at different
+   * brokerages). An account no snapshot has named yet is read once; a failed read sends nothing.
+   */
+  const accountTakes = async (instance: BrokerInstanceConfig, accountId: string | undefined, orderClass: BrokerOrderClass) => {
+    if (!accountId) return false;
+    if (!accountClasses.get(instance.id)?.has(accountId)) {
+      await snapshot(instance).catch((error: unknown) => {
+        throw refused(error instanceof Error && error.message ? error.message : `${brokerName(instance)} accounts could not be read.`);
+      });
+    }
+    return accountClasses.get(instance.id)?.get(accountId)?.includes(orderClass) === true;
+  };
 
   /**
    * An order as the app holds it: this profile's, under this adapter, and
@@ -290,7 +313,7 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
     const known = handles.get(instance.id)?.get(orderId);
     if (known) return known;
     try {
-      for (const order of await get<BrokerOrder[]>(instance, "/orders")) ownOrder(instance, order);
+      for (const order of await get<BrokerOrder[]>(instance, withAccountChoice(instance, "/orders"))) ownOrder(instance, order);
     } catch (error) {
       throw refused(describeSignedInBrokerError(error, brokerName(instance)).message);
     }
@@ -318,8 +341,8 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
     if (!request.orderClass && (request.takeProfitPrice !== undefined || request.stopLossPrice !== undefined)) {
       throw refused("A take profit or stop loss needs a bracket or OCO order.");
     }
-    if (request.orderClass && !orders.orderClasses?.includes(request.orderClass)) {
-      throw refused(`${name} does not take ${request.orderClass === "oco" ? "OCO" : "bracket"} orders from Gloom.`);
+    if (request.orderClass && !orders.orderClasses?.includes(request.orderClass) && !await accountTakes(instance, request.accountId, request.orderClass)) {
+      throw refused(`${name} does not take ${request.orderClass === "oco" ? "OCO" : "bracket"} orders from Gloom${orders.orderClasses ? "" : " on this account"}.`);
     }
     if (request.orderType === "TRAIL" && !orders.trailing?.includes(request.trailingPercent !== undefined ? "percent" : "amount")) {
       throw refused(`${name} does not take this trailing stop from Gloom.`);
@@ -370,11 +393,11 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
     },
 
     listExecutions(instance) {
-      return getOptional<BrokerExecution[]>(instance, "/executions?period=DAYS_90", []);
+      return getOptional<BrokerExecution[]>(instance, withAccountChoice(instance, "/executions?period=DAYS_90"), []);
     },
 
     async listOpenOrders(instance) {
-      return (await getOptional<BrokerOrder[]>(instance, "/orders", [])).map((order) => ownOrder(instance, order));
+      return (await getOptional<BrokerOrder[]>(instance, withAccountChoice(instance, "/orders"), [])).map((order) => ownOrder(instance, order));
     },
 
     async previewOrder(instance, request) {
@@ -484,8 +507,11 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
         enabled: granted && switchedOn,
         orderTypes: [...orders.types],
         tif: orders.tif?.length ? [...orders.tif] : DIRECT_TIF,
+        ...(orders.extendedHours === true ? { extendedHours: true } : {}),
+        ...(orders.extendedHours === true && orders.extendedHoursTif?.length ? { extendedHoursTif: [...orders.extendedHoursTif] } : {}),
         ...(orders.orderClasses?.length ? { orderClasses: [...orders.orderClasses] } : {}),
         ...(orders.trailing?.length ? { trailing: [...orders.trailing] } : {}),
+        ...(orders.linkedOrders ? { linkedOrders: orders.linkedOrders } : {}),
         minQuantity: 1,
         quantityStep: 1,
         modify: true,
@@ -508,7 +534,7 @@ export function createSignedInBrokerAdapter(overrides: Partial<SignedInBrokerAda
       if (!directOrders(instance)) throw new Error(`${brokerName(instance)} gives no quotes to the ticket.`);
       const answer = await orderAction(instance, () => deps.request<SignedInBrokerQuote>(
         id,
-        `/quote?symbol=${encodeURIComponent(ticker.trim().toUpperCase())}`,
+        withAccountChoice(instance, `/quote?symbol=${encodeURIComponent(ticker.trim().toUpperCase())}`),
       ));
       const quote: Quote = {
         symbol: answer.symbol,

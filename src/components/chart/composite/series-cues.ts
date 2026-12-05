@@ -1,14 +1,9 @@
 import type { ResolvedSeries, SeriesStyle } from "../../../time-series/types";
 
-/**
- * What tells one line from another besides its colour, so a chart still reads
- * in greyscale and for colour-blind eyes. Each renderer draws its own form of
- * the same cue: the bitmap (kitty, desktop, web, `shot`) a dash pattern or a
- * heavier stroke, the cell fallback a different mark along the line, and the
- * legend a sample of whichever the plot shows next to the series name.
- */
+/** What tells one line from another besides its colour, so a chart still reads in greyscale and for colour-blind eyes. */
 export interface SeriesLineCue {
-  id: "solid" | "dashed" | "dotted" | "dash-dot" | "heavy";
+  /** The dash pattern, `heavy` before it at the wider stroke: `solid`, `heavy`, `dashed`, `heavy-dashed`. */
+  id: string;
   /** On and off lengths along the line in bitmap pixels; empty is a solid line. */
   dash: readonly number[];
   /** Stroke width in bitmap pixels. */
@@ -21,17 +16,34 @@ export interface SeriesLineCue {
 
 /** The plain line every single-line chart keeps. */
 const SOLID_LINE_THICKNESS = 1.5;
+/** The wider stroke: a second weight of each pattern, which a dash at the plain weight cannot be taken for. */
+const HEAVY_LINE_THICKNESS = 3;
 
 /**
- * Dash lengths allow for the stroke's round ends, which eat about its width
- * out of every gap: a 6 on, 5 off pattern reads as even dashes.
+ * One cue for every base series a chart can hold (MAX_CHART_SERIES), each its own dash and weight on
+ * the bitmap, its own mark in cells and its own legend sample, so no two lines of a comparison are told apart by colour alone: with five, the sixth line of `CMP MSFT,BRK.B,0700:HKEX,MC:EPA,SPY,ACWI` came back to the first's solid line, in a colour-blind theme too.
  */
 const LINE_CUES: readonly SeriesLineCue[] = [
   { id: "solid", dash: [], thickness: SOLID_LINE_THICKNESS, glyph: "•", sample: "──" },
   { id: "dashed", dash: [7, 6], thickness: SOLID_LINE_THICKNESS, glyph: "+", sample: "╌╌" },
   { id: "dotted", dash: [1, 4.5], thickness: 2, glyph: "×", sample: "┈┈" },
   { id: "dash-dot", dash: [9, 4.5, 1, 4.5], thickness: SOLID_LINE_THICKNESS, glyph: "o", sample: "─·" },
-  { id: "heavy", dash: [], thickness: 3, glyph: "*", sample: "━━" },
+  { id: "heavy", dash: [], thickness: HEAVY_LINE_THICKNESS, glyph: "*", sample: "━━" },
+  { id: "long-short", dash: [14, 5, 4, 5], thickness: SOLID_LINE_THICKNESS, glyph: "#", sample: "─╌" },
+  { id: "dash-dot-dot", dash: [9, 4.5, 1, 4.5, 1, 4.5], thickness: SOLID_LINE_THICKNESS, glyph: "=", sample: "─┈" },
+  { id: "heavy-dashed", dash: [8, 8], thickness: HEAVY_LINE_THICKNESS, glyph: "~", sample: "╍╍" },
+  { id: "loose-dotted", dash: [1, 9.5], thickness: 2, glyph: "^", sample: "··" },
+  { id: "long-dash", dash: [16, 6], thickness: SOLID_LINE_THICKNESS, glyph: "%", sample: "--" },
+  { id: "heavy-dotted", dash: [1, 7.5], thickness: HEAVY_LINE_THICKNESS, glyph: "@", sample: "┉┉" },
+  { id: "heavy-dash-dot", dash: [10, 7, 1, 7], thickness: HEAVY_LINE_THICKNESS, glyph: "&", sample: "━·" },
+  { id: "short-dash", dash: [3.5, 4.5], thickness: SOLID_LINE_THICKNESS, glyph: "§", sample: "┄┄" },
+  { id: "dash-dash-dot", dash: [7, 4.5, 7, 4.5, 1, 4.5], thickness: SOLID_LINE_THICKNESS, glyph: "±", sample: "╌·" },
+  { id: "heavy-long-short", dash: [15, 7, 5, 7], thickness: HEAVY_LINE_THICKNESS, glyph: "÷", sample: "━╍" },
+  { id: "heavy-dash-dot-dot", dash: [10, 7, 1, 7, 1, 7], thickness: HEAVY_LINE_THICKNESS, glyph: "¤", sample: "━┉" },
+  { id: "heavy-loose-dotted", dash: [1, 12], thickness: HEAVY_LINE_THICKNESS, glyph: ":", sample: "••" },
+  { id: "heavy-long-dash", dash: [17, 8], thickness: HEAVY_LINE_THICKNESS, glyph: "!", sample: "==" },
+  { id: "heavy-short-dash", dash: [4, 7], thickness: HEAVY_LINE_THICKNESS, glyph: "<", sample: "┅┅" },
+  { id: "heavy-dash-dash-dot", dash: [8, 7, 8, 7, 1, 7], thickness: HEAVY_LINE_THICKNESS, glyph: ">", sample: "╍·" },
 ];
 
 const LINE_STYLES = new Set<SeriesStyle>(["line", "step", "area", "band"]);
@@ -41,15 +53,13 @@ function isLineCueStyle(style: SeriesStyle): boolean {
 }
 
 /**
- * A cue for each line of a chart that draws two or more. Lines are counted in
- * legend order, hidden ones included, so hiding one does not restyle the
- * others; the first keeps the plain solid line. A chart with one line gets
- * none and looks as it always has.
+ * A cue for each line of a chart that draws two or more, or one beside bars (candles, OHLC): its
+ * legend entry then shows a line, not the dot the bars' entry has.
  */
 export function assignSeriesLineCues(series: readonly ResolvedSeries[]): ReadonlyMap<string, SeriesLineCue> {
   const lines = series.filter((entry) => isLineCueStyle(entry.style) && !entry.profile);
   const cues = new Map<string, SeriesLineCue>();
-  if (lines.length < 2) return cues;
+  if (lines.length < 2 && !(lines.length === 1 && series.some(seriesColorsDirection))) return cues;
   for (const entry of lines) {
     if (!cues.has(entry.id)) cues.set(entry.id, LINE_CUES[cues.size % LINE_CUES.length]!);
   }
@@ -60,10 +70,12 @@ export function assignSeriesLineCues(series: readonly ResolvedSeries[]): Readonl
 export function seriesCueCssBackground(cue: SeriesLineCue, color: string): string {
   if (cue.dash.length === 0) return color;
   // Half the bitmap lengths: the legend sample is drawn in CSS pixels at its own size.
+  // A heavy line's dot is as wide as its stroke, as its round ends draw it on the plot.
+  const least = cue.thickness >= HEAVY_LINE_THICKNESS ? 2 : 1;
   const stops: string[] = [];
   let at = 0;
   cue.dash.forEach((length, index) => {
-    const end = at + Math.max(1, length / 2 + (index % 2 === 0 ? 0.5 : -0.5));
+    const end = at + Math.max(least, length / 2 + (index % 2 === 0 ? 0.5 : -0.5));
     stops.push(`${index % 2 === 0 ? color : "transparent"} ${at}px ${end}px`);
     at = end;
   });

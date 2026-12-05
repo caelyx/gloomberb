@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type Dispatch } from "react";
-import { useShortcut } from "../react/input";
+import { useShortcut, type KeyEventLike } from "../react/input";
 import { useNativeRenderer, useRendererHost, useUiHost } from "../ui";
 import { useDialogState } from "../ui/dialog";
 import { useToastHost } from "../ui/toast";
@@ -10,13 +10,13 @@ import { findPaneInstance } from "../types/config";
 import type { ReleaseInfo } from "../updater";
 import { canRestartToApply, canRetryUpdate } from "../updater";
 import { coveredDockedPaneIds, getVisiblePaneCycleOrder } from "../components/layout/pane/cycle-order";
-import { requestFunctionHelp, useFunctionHelpHost } from "../plugins/builtin/help/function-card";
-import { buildRegistryHelpIndex, helpFunctionForPane } from "../plugins/builtin/help/function-index";
+import { requestFunctionHelp, useFunctionHelpHost } from "../plugins/builtin/app/help/function-card";
+import { buildRegistryHelpIndex, helpFunctionForPane } from "../plugins/builtin/app/help/function-index";
 import { recordFunctionOpen } from "../telemetry/usage-counts";
 import { createOneShots } from "../utils/one-shot";
 import { DOCS_PANE_TEMPLATE_ID } from "../docs/content";
 import { registerPaneDocsHandler } from "../docs/requests";
-import { isMoveDownShortcut, isMoveUpShortcut } from "../components/command-bar/keyboard-handlers";
+import { commandBarListStep } from "../components/command-bar/keyboard-handlers";
 import { pressStarPromptKey } from "./star-prompt/runtime";
 import { pressSinceLastVisitKey } from "./since-last-visit/keys";
 import { pressProWelcomeKey } from "./pro-welcome/keys";
@@ -35,6 +35,8 @@ import {
   resolvePluginShortcutChords,
   type ResolvedKeybindings,
 } from "./keybindings";
+import { keyChordDigit } from "./keybindings/chord";
+import { activeFullView, availableFullViews } from "../full-views/registry";
 
 /** Long enough to read a few conflicts and choose Review. */
 const KEYBINDING_NOTICE_DURATION_MS = 15_000;
@@ -128,6 +130,9 @@ export function useAppGlobalShortcuts({
   }), [isDetachedWindow, pluginRegistry]);
 
   useShortcut((event) => {
+    // A focused text field keeps the keys it types or edits with; the app's
+    // own chords still reach it from there (textFieldTakesKey).
+    if (event.targetEditable === true && textFieldTakesKey(event, uiKind === "opentui")) return;
     if (isCopyShortcut(event) && copyActiveSelection(nativeRenderer)) {
       event.preventDefault();
       event.stopPropagation();
@@ -161,19 +166,44 @@ export function useAppGlobalShortcuts({
 
     // Terminals send Ctrl; the browser and the desktop webview send Cmd on
     // macOS, which the OpenTUI host also reports as `super` under the kitty
-    // protocol. While a dialog, the command bar or an editable field owns the
-    // keyboard the digit must not move layouts, but it still has to be
-    // swallowed there or the webview hands Cmd-digit to the browser's own tab
-    // switcher.
-    if (!isDetachedWindow && action === "switch-layout" && match?.kind === "action" && match.digit !== null) {
+    // protocol. The layout keys work from a text field (chat, a search, the
+    // command bar, which closes as its own layout rows close it): a field
+    // types nothing with them. Only a dialog keeps the layout: it is modal,
+    // and its form or question is about the layout under it. The key is still
+    // swallowed there, or the webview hands Cmd-digit to its own tab switcher.
+    // A layout's own key (`switch-layout-2`, `Ctrl+«` on Bépo) works the same
+    // way, but it may be one a field types (`«`), which a pane capturing
+    // typing keeps as a focused field does, and it is not swallowed then.
+    const directLayoutIndex = match?.kind === "action" ? match.action.def?.layoutIndex : undefined;
+    const layoutIndex = match?.kind === "action"
+      ? directLayoutIndex ?? (action === "switch-layout" && match.digit !== null ? match.digit - 1 : null)
+      : null;
+    if (!isDetachedWindow && layoutIndex !== null) {
       const layouts = state.config.layouts ?? [];
-      const idx = match.digit - 1;
-      const uiOwnsKeyboard = dialogOpen || state.commandBarOpen || event.targetEditable === true;
-      if (!uiOwnsKeyboard && idx < layouts.length && idx !== state.config.activeLayoutIndex) {
-        dispatch({ type: "SWITCH_LAYOUT", index: idx });
+      const typedThere = state.inputCaptured && textFieldTakesKey(event, uiKind === "opentui");
+      if (directLayoutIndex !== undefined && (dialogOpen || typedThere)) return;
+      // From a full view the key gives the window back to that layout, the one under it included.
+      const onScreen = layoutIndex === state.config.activeLayoutIndex && !state.activeFullViewId;
+      if (!dialogOpen && layoutIndex < layouts.length && !onScreen) {
+        if (state.commandBarOpen) dispatch({ type: "SET_COMMAND_BAR", open: false });
+        dispatch({ type: "SWITCH_LAYOUT", index: layoutIndex });
       }
       event.preventDefault();
       event.stopPropagation();
+      return;
+    }
+
+    // The full view's key (Ask) opens it and, from it, gives the window back
+    // to the layout. It works from a text field as the layout keys do, and
+    // is left alone where no full view is on offer.
+    if (!isDetachedWindow && action === "full-view") {
+      const view = availableFullViews(state.config)[0];
+      if (!view) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (dialogOpen || ranAlready(action)) return;
+      if (state.commandBarOpen) dispatch({ type: "SET_COMMAND_BAR", open: false });
+      dispatch(state.activeFullViewId === view.id ? { type: "CLOSE_FULL_VIEW" } : { type: "OPEN_FULL_VIEW", id: view.id });
       return;
     }
 
@@ -216,7 +246,7 @@ export function useAppGlobalShortcuts({
     if (!isDetachedWindow && action === "command-bar") {
       // Ctrl+P and Ctrl+N move the open bar's selection, so a bar chord that
       // is one of them only opens it; Esc and the bar's other chords close it.
-      if (state.commandBarOpen && (isMoveUpShortcut(event) || isMoveDownShortcut(event))) return;
+      if (state.commandBarOpen && commandBarListStep(event, keybindings)) return;
       if (ranAlready(action)) return;
       event.preventDefault();
       event.stopPropagation();
@@ -239,6 +269,8 @@ export function useAppGlobalShortcuts({
     if (state.commandBarOpen) return;
 
     if (action === "focus-next-pane" || action === "focus-prev-pane") {
+      // A full view has the window: the layout's panes are not on screen to take focus.
+      if (activeFullView(state)) return;
       const paneOrder = getVisiblePaneCycleOrder(
         state.config.layout,
         pluginRegistry,
@@ -338,5 +370,24 @@ export function useAppGlobalShortcuts({
         }
       }
     }
-  }, { phase: "before" });
+  }, { phase: "before", allowEditable: true });
+}
+
+/** F1 to F24: no field types or edits with them. */
+const FUNCTION_KEY = /^f([1-9]|1\d|2[0-4])$/;
+
+/**
+ * Whether a focused text field may use the key, to type or to edit, so a
+ * global key leaves it there. Ctrl and Cmd chords reach the app as they
+ * always have: an action that shares one with a field (Ctrl+Z) leaves it to
+ * the field itself. Function keys type and edit nothing. Alt types characters
+ * in a browser (Option on a Mac, AltGr elsewhere); a terminal sends it as Esc
+ * and the key, which its fields never type, though they move and delete by
+ * word with Alt and a letter or an arrow, so Alt with a digit, the terminal's
+ * layout key, is the only Alt chord free there.
+ */
+function textFieldTakesKey(event: KeyEventLike, terminal: boolean): boolean {
+  if (event.ctrl || event.meta || event.super === true) return false;
+  if (FUNCTION_KEY.test(event.name ?? "")) return false;
+  return !(terminal && event.alt && keyChordDigit(event) !== null);
 }

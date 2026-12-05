@@ -13,21 +13,15 @@ import {
   typedPerpetualListing,
   type PerpetualListing,
 } from "../../tickers/perpetual-listing";
-import { createProviderMiss } from "../provider-errors";
+import { createProviderMiss, PERPETUAL_HISTORY_LOCKED } from "../provider-errors";
 import { GLOOMBERB_CLOUD_PROVIDER_ID } from "./normalizers";
 
 /**
- * Perpetual markets as listings on Gloom Cloud: a contract saved as
- * `BZUSDT:BINANCE` is quoted, searched and charted from the PERP dataset
- * through the same provider calls as a stock, so watchlists, `quote` and
- * charts read it like any other listing. Latest values of one market are free;
- * its history is Pro, as in PERP.
+ * Perpetual markets as listings on Gloom Cloud: a contract saved as `BZUSDT:BINANCE` is quoted,
+ * searched and charted from the PERP dataset through the same provider calls as a stock, so watchlists, `quote` and charts read it like any other listing.
  */
 
 type PerpsClient = Pick<typeof apiClient, "getCloudPerpsMarket" | "getCloudPerpsBoard" | "getCloudPerpsHistory"> & Partial<Pick<typeof apiClient, "hasSessionCredential" | "getSessionToken">>;
-
-/** What the history of a perpetual says to a free account, as PERP's History tab does. */
-export const PERPETUAL_HISTORY_LOCKED = "Full history requires Gloom Pro.";
 
 /** The perpetual market a listing names; null for a listing on another venue. */
 export function perpetualTarget(symbol: string, exchange?: string): PerpetualListing | null {
@@ -35,9 +29,8 @@ export function perpetualTarget(symbol: string, exchange?: string): PerpetualLis
 }
 
 /**
- * Plain names for contracts whose symbol does not say what they track
- * (Binance's BZ is Brent), by asset class so a coin of the same ticker keeps
- * its own name. Search matches these words as well as the symbol.
+ * Plain names for contracts whose symbol does not say what they track (Binance's BZ is Brent), by
+ * asset class so a coin of the same ticker keeps its own name.
  */
 const PLAIN_NAMES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   energy: {

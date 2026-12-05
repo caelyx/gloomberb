@@ -6,7 +6,7 @@ import { promisify } from "util";
 import { findAbsorbedPlugin, type AbsorbedPlugin } from "./absorbed";
 import { checkPluginCompatibility, readPluginManifest } from "./compat";
 import type { PluginPin } from "./marketplace/store";
-import { bunCommand, missingPluginDependencies, recordDependencyInstall } from "./dependencies";
+import { bunCommand, missingPluginDependencies, PLUGIN_DEPENDENCY_INSTALL_ARGS, recordDependencyInstall } from "./dependencies";
 import { linkHostPackages, missingPeerPlugins } from "./host-link";
 import { importSiblingsFromTheirFolders } from "./peer-imports";
 import {
@@ -20,20 +20,16 @@ import {
 import { pluginDirectoryNames } from "./plugin-names";
 import { gitInstallAdvice } from "./extracted-plugins";
 import { pluginFromModule } from "./plugin-export";
+import { classifyOfficialRegistryRows, isFullPluginCommit, isOfficialPluginRepo, reviewedPluginPin } from "./reviewed-pins";
 import { INSTALL_TIMED_OUT, trackInstallCommand } from "./running-installs";
 import type { GloomPlugin } from "../types/plugin";
 import { cliStyles } from "../utils/cli-output";
 import { compareSemver, requiredGloomberb } from "../utils/semver";
 import { VERSION } from "../version";
 import { fail } from "../cli/errors";
+import { errorMessage } from "../utils/errors";
 
-/**
- * Installs, updates, links and removes plugins in the plugins folder. The
- * `install`, `update`, `remove` and `plugin link` commands, the marketplace
- * pane and the desktop's Bun side all come through here, so a plugin lands
- * the same way whichever of them asked. It runs git and bun, so it only loads
- * in a Bun process.
- */
+/** Installs, updates, links and removes plugins in the plugins folder. */
 
 const PLUGINS_DIR = getPluginsDir();
 
@@ -46,11 +42,9 @@ function ensurePluginsDir() {
 }
 
 const GITHUB_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*(?![\s\S])/;
-const COMMIT_PATTERN = /^[0-9a-f]{7,40}$/i;
 /**
- * A tag or branch name as git spells one: never starting with a dash, which
- * git would read as an option, and without `..`, `//`, `@{`, a trailing slash
- * or dot, or `.lock` at the end.
+ * A tag or branch name as git spells one: never starting with a dash, which git would read as an
+ * option, and without `..`, `//`, `@{`, a trailing slash or dot, or `.lock` at the end.
  */
 const PIN_REF_PATTERN = /^(?!.*\.\.)(?!.*\/\/)(?!.*@\{)(?!.*\.lock$)(?!.*[./]$)[A-Za-z0-9][A-Za-z0-9._/@+-]*$/;
 
@@ -58,6 +52,12 @@ const PIN_REF_PATTERN = /^(?!.*\.\.)(?!.*\/\/)(?!.*@\{)(?!.*\.lock$)(?!.*[./]$)[
 export function validatePinRef(ref: string): string {
   if (ref.length > 200 || !PIN_REF_PATTERN.test(ref)) throw new Error(`Invalid ref in registry pin: ${JSON.stringify(ref)}.`);
   return ref;
+}
+
+/** The registry pin's commit, refused unless it is a whole one. */
+export function validatePinCommit(commit: string): string {
+  if (!isFullPluginCommit(commit)) throw new Error(`Invalid commit in registry pin: ${JSON.stringify(commit)}.`);
+  return commit;
 }
 
 export function validatePluginDirectoryName(name: string): string {
@@ -105,6 +105,8 @@ export interface PluginInstallOptions {
    */
   quiet?: boolean;
   pin?: PluginPin;
+  /** Resolve a full official pin from the registry; never follow the remote's default branch. */
+  reviewed?: boolean;
   /**
    * How long each git command, and the dependency install, may run before it
    * is stopped and the install fails with the code `INSTALL_TIMED_OUT`. No
@@ -288,9 +290,10 @@ function isOnBranch(dir: string): Promise<boolean> {
   return gitSucceedsAsync(["symbolic-ref", "-q", "HEAD"], dir);
 }
 
-function pinMatches(commit: string | null, expected: string | undefined): boolean {
-  if (!expected || !commit) return true;
-  return commit.toLowerCase().startsWith(expected.toLowerCase());
+/** Whether the checkout is the commit the pin names; a pin without one (a ref alone) takes what the ref names. */
+export function pinMatches(commit: string | null, expected: string | undefined): boolean {
+  if (!expected) return true;
+  return commit !== null && commit.toLowerCase() === expected.toLowerCase();
 }
 
 /**
@@ -302,7 +305,7 @@ async function fetchPin(targetDir: string, pin: PluginPin, quiet: boolean, timeo
   const wanted = pin.ref ?? pin.commit;
   if (!wanted) throw new Error("The registry pin names no ref or commit.");
   if (pin.ref) validatePinRef(pin.ref);
-  if (pin.commit && !COMMIT_PATTERN.test(pin.commit)) throw new Error(`Invalid commit in registry pin: ${pin.commit}`);
+  if (pin.commit) validatePinCommit(pin.commit);
   await git(["fetch", "--depth", "1", "origin", "--", wanted], targetDir, quiet, `Could not fetch ${wanted}`, timeoutMs);
   const commit = await git(["rev-parse", "FETCH_HEAD^{commit}"], targetDir, quiet, `Could not read ${wanted}`, timeoutMs);
   if (!pinMatches(commit, pin.commit)) {
@@ -312,8 +315,9 @@ async function fetchPin(targetDir: string, pin: PluginPin, quiet: boolean, timeo
 }
 
 /** Leaves HEAD detached at one exact commit, which is the state `update` expects to find. */
-async function checkoutCommit(targetDir: string, commit: string, quiet: boolean, timeoutMs?: number): Promise<void> {
-  await git(["checkout", "--detach", "--force", commit], targetDir, quiet, `Could not check out ${commit.slice(0, 7)}`, timeoutMs);
+async function checkoutCommit(targetDir: string, commit: string, quiet: boolean, options: { force?: boolean; timeoutMs?: number } = {}): Promise<void> {
+  const flag = options.force === false ? "--no-overwrite-ignore" : "--force";
+  await git(["checkout", "--detach", flag, commit], targetDir, quiet, `Could not check out ${commit.slice(0, 7)}`, options.timeoutMs);
 }
 
 
@@ -370,27 +374,19 @@ export async function describeOlderCommit(dir: string, installed: string, candid
 /** Brings `targetDir` to the pinned commit. */
 async function checkoutPin(targetDir: string, pin: PluginPin, quiet: boolean, timeoutMs?: number): Promise<void> {
   if (!pin.ref && !pin.commit) return;
-  await checkoutCommit(targetDir, await fetchPin(targetDir, pin, quiet, timeoutMs), quiet, timeoutMs);
+  await checkoutCommit(targetDir, await fetchPin(targetDir, pin, quiet, timeoutMs), quiet, { timeoutMs });
 }
 
-/**
- * Runs `bun install` in `targetDir` and links the host. `recordAs` is the
- * folder the plugin is installed under, when `targetDir` is where it is
- * being put together. Null when there was nothing to install or no bun.
- */
+/** Runs `bun install` in `targetDir` and links the host. */
 async function installDependencies(targetDir: string, quiet: boolean, timeoutMs?: number, recordAs: string = targetDir): Promise<RunResult | null> {
   const pkgPath = join(targetDir, "package.json");
   if (!existsSync(pkgPath)) return null;
   if (!quiet) console.log(cliStyles.muted("Installing plugin dependencies..."));
-  // --production: plugin repos depend on `gloomberb` as a devDependency so
-  // their own CI can typecheck against the real API. At runtime the host is
-  // symlinked in instead, and pulling a second full copy here would both
-  // waste a lot of disk and risk a duplicate React.
-  // Bun's own lines (its version, "[5.00ms] done") are kept off the
-  // terminal like git's, and shown only when they say why it failed.
+  // --production: plugin repos depend on `gloomberb` as a devDependency so their own CI can typecheck against the real API.
+  // --ignore-scripts: never run package postinstall hooks automatically during plugin installation.
   const bun = bunCommand();
   const result = bun
-    ? await recordDependencyInstall(recordAs, () => run(bun.command, ["install", "--production"], targetDir, { stdout: "pipe", stderr: "pipe" }, bun.env, timeoutMs)
+    ? await recordDependencyInstall(recordAs, () => run(bun.command, [...PLUGIN_DEPENDENCY_INSTALL_ARGS], targetDir, { stdout: "pipe", stderr: "pipe" }, bun.env, timeoutMs)
       .catch(logFailure("plugin-installer", "Plugin dependency installation failed", null)))
     : null;
   if (result?.code !== 0 && !quiet) {
@@ -463,17 +459,22 @@ export async function installPlugin(ref: string, options: PluginInstallOptions =
   const timeoutMs = options.timeouts?.gitMs;
   const pin = options.pin ?? {};
   try {
-    const cloneArgs = ["clone", "--depth", "1"];
-    if (pin.ref) cloneArgs.push(`--branch=${validatePinRef(pin.ref)}`);
-    cloneArgs.push("--", url, stagingDir);
-    await git(cloneArgs, PLUGINS_DIR, quiet, `Failed to clone ${url}`, timeoutMs);
-    if (pin.ref) {
-      const commit = readPluginCommit(stagingDir);
-      if (!pinMatches(commit, pin.commit)) {
-        throw new Error(`${pin.ref} now points at ${commit?.slice(0, 7) ?? "?"}, the registry reviewed ${pin.commit!.slice(0, 7)}.`);
-      }
-    } else if (pin.commit) {
+    if (pin.commit) validatePinCommit(pin.commit);
+    if (pin.commit && !pin.ref) {
+      await git(["init", "--", stagingDir], PLUGINS_DIR, quiet, `Failed to initialize ${name}`, timeoutMs);
+      await git(["remote", "add", "origin", url], stagingDir, quiet, `Failed to set the remote for ${name}`, timeoutMs);
       await checkoutPin(stagingDir, pin, quiet, timeoutMs);
+    } else {
+      const cloneArgs = ["clone", "--depth", "1"];
+      if (pin.ref) cloneArgs.push(`--branch=${validatePinRef(pin.ref)}`);
+      cloneArgs.push("--", url, stagingDir);
+      await git(cloneArgs, PLUGINS_DIR, quiet, `Failed to clone ${url}`, timeoutMs);
+      if (pin.commit) {
+        const commit = readPluginCommit(stagingDir);
+        if (!pinMatches(commit, pin.commit)) {
+          throw new Error(`${pin.ref} now points at ${commit?.slice(0, 7) ?? "?"}, the registry reviewed ${pin.commit.slice(0, 7)}.`);
+        }
+      }
     }
     // A fork under another name says what it is in its gloom.json.
     refuseAbsorbed(findAbsorbedCheckout(stagingDir));
@@ -492,7 +493,7 @@ export async function installPlugin(ref: string, options: PluginInstallOptions =
   } catch (error) {
     removeStaging(stagingDir);
     const timedOut = (error as { timedOut?: unknown } | null)?.timedOut === true;
-    fail(error instanceof Error ? error.message : String(error), undefined, timedOut ? INSTALL_TIMED_OUT : undefined);
+    fail(errorMessage(error), undefined, timedOut ? INSTALL_TIMED_OUT : undefined);
   }
 
   let moved = false;
@@ -500,7 +501,7 @@ export async function installPlugin(ref: string, options: PluginInstallOptions =
     moved = await moveIntoPlace(stagingDir, targetDir);
   } catch (error) {
     removeStaging(stagingDir);
-    fail(error instanceof Error ? error.message : String(error));
+    fail(errorMessage(error));
   }
   if (!moved) {
     removeStaging(stagingDir);
@@ -649,7 +650,7 @@ export async function readPluginRemoteAsync(pluginDir: string): Promise<string |
 /** The sha from `git ls-remote origin HEAD`; null when the answer is not one. */
 export function parseRemoteHead(output: string): string | null {
   const sha = output.trim().split(/\s+/)[0] ?? "";
-  return COMMIT_PATTERN.test(sha) ? sha : null;
+  return isFullPluginCommit(sha) ? sha : null;
 }
 
 /** A slow remote is a missing answer, not a hung pane. */
@@ -701,10 +702,9 @@ export async function readPluginRemoteHeads(names?: readonly string[]): Promise<
 }
 
 /**
- * Whether the checkout has edits to tracked files, which `update` would
- * discard: it checks commits out with --force. Untracked files, such as a
- * lockfile `bun install` wrote, survive a checkout and do not count. When git
- * cannot answer, the checkout counts as changed.
+ * Whether the checkout has edits to tracked files. Untracked files, such as a
+ * lockfile `bun install` wrote, do not count. When git cannot answer, the
+ * checkout counts as changed.
  */
 export async function hasLocalChanges(dir: string): Promise<boolean> {
   const result = await run("git", ["status", "--porcelain", "--untracked-files=no"], dir, { stdout: "pipe", stderr: "pipe" })
@@ -725,17 +725,31 @@ export async function updatePlugin(name: string, options: PluginInstallOptions =
   const before = readPluginCommit(targetDir);
   if (!quiet) console.log(cliStyles.accent(`Updating ${name}...`));
 
-  const pin = options.pin;
+  const remote = (await readPluginRemoteAsync(targetDir))?.toLowerCase();
+  const official = isOfficialPluginRepo(remote);
+  let pin = options.pin;
+  if (official && remote) {
+    const listing = (await loadRegistryListings({ reviewed: true })).get(remote);
+    pin = listing?.pin ?? undefined;
+    if (!pin) fail(`No reviewed commit available for ${remote}.`);
+    if (pinMatches(before, pin.commit)) {
+      if (!quiet) console.log(cliStyles.muted(`${name} is already up to date.`));
+      return { directory: name, path: targetDir, commit: before, plugin: null, before, changed: false };
+    }
+    const required = requiredGloomberb(listing?.minGloomberb);
+    if (required) fail(`${remote} needs Gloom ${required}, this is ${VERSION}.`, "Update Gloom first.");
+    if (await hasLocalChanges(targetDir)) {
+      fail(`"${name}" has local changes. Commit or stash them before updating.`);
+    }
+  }
   if (pin?.ref || pin?.commit) {
     const commit = await fetchPin(targetDir, pin, quiet);
-    // Updates only move forward: a checkout installed from the default
-    // branch can be ahead of the tag the registry reviewed.
-    const kept = before ? await describeOlderCommit(targetDir, before, commit, pin.ref ?? commit.slice(0, 7)) : null;
+    const kept = !official && before ? await describeOlderCommit(targetDir, before, commit, pin.ref ?? commit.slice(0, 7)) : null;
     if (kept) {
       if (!quiet) console.log(cliStyles.muted(`Kept ${name}: ${kept}.`));
       return { ...describe(targetDir, name, null), before, changed: false, kept };
     }
-    await checkoutCommit(targetDir, commit, quiet);
+    await checkoutCommit(targetDir, commit, quiet, { force: !official });
   } else {
     // Not in the registry, so there is nothing reviewed to land on: follow the
     // remote's default branch, whether the checkout is on a branch or detached
@@ -775,16 +789,25 @@ export interface RegistryListing {
 /**
  * Looks each installed plugin up in the registry so an update lands on the
  * reviewed commit, and is not taken at all on a Gloomberb too old to run it.
- * The registry is best effort: offline, everything falls back to following
- * the remote.
+ * Manual installs can use a cached listing or follow an unlisted remote. Default
+ * installs and official updates ask only for reviewed listings from a healthy feed.
  */
-export async function loadRegistryListings(): Promise<Map<string, RegistryListing>> {
+export async function loadRegistryListings(options: { reviewed?: boolean } = {}): Promise<Map<string, RegistryListing>> {
   const listings = new Map<string, RegistryListing>();
   try {
     const { loadRegistry } = await import("./marketplace/feed");
     const feed = await loadRegistry();
+    if (options.reviewed) {
+      if (feed.error) throw new Error(feed.error);
+      const { rows } = classifyOfficialRegistryRows(feed.plugins);
+      for (const [repo, row] of rows) {
+        const pin = reviewedPluginPin(row);
+        if (pin) listings.set(repo, { pin, minGloomberb: row.minGloomberb });
+      }
+      return listings;
+    }
     for (const plugin of feed.plugins) {
-      if (!plugin.repo) continue;
+      if (typeof plugin.repo !== "string") continue;
       listings.set(plugin.repo.toLowerCase(), {
         pin: plugin.ref || plugin.commit
           ? { ...(plugin.ref ? { ref: plugin.ref } : {}), ...(plugin.commit ? { commit: plugin.commit } : {}) }
@@ -794,7 +817,6 @@ export async function loadRegistryListings(): Promise<Map<string, RegistryListin
     }
   } catch (error) {
     logFailure("plugin-installer", "Plugin registry listing load failed")(error);
-    // Offline or the feed is down: update from the remote instead.
   }
   return listings;
 }
@@ -813,11 +835,14 @@ export async function installListedPlugin(
 ): Promise<PluginDirectoryInfo> {
   const { pin, ...shared } = options;
   const repo = parseGitHubRef(ref).repo.toLowerCase();
-  const known = listings ?? await loadRegistryListings();
+  const known = listings ?? await loadRegistryListings({ reviewed: shared.reviewed });
   const listing = known.get(repo);
   const required = requiredGloomberb(listing?.minGloomberb);
   if (required) fail(`${ref} needs Gloom ${required}, this is ${VERSION}.`, "Update Gloom first.");
-  const reviewed = pin ?? listing?.pin;
+  const reviewed = shared.reviewed ? listing?.pin : pin ?? listing?.pin;
+  if (shared.reviewed && (!isOfficialPluginRepo(repo) || !isFullPluginCommit(reviewed?.commit))) {
+    fail(`No reviewed commit available for ${repo}.`);
+  }
   const installed = await installPlugin(ref, { ...shared, ...(reviewed ? { pin: reviewed } : {}) });
   const missing = missingPeerPlugins(installed.path);
   if (missing.length === 0) return installed;
@@ -826,14 +851,15 @@ export async function installListedPlugin(
   // Brokers) brings it along, from the same registry. One that cannot be
   // installed leaves the plugin waiting for it, never imported.
   const peers: string[] = [];
+  const owner = repo.split("/")[0];
   for (const peer of missing) {
-    const peerRepo = [...known.keys()].find((candidate) => pluginDirectoryNames(peer).includes(candidate.split("/")[1] ?? ""));
+    const peerRepo = pluginDirectoryNames(peer.toLowerCase()).map((name) => `${owner}/${name}`).find((candidate) => known.has(candidate));
     if (!peerRepo) continue;
     try {
       const added = await installListedPlugin(peerRepo, shared, known);
       peers.push(...(added.peers ?? []), added.directory);
     } catch (error) {
-      if (!shared.quiet) console.error(cliStyles.warning(`Could not install ${peer}: ${error instanceof Error ? error.message : String(error)}`));
+      if (!shared.quiet) console.error(cliStyles.warning(`Could not install ${peer}: ${errorMessage(error)}`));
     }
   }
   const withPeers = peers.length > 0 ? { peers } : {};
@@ -870,21 +896,6 @@ export function installedPluginDirectoriesNamed(name: string): string[] {
   const dirs = installedPluginDirectories();
   if (dirs.includes(name)) return [name];
   return dirs.filter((dir) => installedPluginId(dir) === name);
-}
-
-/**
- * The installed folders `name` names, as installedPluginDirectoriesNamed,
- * and else the folders whose plugin registers under that id with no
- * gloom.json to say so: `plugin link ./riskwatch` of a plugin whose export
- * is `risk-watch` is found as `risk-watch` too, as the running app knows it.
- * Only those folders' exports are read.
- */
-export async function installedPluginDirectoriesById(name: string): Promise<string[]> {
-  const named = installedPluginDirectoriesNamed(name);
-  if (named.length > 0) return named;
-  const undeclared = installedPluginDirectories().filter((dir) => !readPluginManifest(join(PLUGINS_DIR, dir)).id);
-  const ids = await Promise.all(undeclared.map(async (dir) => [dir, await installedPluginRegistryId(dir)] as const));
-  return ids.filter(([, id]) => id === name).map(([dir]) => dir);
 }
 
 /**

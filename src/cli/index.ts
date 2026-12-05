@@ -54,11 +54,12 @@ import {
 import { hitsBesideNearCommand, type UnknownCommandPointers, unknownCommandReply } from "./unknown-command";
 import { catalogFredSeriesIds } from "./series-search";
 import { primeBoardCoins } from "./board-coins";
+import { errorMessage } from "../utils/errors";
 
 const { width: SHOT_WIDTH, height: SHOT_HEIGHT } = SHOT_SIZE_LIMITS;
 
 /** The commands the CLI itself defines (help, ticker, search, ...), which plugins' commands join. */
-export function createCoreCliCommands(
+function createCoreCliCommands(
   helpEntries: () => CliHelpEntry[],
   lookupCommand: (token: string) => CliCommandDef | null,
   allCommands: () => CliCommandDef[],
@@ -100,6 +101,7 @@ export function createCoreCliCommands(
       help: {
         group: CLI_COMMAND_GROUPS.app,
         usage: ["launch-ui"],
+        rowOutput: false,
       },
       execute: () => ({ kind: "launch-ui", request: launchUiRequest }),
     },
@@ -240,6 +242,8 @@ export function createCoreCliCommands(
           "shot QQ AAPL,MSFT --no-status",
           "shot OVDV SPY --tab term --strict --output term.png",
         ],
+        // It saves a PNG: no rows to export or keep.
+        rowOutput: false,
       },
       execute: async (args, ctx) => {
         requirePaneFunctionTarget(args, "shot", ctx);
@@ -310,7 +314,7 @@ export function createCoreCliCommands(
         if (!name) {
           fail("Usage: gloom remove <plugin>");
         }
-        await removePlugin(await installedPluginArg(name));
+        await removePlugin(installedPluginArg(name));
       },
     },
     apiCliCommand,
@@ -424,6 +428,16 @@ export async function dispatchCli(args: string[], options: DispatchCliOptions = 
   try {
     // --output without a format is refused once the command is known: a plugin's own --output is not the export's.
     parsed = parseCliGlobalArgs(args, { deferOutputCheck: true });
+    if (!parsed.help && parsed.literalStart >= 2 && normalizeCliCommandToken(foldTypedText(parsed.args[0] ?? "")) === "fn"
+      && foldTypedText(parsed.args[1] ?? "").toUpperCase() === "ECO") {
+      parsed = parseCliGlobalArgs(args, { deferOutputCheck: true, ownsOutput: false });
+      const rest = parsed.args.slice(2);
+      const positionalCountry = parsed.literalStart > 2 && rest[0] && !rest[0].startsWith("-");
+      // ECO opens on the high-impact releases, as the pane and `catalog ECO` say; `econ` lists all by default.
+      const impact = rest.some((arg) => arg === "--impact" || arg.startsWith("--impact=")) ? [] : ["--impact", "high"];
+      parsed.args = ["econ", ...(positionalCountry ? ["--country", ...rest] : rest), ...impact];
+      if (!positionalCountry) parsed.literalStart -= 1;
+    }
   } catch (error) {
     printCliError(asUsageError(error), inferCliErrorOptions(args));
     process.exitCode = 1;
@@ -493,7 +507,7 @@ export async function dispatchCli(args: string[], options: DispatchCliOptions = 
   } catch (error) {
     takeCliFileExport();
     // A coin typed without its quote currency (USDT) is named by its one symbol (USDT-USD) in the hint.
-    if (parsed.options.format !== "json") await primeBoardCoins([error instanceof Error ? error.message : String(error)]);
+    if (parsed.options.format !== "json") await primeBoardCoins([errorMessage(error)]);
     printCliError(error, parsed.options, { command: resolved.command.name, args: commandArgs,
       isFredSeries: (id) => catalogFredSeriesIds(registry.plugins).has(id) });
     process.exitCode = 1;

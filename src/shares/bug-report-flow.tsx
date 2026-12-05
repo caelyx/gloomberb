@@ -9,16 +9,14 @@ import { claimCaptureFlow } from "./capture-flow";
 import { CAPTURE_DIALOG_CHROME, captureDialogSize } from "./capture-preview";
 import { getPaneChatSharing } from "./chat";
 import { readyToShare } from "./ready";
+import { errorMessage } from "../utils/errors";
 
 /** What was typed, kept when the form closes without sending; a sent report clears it. */
 const draft = { text: "" };
 /** Terminal rows the form takes under the preview: the pane line, the field, the notes and the buttons. */
 const TERMINAL_FORM_ROWS = 21;
 
-/**
- * Whether Report a Bug can be offered: chat is there to post it, and the
- * window can take a picture of a pane.
- */
+/** Whether Report a Bug can be offered: chat is there to post it, and the window can take a picture of a pane. */
 export function canReportPaneBug(canCapture: boolean): boolean {
   return canCapture && getPaneChatSharing() !== null;
 }
@@ -74,7 +72,7 @@ export async function reportPaneBug(registry: PluginRegistry, paneId?: string): 
       action: { label: "Open", onClick: () => { chat.openMessage(BUG_REPORT_CHANNEL_ID, sent.messageId); } },
     });
   } catch (error) {
-    registry.notify({ body: error instanceof Error && error.message ? error.message : "Could not report this bug.", type: "error" });
+    registry.notify({ body: errorMessage(error, "Could not report this bug."), type: "error" });
   } finally {
     release();
   }

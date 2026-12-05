@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { matchesNavigationKey, useKeybindings } from "../../../../app/keybindings";
 import { EmptyState, Notice, Spinner, loadingText } from "../../../../components";
 import { ListView, type ListViewItem } from "../../../../components/ui/list-view";
 import { useShortcut } from "../../../../react/input";
@@ -12,10 +13,7 @@ import { teamStore } from "../../../../team/store";
 
 const NEW_TEAM_ID = "__new__";
 
-/**
- * The Teams tab of the account pane: one list of teams and pending
- * invitations. Enter opens the team pane, where everything happens.
- */
+/** The Teams tab of the account pane: one list of teams and pending invitations. */
 export function TeamsAccountTab({ focused, width }: { focused: boolean; width: number }) {
   const { createPaneFromTemplate } = usePluginAppActions();
   const snapshot = useSyncExternalStore(
@@ -64,13 +62,14 @@ export function TeamsAccountTab({ focused, width }: { focused: boolean; width: n
     if (team) openTeamPane(createPaneFromTemplate, { teamId: team.id });
   };
 
+  const bindings = useKeybindings();
   useShortcut((event) => {
     if (!focused || event.targetEditable) return;
-    if (isPlainKey(event, "down", "j")) {
+    if (matchesNavigationKey(bindings, "down", event)) {
       event.preventDefault?.();
       event.stopPropagation?.();
       setSelectedIndex((index) => Math.min(items.length - 1, index + 1));
-    } else if (isPlainKey(event, "up", "k")) {
+    } else if (matchesNavigationKey(bindings, "up", event)) {
       event.preventDefault?.();
       event.stopPropagation?.();
       setSelectedIndex((index) => Math.max(0, index - 1));

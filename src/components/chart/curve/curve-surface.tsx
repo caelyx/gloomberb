@@ -7,6 +7,7 @@ import { EmptyState } from "../../ui";
 import { MISSING_VALUE, displayWidth, formatPercentileRank, truncateToDisplayWidth } from "../../../utils/format";
 import { CompositeChart } from "../composite/composite-chart";
 import type { CompositeAxisValueFormatter } from "../composite/format";
+import { ClippedText } from "../../ui/display";
 import {
   buildCurveChart, curveLegendLayout, curveLegendText, curveLookbackLabel, curvePlotWidth, curvePrimarySeries, curveTableRows,
   isCurveRowSeries, type CurvePoint, type CurveSeries, type CurveTableRow, type CurveXScale,
@@ -28,6 +29,11 @@ export interface CurveSurfaceProps {
   focused?: boolean;
   primarySeriesId?: string;
   selectedPointId?: string | null;
+  /**
+   * Whether `selectedPointId` was picked (in the table, by a key or on the chart) rather than being the
+   * row a pane falls back to while nothing is picked (its first maturity).
+   */
+  selectionPicked?: boolean;
   onSelectedPointChange?: (id: string, point: CurvePoint) => void;
   /** "auto" draws the chart and falls back to the table when the chart has no
    * room; "chart" draws nothing then, for callers that list the points below. */
@@ -66,7 +72,7 @@ function isConstant(entry: CurveSeries): boolean {
 /** One numeric-axis curve surface across terminal bitmap, text and desktop.
  * Each ghost owns its coordinates and nulls, so missing months stay gaps. */
 export function CurveSurface({ series, width, height, focused = false, primarySeriesId, selectedPointId,
-  onSelectedPointChange, display = "auto", caption, xScale, formatValue = formatNumber, formatChange, formatAxisValue,
+  selectionPicked = true, onSelectedPointChange, display = "auto", caption, xScale, formatValue = formatNumber, formatChange, formatAxisValue,
   valueGrid, slope }: CurveSurfaceProps) {
   const colors = useThemeColors();
   const { nativePaneChrome } = useUiCapabilities();
@@ -91,9 +97,7 @@ export function CurveSurface({ series, width, height, focused = false, primarySe
   // legend has no room to name is left off rather than drawn unnamed.
   let named: Set<string> | null = null;
   if (caption) {
-    // One row: the caption, then the series it draws when there is more than
-    // one to tell apart, the primary first. The caption gives way before a
-    // series name does, then the last series go.
+    // One row: the caption, then the series it draws when there is more than one to tell apart, the primary first.
     const ordered = primary ? [primary, ...visible.filter((entry) => entry !== primary)] : visible;
     const pack = (withCaption: boolean) => {
       const row: LegendItem[] = withCaption ? [{ id: "caption", text: caption, color: undefined }] : [];
@@ -187,11 +191,13 @@ export function CurveSurface({ series, width, height, focused = false, primarySe
     queueMicrotask(() => { pressRef.current = false; });
   }, [rows, select]);
   const hovered = rows.find((row) => row.id === hoverId) ?? null;
-  const cursorTarget = hovered ?? selected ?? null;
+  // The crosshair, and each curve's value tagged on the axis, sit on the pointer's row or the one picked; a row
+  // the pane falls back to puts no cursor on the chart (`selectionPicked`).
+  const cursorTarget = hovered ?? (selectionPicked ? selected : null) ?? null;
   const cursorDate = cursorTarget ? chart.toDate(cursorTarget.x) : null;
-  // With nothing hovered or selected, the readout shows the primary curve's
-  // last point rather than a blank row.
-  const cursorRow = cursorTarget
+  // The readout names the row the table selects, picked or not; with none, the
+  // primary curve's last point rather than a blank row.
+  const cursorRow = hovered ?? selected
     ?? rows.findLast((row) => primary != null && row.points[primary.id]?.value != null) ?? null;
   const xAxis = useMemo(() => ({
     ticks: chart.ticksAt(plotWidth),
@@ -270,7 +276,12 @@ export function CurveSurface({ series, width, height, focused = false, primarySe
       onActivate={onActivate} remoteKind="curve-chart" /> : null}
     {showChart ? <Box height={1} flexShrink={0} paddingX={1} flexDirection="row" overflow="hidden">
       {shownReadout.length ? shownReadout.map((part, index) => <Box key={index} flexDirection="row" flexShrink={index ? 0 : 1}>
-        <Text fg={colors.textMuted}>{`${index ? READOUT_GAP : ""}${index ? part.label : truncateToDisplayWidth(part.label, Math.max(1, readoutRoom - displayWidth(part.value) - 1))} `}</Text>
+        {index
+          ? <Text fg={colors.textMuted}>{`${READOUT_GAP}${part.label} `}</Text>
+          // The first label gives way to the values, by CSS on the desktop and the web.
+          : nativePaneChrome
+            ? <><ClippedText fg={colors.textMuted} text={part.label} width={0} /><Text fg={colors.textMuted}> </Text></>
+            : <Text fg={colors.textMuted}>{`${truncateToDisplayWidth(part.label, Math.max(1, readoutRoom - displayWidth(part.value) - 1))} `}</Text>}
         <Text fg={index ? colors.textMuted : colors.text}>{part.value}</Text>
       </Box>) : <Text fg={colors.textMuted}> </Text>}
     </Box> : null}

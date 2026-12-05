@@ -13,12 +13,15 @@ import {
 } from "react";
 import {
   combinePaneFooterRegistrations,
+  EMPTY_FOOTER,
+  savedCopyFooterSegment,
   samePaneFooterRegistration,
   type CombinedPaneFooter,
   type PaneFooterRegistration,
 } from "./model";
 import { useAppLanguage } from "../../../../i18n/react";
 import type { ContextMenuItem } from "../../../../types/context-menu";
+import { CLOUD_PLAN_KEY, useCloudPromptsActive } from "../../../../plugins/cloud-prompts";
 
 const usePaneFooterRegistrationEffect =
   typeof document === "undefined" ? useEffect : useLayoutEffect;
@@ -29,6 +32,13 @@ interface PaneFooterContextValue {
 }
 
 const PaneFooterContext = createContext<PaneFooterContextValue | null>(null);
+
+export function useSavedCopyFooter(savedAt: number | null | undefined, refreshing: boolean): void {
+  const id = useId();
+  usePaneFooter(`saved-copy:${id}`, () => savedAt == null ? null : {
+    info: [savedCopyFooterSegment(id, savedAt, Date.now(), refreshing)],
+  }, [id, savedAt, refreshing]);
+}
 
 /** Also gates non-footer interaction owned by an inactive pane/tab. */
 export function usePaneFooterScopeActive(): boolean {
@@ -44,8 +54,10 @@ export function PaneFooterProvider({
 
   const register = useCallback((registrationId: string, registration: PaneFooterRegistration | null) => {
     setRegistrations((current) => {
+      const hasContent = registration && ((registration.info?.length ?? 0) > 0 || (registration.hints?.length ?? 0) > 0 || (registration.menu?.length ?? 0) > 0 || (registration.keys?.length ?? 0) > 0);
+      if (hasContent ? current.get(registrationId) === registration : !current.has(registrationId)) return current;
       const next = new Map(current);
-      if (registration && ((registration.info?.length ?? 0) > 0 || (registration.hints?.length ?? 0) > 0 || (registration.menu?.length ?? 0) > 0 || (registration.keys?.length ?? 0) > 0)) {
+      if (hasContent) {
         next.set(registrationId, registration);
       } else {
         next.delete(registrationId);
@@ -64,7 +76,11 @@ export function PaneFooterProvider({
   }, []);
 
   const value = useMemo(() => ({ register, unregister }), [register, unregister]);
-  const footer = useMemo(() => combinePaneFooterRegistrations(registrations), [registrations]);
+  const cloudPrompts = useCloudPromptsActive();
+  const footer = useMemo(
+    () => filterCloudFooter(combinePaneFooterRegistrations(registrations), cloudPrompts),
+    [cloudPrompts, registrations],
+  );
 
   const [arrowClaims, setArrowClaim] = useMemberSet();
   const [strips, setStrip] = useMemberSet();
@@ -88,6 +104,21 @@ export function PaneFooterProvider({
       </PaneArrowContext.Provider>
     </PaneFooterContext.Provider>
   );
+}
+
+function filterCloudFooter(footer: CombinedPaneFooter, cloudPrompts: boolean): CombinedPaneFooter {
+  if (cloudPrompts) return footer;
+  const info = footer.info.map((segment) => (
+    segment.shortcut === CLOUD_PLAN_KEY
+      ? { ...segment, shortcut: undefined, onPress: undefined }
+      : segment
+  ));
+  const hints = footer.hints.filter((hint) => hint.key !== CLOUD_PLAN_KEY);
+  const keys = footer.keys.filter((key) => key.key !== CLOUD_PLAN_KEY);
+  if (info.length === 0 && hints.length === 0 && footer.menu.length === 0 && keys.length === 0) {
+    return EMPTY_FOOTER;
+  }
+  return { ...footer, info, hints, keys };
 }
 
 function useMemberSet(): [ReadonlySet<string>, (id: string, member: boolean) => void] {

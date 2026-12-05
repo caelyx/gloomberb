@@ -1,15 +1,16 @@
+import { matchesNavigationKey, useKeybindings } from "../../app/keybindings";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { usePaneMenuItems, usePaneTabStripKeys } from "../layout/pane/footer/registration";
 import type { ContextMenuItem } from "../../types/context-menu";
 import { useShortcut } from "../../react/input";
-import { Box, ScrollBox, Text, useNativeRenderer, useUiHost } from "../../ui";
-import { TextAttributes, type BoxRenderable, type ScrollBoxRenderable } from "../../ui";
+import { Box, ScrollBox, Text, useNativeRenderer, useUiHost, TextAttributes, type BoxRenderable, type ScrollBoxRenderable } from "../../ui";
 import { hoverBg } from "../../theme/colors";
 import { useThemeColors } from "../../theme/theme-context";
 import { t } from "../../i18n";
 import { useAppLanguage } from "../../i18n/react";
 import { displayWidth } from "../../utils/format";
 import { useRemoteUiNode } from "../../remote/semantic-tree";
+import { useFocusOwningPane } from "../../state/app/context";
 import { capturePointerDrag } from "../../ui/pointer-drag";
 import { observeScrollBoxContentSize, observeScrollBoxViewportSize } from "../../renderers/opentui/scrollbox-layout";
 
@@ -23,19 +24,11 @@ interface TabItem {
   label: string;
   value: string;
   /**
-   * Artwork before the label on the desktop and the web, such as the logo of
-   * the broker a portfolio's account is at (`LogoMark`). It is decoration: the
-   * terminal does not draw it, and automation and screen readers read only
-   * `label`. Keep the same element between renders (useMemo): a title-bar
-   * strip redraws when it changes.
+   * Artwork before the label on the desktop and the web, such as the logo of the broker a portfolio's
+   * account is at (`LogoMark`).
    */
   leading?: ReactNode;
-  /**
-   * The key that switches to this tab, where `label` starts with it (`⌘1 ` of
-   * `⌘1 Research`). The desktop and the web hide it on a touch screen, which
-   * has no keys to press it with, as they hide keycaps; the terminal draws the
-   * label as it is.
-   */
+  /** The key that switches to this tab, where `label` starts with it (`⌘1 ` of `⌘1 Research`). */
   keyPrefix?: string;
   disabled?: boolean;
   /** Text color while inactive; used for group markers such as a team accent. */
@@ -51,6 +44,7 @@ export interface TabsProps {
   activeValue: string | null;
   onSelect: (value: string) => void;
   compact?: boolean;
+  /** A tighter strip on the desktop and the web. */
   dense?: boolean;
   /** `header` is the desktop title-bar strip drawn by the pane chrome (see usePaneHeaderTabs). */
   variant?: "underline" | "pill" | "bare" | "header";
@@ -62,17 +56,13 @@ export interface TabsProps {
   onDrag?: () => void;
   focused?: boolean;
   keyboardNavigation?: boolean;
-  /**
-   * Lists New/Close/Move Tab in the pane menu while focused. Turn it off when
-   * the pane already offers the same actions as footer hints.
-   */
+  /** Lists New/Close/Move Tab in the pane menu while focused. */
   paneMenu?: boolean;
   scrollable?: boolean;
   scrollId?: string;
   /**
-   * The surface the strip sits on (the status bar's panel, a pane's title
-   * bar): the cells the strip draws over its tabs, the edge markers, are
-   * painted with it. The app's background by default.
+   * The surface the strip sits on (the status bar's panel, a pane's title bar): the cells the strip
+   * draws over its tabs, the edge markers, are painted with it.
    */
   background?: string;
 }
@@ -231,17 +221,17 @@ function TabsView({
     handleSelect(nextTab.value);
   }, [activeValue, handleSelect, tabs]);
 
+  const navigation = useKeybindings();
   useShortcut((event) => {
-    // Shift+arrows scroll a wide table's columns; they never switch tabs.
-    if (event.ctrl || event.meta || event.alt || event.shift || event.targetEditable) return;
+    if (event.targetEditable) return;
 
-    if (event.name === "h" || event.name === "left") {
+    if (matchesNavigationKey(navigation, "left", event)) {
       event.preventDefault();
       event.stopPropagation();
       selectAdjacentTab(-1);
       return;
     }
-    if (event.name === "l" || event.name === "right") {
+    if (matchesNavigationKey(navigation, "right", event)) {
       event.preventDefault();
       event.stopPropagation();
       selectAdjacentTab(1);
@@ -302,14 +292,26 @@ function resolveTabValue(input: unknown, tabs: TabItem[]): string | null {
   return null;
 }
 
+/**
+ * A terminal tab's text: its label between blanks, the active one between
+ * brackets, so the strip says which tab is open in its words as well as its
+ * weight and colour (a screen reader or a plain copy of the screen has only
+ * the words). The brackets take the blanks' cells, so a tab is as wide open as
+ * not and a switch moves no label. A dense strip draws the same: a bracket
+ * needs a cell either side of its label, so a narrower dense tab could only
+ * make room for one by pushing the tabs after it along.
+ */
+function terminalTabText(label: string, active: boolean): string {
+  return active ? `[${label}]` : ` ${label} `;
+}
+
 function tabWidth(
   tab: TabItem,
   active: boolean,
   closeMode: TabsProps["closeMode"],
-  dense = false,
 ): number {
   const showClose = !!tab.onClose && (closeMode === "always" || active);
-  return displayWidth(tab.label) + (dense ? 1 : 2) + (showClose ? 2 : 0);
+  return displayWidth(terminalTabText(tab.label, active)) + (showClose ? 2 : 0);
 }
 
 function OpenTuiTabs({
@@ -347,13 +349,14 @@ function OpenTuiTabs({
   const [hoveredValue, setHoveredValue] = useState<string | null>(null);
   const [dragTargetValue, setDragTargetValue] = useState<string | null>(null);
   const nativeRenderer = useNativeRenderer();
+  const focusOwningPane = useFocusOwningPane();
   const scrollRef = useRef<ScrollBoxRenderable>(null);
   const tabRowRef = useRef<BoxRenderable>(null);
   const tabRefs = useRef(new Map<string, BoxRenderable>());
   const dragSourceValueRef = useRef<string | null>(null);
   const tabWidths = useMemo(
-    () => tabs.map((tab) => tabWidth(tab, tab.value === activeValue, closeMode, dense)),
-    [activeValue, closeMode, dense, tabs],
+    () => tabs.map((tab) => tabWidth(tab, tab.value === activeValue, closeMode)),
+    [activeValue, closeMode, tabs],
   );
   const addWidth = onAdd ? addLabel.length + (dense ? 1 : 2) : 0;
   const totalWidth = tabWidths.reduce((sum, width) => sum + width, 0) + addWidth;
@@ -418,12 +421,11 @@ function OpenTuiTabs({
   // the viewport several times a second. Only a change of the active tab or of
   // the strip geometry is allowed to move it.
   const revealKey = `${activeValue ?? ""}|${tabs.map((tab, index) => `${tab.value}:${tabWidths[index]}`).join(",")}`;
-  const revealRef = useRef({ tabWidths, totalWidth, activeIndex: -1, dense });
+  const revealRef = useRef({ tabWidths, totalWidth, activeIndex: -1 });
   revealRef.current = {
     tabWidths,
     totalWidth,
     activeIndex: tabs.findIndex((tab) => tab.value === activeValue),
-    dense,
   };
   // Which edges of an overflowing strip hide tabs: each shows a marker, so a cut strip says there is more.
   const [edges, setEdges] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });
@@ -449,7 +451,7 @@ function OpenTuiTabs({
   const revealedRef = useRef<{ geometry: string; pendingLeft: number | null }>({ geometry: "", pendingLeft: null });
   const revealActiveTab = useCallback(() => {
     const scrollBox = scrollRef.current;
-    const { tabWidths: widths, totalWidth: stripWidth, activeIndex, dense: denseStrip } = revealRef.current;
+    const { tabWidths: widths, totalWidth: stripWidth, activeIndex } = revealRef.current;
     const viewportWidth = scrollBox?.viewport?.width || scrollBox?.width || 0;
     if (!scrollBox || activeIndex < 0 || viewportWidth <= 0) return;
     const geometry = `${activeIndex}|${viewportWidth}|${stripWidth}|${widths.join(",")}`;
@@ -467,10 +469,8 @@ function OpenTuiTabs({
     }
     revealedRef.current = { geometry, pendingLeft: null };
 
-    // A dense tab has no blank cell before its label: a strip scrolled to it starts on the blank after the tab before,
-    // which the edge marker covers, never on the label's first letter.
-    const edge = (start: number) => (denseStrip && start > 0 ? start - 1 : start);
-    const activeLeft = edge(widths.slice(0, activeIndex).reduce((sum, width) => sum + width, 0));
+    // A strip scrolled to a tab starts on the blank (or bracket) before its label, which the edge marker covers.
+    const activeLeft = widths.slice(0, activeIndex).reduce((sum, width) => sum + width, 0);
     const activeRight = widths.slice(0, activeIndex + 1).reduce((sum, width) => sum + width, 0);
     const currentLeft = scrollBox.scrollLeft ?? 0;
     const currentRight = currentLeft + viewportWidth;
@@ -484,7 +484,7 @@ function OpenTuiTabs({
       setRevealPad(pad);
     };
     // Where each tab starts: a strip scrolled to between two of them shows the end of a label.
-    const starts = widths.map((_, index) => edge(widths.slice(0, index).reduce((sum, width) => sum + width, 0)));
+    const starts = widths.map((_, index) => widths.slice(0, index).reduce((sum, width) => sum + width, 0));
     const cutAtStart = currentLeft > 0 && !starts.includes(currentLeft);
 
     if (stripWidth <= viewportWidth) {
@@ -519,17 +519,20 @@ function OpenTuiTabs({
     const scrollBox = scrollRef.current;
     const viewportWidth = scrollBox?.viewport?.width || scrollBox?.width || 0;
     if (!scrollBox || viewportWidth <= 0) return;
-    const starts = tabWidths.map((_, index) => tabWidths.slice(0, index).reduce((sum, width) => sum + width, 0))
-      .map((start) => (dense && start > 0 ? start - 1 : start));
+    const starts = tabWidths.map((_, index) => tabWidths.slice(0, index).reduce((sum, width) => sum + width, 0));
     const current = scrollBox.scrollLeft ?? 0;
-    const maxLeft = Math.max(0, totalWidth + revealPadRef.current - viewportWidth);
-    // Right: the first tab cut at the right edge starts the strip. Left: the strip ends where it started.
-    const target = direction > 0
-      ? starts.find((start, index) => start + tabWidths[index]! > current + viewportWidth) ?? maxLeft
+    const lastPage = starts.find((start) => start >= totalWidth - viewportWidth) ?? starts.at(-1) ?? 0;
+    const left = direction > 0
+      ? Math.min(lastPage, starts.find((start, index) => start > current && start + tabWidths[index]! > current + viewportWidth) ?? lastPage)
       : starts.findLast((start) => start <= Math.max(0, current - viewportWidth)) ?? 0;
-    const left = Math.max(0, Math.min(maxLeft, target));
+    const pad = Math.max(0, left + viewportWidth - totalWidth);
+    if (pad > revealPadRef.current) {
+      revealPadRef.current = pad;
+      setRevealPad(pad);
+    }
     scrollBox.scrollLeft = left;
     scrollBox.scrollTo({ x: left, y: scrollBox.scrollTop });
+    revealedRef.current.pendingLeft = (scrollBox.scrollLeft ?? 0) === left ? null : left;
     updateEdges();
   };
 
@@ -574,7 +577,7 @@ function OpenTuiTabs({
         const active = tab.value === activeValue;
         const hovered = (hoveredValue === tab.value || dragTargetValue === tab.value) && !tab.disabled;
         const focusedActive = focused && active;
-        const tabWidth = tabWidths[index] ?? displayWidth(tab.label) + 2;
+        const tabWidth = tabWidths[index] ?? displayWidth(terminalTabText(tab.label, active));
         const showClose = !!tab.onClose && (closeMode === "always" || active);
         const attributes = (active ? TextAttributes.BOLD : 0)
           | (
@@ -599,11 +602,13 @@ function OpenTuiTabs({
               if (event.button === 2 && tab.onContextMenu) {
                 event.preventDefault?.();
                 event.stopPropagation?.();
+                focusOwningPane();
                 tab.onContextMenu(tab.value, event);
                 return;
               }
               event.preventDefault();
               event.stopPropagation?.();
+              focusOwningPane();
               if (onReorder && tab.reorderable !== false) {
                 dragSourceValueRef.current = tab.value;
                 capturePointerDrag(nativeRenderer, tabRowRef.current);
@@ -633,7 +638,7 @@ function OpenTuiTabs({
               onMouseDown={selectTab}
               selectable={onReorder ? false : undefined}
             >
-              {dense ? `${tab.label} ` : ` ${tab.label} `}
+              {terminalTabText(tab.label, active)}
             </Text>
             {showClose && (
               <Text
@@ -641,6 +646,7 @@ function OpenTuiTabs({
                 onMouseDown={(event: any) => {
                   event.preventDefault?.();
                   event.stopPropagation?.();
+                  focusOwningPane();
                   tab.onClose?.(tab.value);
                 }}
               >
@@ -686,6 +692,7 @@ function OpenTuiTabs({
       onMouseDown={(event: TabPointerEvent) => {
         event.preventDefault();
         event.stopPropagation?.();
+        focusOwningPane();
         scrollToward(direction);
       }}
     >

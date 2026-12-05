@@ -1,36 +1,25 @@
-import {
-  useCallback,
-  type Dispatch,
-  type MutableRefObject,
-} from "react";
+import { useCallback, type MutableRefObject } from "react";
 import type { PluginRegistry } from "../../../../plugins/registry";
 import type { PinTickerOptions } from "../../../../types/plugin";
-import {
-  useAppGetState,
-  type AppAction,
-  type AppState,
-} from "../../../../state/app/context";
+import { useAppGetState } from "../../../../state/app/context";
 import { normalizeTickerInput } from "../../../../tickers/search";
 import { useRendererHost } from "../../../../ui";
-import type { ThemePickerHandle } from "../../theme-picker";
 import type { Command } from "../registry";
 import { SECURITY_DESCRIPTION_SEARCH, type CollectionCommandId } from "../../helpers";
-import {
-  runDirectCommandAction,
-} from "./index";
+import { runDirectCommandAction } from "./index";
 import type { OpenInlineConfirm } from "../../routing/confirm";
-import {
-  resolveTickerInput,
-  type SharedWorkflowDeps,
-} from "../../workflow/ops";
+import type { CommandBarEnvironment } from "../../surface/environment";
+import { resolveTickerInput, type SharedWorkflowDeps } from "../../workflow/ops";
 import type { CommandBarRoute } from "../../workflow/types";
+import { logFailure } from "../../../../utils/log-failure";
+import { savedTickerOpenKey } from "../../../../tickers/open-target";
+import { tf } from "../../../../i18n";
+import { useToastHost } from "../../../../ui/toast";
 
 interface UseCommandBarDirectCommandRuntimeOptions {
-  activeCollectionId: string | null;
-  activeTickerSymbol: string | null;
+  env: CommandBarEnvironment;
   buildSharedWorkflowDeps: () => SharedWorkflowDeps;
   closeAll: (options?: { revertThemePreview?: boolean }) => void;
-  dispatch: Dispatch<AppAction>;
   executeCollectionCommand: (
     commandId: CollectionCommandId,
     rawInput?: string,
@@ -43,27 +32,42 @@ interface UseCommandBarDirectCommandRuntimeOptions {
   onRunSetupAgain?: () => Promise<void>;
   openBuiltInWorkflow: (actionId: string) => void;
   openInlineConfirm: OpenInlineConfirm;
-  openModeRoute: (
-    screen: "ticker-search" | "layout",
-    initialQuery?: string,
-    payload?: Record<string, unknown>,
-  ) => void;
+  openModeRoute: (screen: "ticker-search" | "layout", initialQuery?: string, payload?: Record<string, unknown>) => void;
   openPaneSettings: (paneId: string | null) => void;
-  persistConfig: (nextConfig: AppState["config"]) => void;
   pluginRegistry: PluginRegistry;
   pushRoute: (route: CommandBarRoute) => void;
   quitApp: () => void;
   rootThemeBaseIdRef: MutableRefObject<string | null>;
   setRootQuery: (query: string) => void;
-  themePickerRef: MutableRefObject<ThemePickerHandle | null>;
+}
+
+/** DES with a ticker typed (`DES SOL-USD`), once Enter has run it. */
+export async function openTypedDescription<T>(steps: {
+  resolve: () => Promise<T | null>;
+  close: () => void;
+  progress: () => () => void;
+  open: (ticker: T) => void;
+  search: () => void;
+}): Promise<void> {
+  const done = steps.progress();
+  steps.close();
+  let resolved: T | null;
+  try {
+    resolved = await steps.resolve();
+  } catch (error) {
+    logFailure("command-bar.des", "Resolve a typed DES ticker failed")(error);
+    resolved = null;
+  } finally {
+    done();
+  }
+  if (resolved) steps.open(resolved);
+  else steps.search();
 }
 
 export function useCommandBarDirectCommandRuntime({
-  activeCollectionId,
-  activeTickerSymbol,
+  env,
   buildSharedWorkflowDeps,
   closeAll,
-  dispatch,
   executeCollectionCommand,
   focusTicker,
   notify,
@@ -73,17 +77,17 @@ export function useCommandBarDirectCommandRuntime({
   openInlineConfirm,
   openModeRoute,
   openPaneSettings,
-  persistConfig,
   pluginRegistry,
   pushRoute,
   quitApp,
   rootThemeBaseIdRef,
   setRootQuery,
-  themePickerRef,
 }: UseCommandBarDirectCommandRuntimeOptions) {
+  const { activeCollectionId, activeTickerSymbol, dispatch, persistConfig, themePickerRef } = env;
   // A confirm it opens (Reset All Data) runs after the bar closed.
   const getState = useAppGetState();
   const rendererHost = useRendererHost();
+  const toast = useToastHost();
   const runSecurityDescriptionShortcut = useCallback(async (query?: string, options?: { forceNewPane?: boolean }) => {
     const trimmed = query?.trim() || "";
     if (!trimmed) {
@@ -97,30 +101,40 @@ export function useCommandBarDirectCommandRuntime({
       return;
     }
 
-    const resolvedTicker = await resolveTickerInput(
-      trimmed,
-      activeTickerSymbol,
-      activeCollectionId,
-      buildSharedWorkflowDeps(),
-      { preserveListingKey: true },
-    );
-    if (resolvedTicker) {
-      focusTicker(resolvedTicker.symbol, {
+    await openTypedDescription({
+      resolve: () => resolveTickerInput(
+        trimmed,
+        activeTickerSymbol,
+        activeCollectionId,
+        buildSharedWorkflowDeps(),
+        { preserveListingKey: true },
+      ),
+      close: () => closeAll({ revertThemePreview: false }),
+      progress: () => {
+        const toastId = toast.info(tf("Resolving {ticker}…", { ticker: trimmed }), { duration: 0 });
+        return () => { if (toastId != null) toast.dismiss(toastId); };
+      },
+      open: (resolvedTicker) => focusTicker(savedTickerOpenKey(resolvedTicker.ticker), {
         ...options,
         instrument: resolvedTicker.instrument,
         listing: resolvedTicker.listing,
-      });
-      closeAll({ revertThemePreview: false });
-      return;
-    }
-    openModeRoute("ticker-search", trimmed, SECURITY_DESCRIPTION_SEARCH);
+      }),
+      // The bar has gone, so its ticker search opens it again, unless it was opened since for something else.
+      search: () => {
+        if (getState().commandBarOpen) return;
+        dispatch({ type: "SET_COMMAND_BAR", open: true, query: "", launch: { kind: "ticker-search", query: trimmed, payload: SECURITY_DESCRIPTION_SEARCH } });
+      },
+    });
   }, [
     activeCollectionId,
     activeTickerSymbol,
     buildSharedWorkflowDeps,
     closeAll,
+    dispatch,
     focusTicker,
+    getState,
     openModeRoute,
+    toast,
   ]);
 
   const runDirectCommand = useCallback((command: Command, arg: string) => {
@@ -141,6 +155,7 @@ export function useCommandBarDirectCommandRuntime({
       onCheckForUpdates,
       onRunSetupAgain,
       openBuiltInWorkflow,
+      openInDesktopApp: rendererHost.openInDesktopApp,
       openInlineConfirm,
       openModeRoute,
       openPaneSettings,

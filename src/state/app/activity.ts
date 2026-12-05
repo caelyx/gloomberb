@@ -1,6 +1,7 @@
 import { type NativeRendererHost as CliRenderer } from "../../ui";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { debugLog } from "../../utils/debug-log";
+import { createListenerSet } from "../../utils/listeners";
 
 const activityLog = debugLog.createLogger("app-activity");
 
@@ -9,7 +10,7 @@ class AppActivityController {
   private hasSeenFocus = false;
   private boundRenderer: CliRenderer | null = null;
   private teardownRenderer: (() => void) | null = null;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = createListenerSet();
 
   bindRenderer(renderer: CliRenderer): () => void {
     if (this.boundRenderer === renderer && this.teardownRenderer) {
@@ -57,10 +58,7 @@ class AppActivityController {
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
+    return this.listeners.subscribe(listener);
   }
 
   isActive(): boolean {
@@ -71,9 +69,7 @@ class AppActivityController {
     if (this.active === active) return;
     this.active = active;
     activityLog.info("activity changed", { active });
-    for (const listener of this.listeners) {
-      listener();
-    }
+    this.listeners.notify();
   }
 
   reset(): void {
@@ -89,25 +85,15 @@ export function bindAppActivity(renderer: CliRenderer): () => void {
   return controller.bindRenderer(renderer);
 }
 
-export function isAppActive(): boolean {
-  return controller.isActive();
-}
-
 export function setAppActive(active: boolean): void {
   controller.setActive(active);
 }
 
-/**
- * Whether the app can be seen, as opposed to whether it has focus. Focus is
- * attention (chat read state, notifications, account polling). Market data
- * follows visibility: a user watches quotes in a window while typing in another
- * app, so streams and refreshes pause only when the window is hidden or
- * minimized. A terminal cannot report visibility and always counts as visible.
- */
+/** Whether the app can be seen, as opposed to whether it has focus. */
 class AppVisibilityController {
   private visible = true;
   private watching = false;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = createListenerSet();
 
   private watchDocument(): void {
     if (this.watching) return;
@@ -121,10 +107,7 @@ class AppVisibilityController {
 
   subscribe(listener: () => void): () => void {
     this.watchDocument();
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
+    return this.listeners.subscribe(listener);
   }
 
   isVisible(): boolean {
@@ -136,9 +119,7 @@ class AppVisibilityController {
     if (this.visible === visible) return;
     this.visible = visible;
     activityLog.info("visibility changed", { visible });
-    for (const listener of this.listeners) {
-      listener();
-    }
+    this.listeners.notify();
   }
 }
 
@@ -175,12 +156,7 @@ export function useAppActive(): boolean {
   );
 }
 
-/**
- * Whether the pane around the caller is on screen inside the layout: not
- * buried under floating windows. The pane host provides it; code outside a
- * pane (the header, the status bar, app services) reads the default, true.
- * This ignores app visibility; `usePaneVisible` combines the two.
- */
+/** Whether the pane around the caller is on screen inside the layout: not buried under floating windows. */
 const PaneInViewContext = createContext(true);
 
 export const PaneInViewProvider = PaneInViewContext.Provider;
@@ -190,10 +166,7 @@ export function usePaneInView(): boolean {
   return useContext(PaneInViewContext);
 }
 
-/**
- * Whether the pane around the caller is the focused one, as its frame draws
- * it (a pane under the open command bar is not). Null outside a pane.
- */
+/** Whether the pane around the caller is the focused one, as its frame draws it (a pane under the open command bar is not). */
 const PaneFocusedContext = createContext<boolean | null>(null);
 
 export const PaneFocusedProvider = PaneFocusedContext.Provider;
@@ -204,10 +177,8 @@ export function usePaneFocused(): boolean | null {
 }
 
 /**
- * Gate a pane's market data (stream priority, polls, refresh clocks) on this:
- * the app can be seen and the pane is on screen. A covered pane should keep
- * its subscriptions at a lower priority rather than drop them, so totals stay
- * current when it comes back; a hidden app pauses everything.
+ * Gate a pane's market data (stream priority, polls, refresh clocks) on this: the app can be seen and
+ * the pane is on screen.
  */
 export function usePaneVisible(): boolean {
   const appVisible = useAppVisible();

@@ -1,13 +1,12 @@
 import { forwardRef, useCallback, useMemo } from "react";
 import { t, tf } from "../../i18n";
-import { hoverBg } from "../../theme/colors";
 import { useThemeColors } from "../../theme/theme-context";
 import { Box, Text, useRendererHost, useUiCapabilities, type ScrollBoxRenderable } from "../../ui";
 import { wrapTextLines } from "../../utils/text-wrap";
 import { MarkdownText, markdownLinks, type MarkdownTextProps } from "../markdown-text";
 import { DetailScrollBody } from "../ui/detail-scroll-body";
 import { KeyValueRow } from "../ui/display";
-import { ExternalLink, usePaneLinkMenuEntry } from "../ui/external-link";
+import { ExternalLink, usePaneLinkMenuEntry, usePaneLinkTarget } from "../ui/external-link";
 import { parseArticle } from "./article-text";
 import { shareItemExcerpt } from "../../shares/item";
 import { usePaneShareItem } from "../../shares/pane-item";
@@ -32,11 +31,7 @@ export interface DetailReaderProps {
   width: number;
   /** Short lines above the text, such as a date or an id and a status. */
   meta?: readonly string[];
-  /**
-   * The item's facts as label and value pairs, laid out as a block on the
-   * desktop and the web. The terminal keeps its compact `meta` lines; with no
-   * `meta`, it lists the facts one to a line, labels aligned.
-   */
+  /** The item's facts as label and value pairs, laid out as a block on the desktop and the web. */
   facts?: readonly DetailFact[];
   body?: string | null;
   /** `markdown` reads headings, lists and inline styles; `text` is the words as written, in paragraphs. */
@@ -50,16 +45,10 @@ const DESKTOP_GEOMETRY: ReaderGeometry = { desktop: true, measure: 0, margin: 0 
 const PARAGRAPH_GAP = "0.9em";
 const URL_LINE = /^https?:\/\/\S+$/;
 
-/**
- * The one reading column (reader-text.tsx): centred at the measure. The
- * DetailScrollBody around it gives the pane's inset, 12px above and 16px below.
- */
+/** The one reading column (reader-text.tsx): centred at the measure. */
 const COLUMN_STYLE = { fontSize: READER_COLUMN_FONT, lineHeight: DESKTOP_LINE_HEIGHT, maxWidth: READER_MEASURE } as const;
 const META_STYLE = { marginBottom: "0.8em" } as const;
-/**
- * At the app's own size, as metadata is in every reader. Its columns come from
- * styles.css: one pair to a row, or two in a wide reader.
- */
+/** At the app's own size, as metadata is in every reader. */
 const FACTS_STYLE = {
   display: "grid",
   columnGap: "2em",
@@ -172,15 +161,7 @@ function LinkMenuEntry({ label, href, onOpen }: { label: string; href: string; o
 
 function FactValue({ fact }: { fact: DetailFact }) {
   const colors = useThemeColors();
-  const { link } = fact;
-  usePaneLinkMenuEntry(link ? `detail-fact:${fact.label}:${fact.value}` : null, link?.label ?? "", () => link?.onOpen());
-  const target = link ? {
-    cursor: "pointer" as const,
-    hoverBackgroundColor: hoverBg(colors),
-    onMouseDown: (event?: { button?: number }) => { if ((event?.button ?? 0) === 0) link.onOpen(); },
-    "data-gloom-interactive": "true",
-    "data-gloom-label": link.label,
-  } : {};
+  const target = usePaneLinkTarget(`detail-fact:${fact.label}:${fact.value}`, fact.link);
   return (
     <Box minWidth={0} {...target}>
       <Text fg={fact.color ?? colors.text} wrapText style={FACT_TEXT_STYLE}>{fact.value}</Text>

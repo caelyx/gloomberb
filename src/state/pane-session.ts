@@ -7,20 +7,7 @@ import {
 } from "react";
 import { useOptionalPaneInstanceId } from "./app/context";
 
-/**
- * Memory a pane keeps for as long as the pane exists, rather than for as long
- * as it is mounted.
- *
- * Docking, floating, stacking or fullscreening a pane draws it in another
- * place in the tree, so its component mounts again. What it shows has to come
- * back on the first frame: a pane that reads it from component state, or has to
- * fetch it again, draws its empty state in between and loses the selection.
- * What the user chose and can save belongs in pane state (`usePluginPaneState`,
- * `usePaneSettingValue`); this holds what cannot be saved or must not be: a
- * live conversation with its answer still coming in, a transcript, a draft.
- * It is in memory only, so a relaunch starts without it, and a shared layout
- * never carries it.
- */
+/** Memory a pane keeps for as long as the pane exists, rather than for as long as it is mounted. */
 
 /**
  * How long a pane's memory outlives its last mounted view. A move between the
@@ -28,7 +15,7 @@ import { useOptionalPaneInstanceId } from "./app/context";
  * the old one; a closed pane never mounts again, and its memory is released
  * after this.
  */
-export const PANE_SESSION_GRACE_MS = 2_000;
+const PANE_SESSION_GRACE_MS = 2_000;
 
 interface SessionEntry {
   id: string;
@@ -61,14 +48,35 @@ function acquire<T>(paneId: string, key: string, create: () => T, dispose: ((val
   return entry;
 }
 
-/** Test hook: releases every pane's memory now, so one test's panes never start on another's. */
-export function resetPaneSessionsForTests(): void {
-  for (const entry of [...sessions.values()]) {
-    if (entry.timer) clearTimeout(entry.timer);
+/** One more view holds the entry; the returned release lets go, once. */
+function hold(entry: SessionEntry): () => void {
+  entry.holders += 1;
+  if (entry.timer) {
+    clearTimeout(entry.timer);
     entry.timer = null;
-    sessions.delete(entry.id);
-    entry.dispose?.(entry.value as never);
   }
+  let held = true;
+  return () => {
+    if (!held) return;
+    held = false;
+    entry.holders -= 1;
+    if (entry.holders <= 0) scheduleRelease(entry);
+  };
+}
+
+/**
+ * `usePaneSession` without React: holds the pane's session for one view of
+ * the pane until `release`, made by `create` on the first hold and released
+ * the grace period after the last view lets go.
+ */
+export function holdPaneSession<T>(
+  paneId: string,
+  key: string,
+  create: () => T,
+  dispose?: (value: T) => void,
+): { value: T; release: () => void } {
+  const entry = acquire(paneId, key, create, dispose);
+  return { value: entry.value as T, release: hold(entry) };
 }
 
 function useScopedPaneId(paneId?: string): string {
@@ -92,17 +100,7 @@ export function usePaneSession<T>(
 ): T {
   const scopedPaneId = useScopedPaneId(paneId);
   const entry = useMemo(() => acquire(scopedPaneId, key, create, dispose), [scopedPaneId, key]);
-  useEffect(() => {
-    entry.holders += 1;
-    if (entry.timer) {
-      clearTimeout(entry.timer);
-      entry.timer = null;
-    }
-    return () => {
-      entry.holders -= 1;
-      if (entry.holders <= 0) scheduleRelease(entry);
-    };
-  }, [entry]);
+  useEffect(() => hold(entry), [entry]);
   return entry.value as T;
 }
 

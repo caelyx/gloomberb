@@ -13,22 +13,13 @@ import { quoteTradingDay, reconcileQuoteDayRange } from "./day-range";
 
 const RETAINED_DESCRIPTIVE_FIELDS = ["high52w", "low52w", "marketCap", "name", "instrumentType"] as const;
 const PRICE_DENOMINATED_DESCRIPTIVE_FIELDS: ReadonlySet<string> = new Set(["high52w", "low52w", "marketCap"]);
-/**
- * Values that belong to one trading day. A quote from another day that leaves
- * them out has no anchor for its own day yet, and keeping the old day's value
- * would show yesterday's close, open or volume as today's. The day range is
- * reconciled separately (reconcileQuoteDayRange).
- */
+/** Values that belong to one trading day. */
 const TRADING_DAY_FIELDS = [
-  "changeSessionDate", "previousClose", "previousCloseDate", "open", "volume", "mark", "bid", "ask", "bidSize", "askSize",
-  "lastTradePrice", "lastTradeTime",
+  "changeSessionDate", "previousClose", "previousCloseDate", "previousCloseSource", "open", "volume", "mark", "bid", "ask", "bidSize", "askSize",
+  "bidAskTime", "lastTradePrice", "lastTradeTime",
 ] as const;
 
-/**
- * Whether two observations from one source describe different trading days.
- * Only sources that declare the day they anchor to are judged; for the rest a
- * partial tick may legitimately rely on the fields it already sent.
- */
+/** Whether two observations from one source describe different trading days. */
 function isOtherTradingDay(current: Quote, next: Quote): boolean {
   if (!current.changeSessionDate && !next.changeSessionDate) return false;
   const currentDay = quoteTradingDay(current);
@@ -57,10 +48,7 @@ function inferSessionConfidence(
   return "unknown";
 }
 
-/**
- * A CCC coin trades through the equity close. The live tape often leaves the
- * session off, and a copied equity close would paint the coin shut.
- */
+/** A CCC coin trades through the equity close. */
 function alwaysOpenSession(quote: Pick<Quote, "listingExchangeName" | "exchangeName" | "instrumentType" | "marketState">): { marketState: MarketState; sessionConfidence: SessionConfidence } | null {
   const open = isAlwaysOpenExchange(quote.listingExchangeName ?? quote.exchangeName)
     || classifyInstrumentType(quote.instrumentType) === "crypto";
@@ -189,7 +177,7 @@ export function mergeQuoteContribution(
 
   // NAV responses are complete dated observations. Never carry an earlier
   // date or intraday session fields into one, or its marker into a later tick.
-  if (current.priceObservation != null || next.priceObservation != null) {
+  if (current.priceObservation != null || next.priceObservation != null || current.futuresPriceKind || next.futuresPriceKind) {
     return { ...next, name: next.name ?? current.name };
   }
 
@@ -201,7 +189,7 @@ export function mergeQuoteContribution(
     // Close provenance belongs to this observation; never borrow an anchor
     // from another session, listing or currency when a new quote omits it.
     ...(!samePriceBasis ? {
-      previousClose: next.previousClose, previousCloseDate: next.previousCloseDate, bid: next.bid, ask: next.ask,
+      previousClose: next.previousClose, previousCloseDate: next.previousCloseDate, previousCloseSource: next.previousCloseSource, bid: next.bid, ask: next.ask,
       open: next.open, mark: next.mark, high52w: next.high52w, low52w: next.low52w,
       lastTradePrice: next.lastTradePrice, lastTradeTime: next.lastTradeTime,
       preMarketPrice: next.preMarketPrice, preMarketChange: next.preMarketChange,
@@ -209,6 +197,8 @@ export function mergeQuoteContribution(
       postMarketPrice: next.postMarketPrice, postMarketChange: next.postMarketChange,
       postMarketChangePercent: next.postMarketChangePercent,
     } : {}),
+    // The book's time is said with its book: a bid or ask that comes undated is undated, never the old book's time.
+    ...(next.bid !== undefined || next.ask !== undefined || !samePriceBasis ? { bidAskTime: next.bidAskTime } : {}),
     priceBasis: next.priceBasis,
     // Said of this observation's price; a tick that does not say leaves it unknown.
     extendedSessionPrint: next.extendedSessionPrint,
@@ -220,6 +210,8 @@ export function mergeQuoteContribution(
     tradingExchangeName: next.tradingExchangeName,
     // Whether the listing no longer trades is said with each observation: a symbol that trades again drops it.
     delisting: next.delisting,
+    // So is a price being the venue's nominal close, nothing having traded: a quote after a trade drops it.
+    nominalPrice: next.nominalPrice,
     // So is a pair's price being its bar's close, and why a stale one stands; a bar's close is no trade.
     intradayBar: next.intradayBar,
     staleReason: next.staleReason,
@@ -230,9 +222,7 @@ export function mergeQuoteContribution(
     regularChangePercent: next.regularClose != null ? next.regularChangePercent : undefined,
   };
 
-  // Where a 52-week range comes from is said of that range: it goes with the range the merge keeps. A tick that
-  // relays the same range without saying (a stream's quote built on the served one) keeps the word; one with
-  // another range, or a copy saved before the word existed, says its own, or none.
+  // Where a 52-week range comes from is said of that range: it goes with the range the merge keeps.
   if (next.high52w !== undefined || next.low52w !== undefined) {
     const relayed = next.yearRangeBasis === undefined && next.high52w === current.high52w && next.low52w === current.low52w;
     const basis = relayed ? current.yearRangeBasis : next.yearRangeBasis;
@@ -260,6 +250,7 @@ export function mergeQuoteContribution(
   } else if (next.previousClose === undefined) {
     delete merged.previousClose;
     delete merged.previousCloseDate;
+    delete merged.previousCloseSource;
   }
   // The day a previous close is from is said of that close and that session: a tick that names
   // none keeps it while both are the same, and drops it otherwise. A close can repeat across
@@ -270,6 +261,34 @@ export function mergeQuoteContribution(
       merged.previousCloseDate = current.previousCloseDate;
     } else {
       delete merged.previousCloseDate;
+    }
+  }
+  const sameSession = !isOtherTradingDay(current, next)
+    && (
+      current.changeSessionDate == null
+      || next.changeSessionDate == null
+      || current.changeSessionDate === next.changeSessionDate
+    );
+  const preserveHistoryBaseline =
+    samePriceBasis
+    && sameSession
+    && current.previousCloseSource === "history"
+    && next.previousCloseSource !== "history"
+    && current.lastUpdated != null
+    && next.lastUpdated === current.lastUpdated
+    && next.price === current.price;
+  if (preserveHistoryBaseline) {
+    merged.previousClose = current.previousClose;
+    merged.previousCloseDate = current.previousCloseDate;
+    merged.previousCloseSource = current.previousCloseSource;
+    merged.change = current.change;
+    merged.changePercent = current.changePercent;
+  } else if (next.previousCloseSource === undefined) {
+    const sameClose = next.previousClose === undefined || next.previousClose === current.previousClose;
+    if (samePriceBasis && sameClose && merged.previousClose === current.previousClose && current.previousCloseSource && isSameTradingDay(current, next)) {
+      merged.previousCloseSource = current.previousCloseSource;
+    } else {
+      delete merged.previousCloseSource;
     }
   }
   // So is a close its daily closes could not date: the next reading says it again.

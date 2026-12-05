@@ -1,13 +1,6 @@
-// Identity of the built-in composite plugins, shared by the native catalog and
-// the browser catalog (catalog-browser.ts). Keep this file import-free so the
-// browser catalog can read it without pulling in native-only modules; the
-// one import, ATTN's listing flag, has none of its own.
-//
-// Screeners & Movers and Ownership & Insiders ship fewer panes on
-// the web, so each catalog gives them their own description rather than
-// advertising panes they lack.
+// Identity of the built-in composite plugins, shared by the native catalog and the browser catalog (catalog-browser.ts).
 
-import { ATTENTION_LISTED } from "./attention/listing";
+import { ATTENTION_LISTED } from "./alt-data/attention/listing";
 
 export const applicationPluginMeta = {
   id: "application",
@@ -24,11 +17,7 @@ export const portfolioPluginMeta = {
   toggleable: true,
 };
 
-// Ticker Research's successors. Every module keeps the `ticker-research`
-// state namespace: these four declare it, Alt Data and Quant default to it,
-// and Credit & Bonds and Earnings compose theirs with an override.
-// `ticker-research` itself now stands for all eight in disabledPlugins (see
-// ownership.ts). The core keeps the name people know.
+// Ticker Research's successors.
 
 export const tickerCorePluginMeta = {
   id: "ticker-core",
@@ -73,18 +62,14 @@ export const newsPluginMeta = {
   toggleable: true,
 };
 
-// Market Overview's successors. Its modules keep the `market-overview` state
-// namespace; Alt Data and Quant default to `ticker-research`, where their
-// Ticker Research modules keep theirs, and compose their Market Overview
-// modules with a `market-overview` override. `market-overview` itself
-// now stands for all six in disabledPlugins (see ownership.ts).
+// Market Overview's successors.
 
 export const globalMarketsPluginMeta = {
   id: "global-markets",
   stateId: "market-overview",
   name: "Global Markets",
   version: "1.0.0",
-  description: "World indices, the world map with chokepoint transits, sector and thematic performance, the FX matrix, and relative rotation.",
+  description: "World indices, chokepoint transits, sector and thematic performance, the FX matrix, and relative rotation.",
   toggleable: true,
 };
 
@@ -120,7 +105,7 @@ export const altDataPluginMeta = {
   name: "Supply Chain & Alt Data",
   version: "1.0.0",
   // Research attention joins once ATTN is listed again (attention/listing.ts).
-  description: `Supply chains and exposure, government awards, hiring, apps and job postings, social mentions, ${ATTENTION_LISTED ? "research attention, " : ""}GPU prices, and power queues.`,
+  description: `Supply chains and exposure, job postings, ${ATTENTION_LISTED ? "research attention, " : ""}and GPU prices.`,
   toggleable: true,
 };
 

@@ -7,7 +7,7 @@ import {
   parseViewSpec,
   setViewRefResolver,
   type ViewSpec,
-} from "../../custom-view";
+} from "../../app/custom-view";
 import { teamPrefix } from "../../../../team/model";
 import { teamStore } from "../../../../team/store";
 import { logFailure } from "../../../../utils/log-failure";
@@ -17,11 +17,8 @@ const CLOUD_VIEWS_CAPABILITY_ID = "cloud.views";
 type Listener = () => void
 
 /**
- * Every team's published views, kept current from the server and the
- * view.updated frames, each registered as a pane template under its team so
- * it shows in the command bar as `MD· Movers`. A `ref` view spec resolves
- * through here, which is how a teammate's later revision reaches an open
- * pane without republishing.
+ * Every team's published views, kept current from the server and the view.updated frames, each
+ * registered as a pane template under its team so it shows in the command bar as `MD· Movers`.
  */
 class TeamViewsStore {
   private views = new Map<string, TeamView>();

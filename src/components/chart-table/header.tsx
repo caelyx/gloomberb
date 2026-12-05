@@ -2,11 +2,12 @@ import { useMemo, type ReactNode } from "react";
 import { useThemeColors } from "../../theme/theme-context";
 import type { PricePoint } from "../../types/financials";
 import type { ChartPanelSpec, ResolvedSeries } from "../../time-series/types";
-import { Box, Text } from "../../ui";
+import { Box, Text, useUiCapabilities } from "../../ui";
 import { displayWidth, truncateToDisplayWidth } from "../../utils/format";
 import { CompositeChart } from "../chart/composite";
 import type { CompositeAxisDomain, CompositeChartProps } from "../chart/composite/types";
 import { PriceSparkline } from "../price-sparkline/view";
+import { ClippedText } from "../ui/display";
 import { StatGrid, type StatItem } from "../ui/stat-grid";
 import type { TableWidthColumn } from "../ui/table-layout";
 import { CHART_COMPACT_ROWS, chartTableChromeRows, chartTableLayout, type ChartTableLayout } from "./layout";
@@ -30,6 +31,7 @@ export interface ChartStripSpec {
 export interface ChartTableChart {
   /** Series the kit chart draws. Their labels are the chart's caption, so name what is plotted. */
   series?: readonly ResolvedSeries[];
+  allowSinglePoint?: boolean;
   panels?: ChartPanelSpec[];
   /** A chart the kit does not draw itself (a curve, a scatter), given the band's size. */
   render?: (size: { width: number; height: number }) => ReactNode;
@@ -38,10 +40,8 @@ export interface ChartTableChart {
   /** Content with a natural height (a few bars): the band never takes more, the table gets the rest. */
   maxRows?: number;
   /**
-   * The most of the height the zone may take, query bar, figures and chart
-   * together, as a share (a third), for a board whose rows are the point and
-   * whose chart is context: it goes in the table's `rootAfter`, under the
-   * rows, and the chart gives way to a strip below its readable rows.
+   * The most of the height the zone may take, query bar, figures and chart together, as a share (a
+   * third), for a board whose rows are the point and whose chart is context: it goes in the table's `rootAfter`, under the rows, and the chart gives way to a strip below its readable rows.
    */
   maxShare?: number;
   /** The strip for a custom chart; kit series derive their own. Null keeps no strip. */
@@ -53,6 +53,9 @@ export interface ChartTableChart {
   cursorDate?: Date | null;
   onCursorDateChange?: (date: Date | null) => void;
   onActivate?: () => void;
+  /** From `useChartTableSelection`: the pane's `p` pins the tab's crosshair on the chart, and the table follows the pin. */
+  pinKeys?: boolean;
+  onPinnedMomentChange?: CompositeChartProps["onPinnedMomentChange"];
   viewport?: { start: Date; end: Date };
   /** Ticks for an x axis that is not a calendar: one per bar, a tenor, a contract month. */
   xAxis?: CompositeChartProps["xAxis"];
@@ -63,9 +66,8 @@ export interface ChartTableChart {
   /** The history is still loading: the band keeps its rows so the table does not jump. */
   loading?: boolean;
   /**
-   * Shown in the band when the series have nothing to draw, so a chart that
-   * follows the selected row keeps its rows on a row without history instead
-   * of the table jumping up and back.
+   * Shown in the band when the series have nothing to draw, so a chart that follows the selected row
+   * keeps its rows on a row without history instead of the table jumping up and back.
    */
   empty?: string;
 }
@@ -87,13 +89,13 @@ export interface ChartTableHeaderProps {
 }
 
 /** The first shown series with a line to draw, and its values. */
-function plottable(series: readonly ResolvedSeries[] | undefined): { entry: ResolvedSeries; values: number[] } | null {
+function plottable({ series, allowSinglePoint }: ChartTableChart): { entry: ResolvedSeries; values: number[] } | null {
   for (const entry of series ?? []) {
     if (entry.hidden) continue;
     const values = entry.points.flatMap((point) => (
       point.value != null && Number.isFinite(point.value) ? [point.value] : []
     ));
-    if (values.length >= 2) return { entry, values };
+    if (values.length >= (allowSinglePoint ? 1 : 2)) return { entry, values };
   }
   return null;
 }
@@ -113,7 +115,7 @@ function seriesSpan(series: readonly ResolvedSeries[]): { first: number; last: n
 }
 
 function stripFromSeries(chart: ChartTableChart): ChartStripSpec | null {
-  const line = plottable(chart.series);
+  const line = plottable(chart);
   const latest = line?.values.at(-1);
   if (!line || latest == null) return null;
   return {
@@ -140,6 +142,7 @@ export function ChartStrip({ strip, width, figures = [] }: {
   figures?: readonly StatItem[];
 }) {
   const colors = useThemeColors();
+  const { nativePaneChrome } = useUiCapabilities();
   const inner = Math.max(0, width - 2);
   const shownValue = figures.some((item) => sameValue(item.value, strip.value)) ? "" : strip.value;
   const shownLabel = figures.some((item) => item.label === strip.label) ? "" : strip.label;
@@ -150,8 +153,11 @@ export function ChartStrip({ strip, width, figures = [] }: {
   const readable = Math.min(labelWidth, 7);
   let labelRoom = Math.max(0, inner - valueWidth - STRIP_MIN_SPARKLINE - 3);
   if (labelRoom < readable) labelRoom = Math.max(0, inner - valueWidth - 2);
-  const label = labelRoom >= readable ? truncateToDisplayWidth(shownLabel, Math.min(labelWidth, labelRoom)) : "";
-  const sparkWidth = Math.max(0, inner - (label ? displayWidth(label) + 1 : 0) - valueWidth - 2);
+  const label = labelRoom >= readable ? shownLabel : "";
+  const labelCells = Math.min(labelWidth, labelRoom);
+  // The desktop and the web cut the label by CSS in the room the terminal's cut leaves it.
+  const labelShown = !label ? 0 : nativePaneChrome ? labelCells : displayWidth(truncateToDisplayWidth(label, labelCells));
+  const sparkWidth = Math.max(0, inner - (label ? labelShown + 1 : 0) - valueWidth - 2);
   const history = useMemo<PricePoint[]>(
     () => strip.values.map((close, index) => ({ date: new Date(index * DAY_MS), close })),
     [strip.values],
@@ -159,7 +165,7 @@ export function ChartStrip({ strip, width, figures = [] }: {
   return (
     <Box flexDirection="row" height={1} flexShrink={0} paddingX={1} gap={1} overflow="hidden">
       <Text fg={strip.color ?? colors.text}>●</Text>
-      {label ? <Text fg={colors.text}>{label}</Text> : null}
+      {label ? <ClippedText fg={colors.text} text={label} width={labelCells} /> : null}
       {sparkWidth >= STRIP_MIN_SPARKLINE ? (
         <Box width={sparkWidth} height={1} flexShrink={0}>
           <PriceSparkline priceHistory={history} width={sparkWidth} period="all" color={strip.color} />
@@ -173,7 +179,7 @@ export function ChartStrip({ strip, width, figures = [] }: {
 /** Where a pane puts its chart when it wants the kit's layout without the kit's header. */
 export function useChartTableLayout(props: ChartTableHeaderProps): ChartTableLayout {
   const { chart } = props;
-  const hasChart = !!chart && (!!chart.render || !!plottable(chart.series) || !!chart.loading || !!chart.empty);
+  const hasChart = !!chart && (!!chart.render || !!plottable(chart) || !!chart.loading || !!chart.empty);
   return chartTableLayout({
     width: props.width,
     height: props.height,
@@ -229,7 +235,7 @@ export function ChartTableHeader(props: ChartTableHeaderProps) {
   if (chart && layout.mode === "full") {
     // No padding: the legend's own one-cell inset lines it up with the figures and the table.
     const size = { width: Math.max(1, width), height: layout.chartRows };
-    const ready = !!chart.render || !!plottable(series);
+    const ready = !!chart.render || !!plottable(chart);
     band = (
       <Box height={layout.chartRows} flexShrink={0} overflow="hidden">
         {!ready ? (
@@ -251,6 +257,8 @@ export function ChartTableHeader(props: ChartTableHeaderProps) {
             cursorDate={chart.cursorDate}
             onCursorDateChange={chart.onCursorDateChange}
             onActivate={chart.onActivate}
+            pinKeys={chart.pinKeys}
+            onPinnedMomentChange={chart.onPinnedMomentChange}
             viewport={viewport}
             xAxis={chart.xAxis}
             legendAccessory={chart.legendAccessory}

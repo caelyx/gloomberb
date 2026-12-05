@@ -14,6 +14,7 @@ import {
 import { currencyPairSpelling } from "../utils/currency-pair";
 import { savedAbroadForBareSymbol } from "./search/bare-symbol";
 import { parseListingWithdrawal, withdrawalLabel } from "../market-data/quotes/delisting";
+import { hongKongWorkingCode } from "../sources/listing-symbols";
 import type { ListingWithdrawal } from "../types/financials";
 import { isRateLimited, isTransientServiceFailure } from "../sources/provider-errors";
 
@@ -39,17 +40,15 @@ export interface ListingVenue {
   /** The exchange withdrew the listing (Hang Seng Bank's 0011 on HKEX): it is on record, and nothing trades there. */
   withdrawal?: ListingWithdrawal;
   /**
-   * The company the line belongs to, as the data service identifies it: two
-   * venues are different companies only when their ids differ, however each
-   * names the company (DHL Group AG on Xetra, Deutsche Post AG in Vienna).
+   * The company the line belongs to, as the data service identifies it: two venues are different
+   * companies only when their ids differ, however each names the company (DHL Group AG on Xetra, Deutsche Post AG in Vienna).
    */
   companyId?: string;
   /** The data service marks the line as its company's home line: its main listing. */
   home?: true;
   /**
-   * The other names the line's company answers to, as the data service sends
-   * them (a former name, a trade name): DHL Group's rows carry "Deutsche Post
-   * AG", the name it had, which a venue that never renamed its line still shows.
+   * The other names the line's company answers to, as the data service sends them (a former name, a
+   * trade name): DHL Group's rows carry "Deutsche Post AG", the name it had, which a venue that never renamed its line still shows.
    */
   aliases?: string[];
 }
@@ -77,12 +76,7 @@ function ownSymbol(listed: string | undefined, asked: string): { symbol: string 
   return symbol && symbol !== asked.trim().toUpperCase() ? { symbol } : {};
 }
 
-/**
- * The venues a symbol trades on and the company on each, from the same
- * listing picker the command bar opens for `SAN:`. This is the one venue list
- * every command names; whether a venue it leaves out trades the symbol is the
- * listing's own quote's to say (`quotedOnVenue`).
- */
+/** The venues a symbol trades on and the company on each, from the same listing picker the command bar opens for `SAN:`. */
 export async function listingVenues(
   symbol: string,
   { store, dataProvider }: ListingDeps,
@@ -182,25 +176,42 @@ export async function readAmbiguousCurrencyPair(typed: string, { store, dataProv
   }
 }
 
+/** The row a bare symbol stands for (`savedRowOfBareSymbol`). */
+export interface BareSymbolRow {
+  /** The saved row, or null when the listing it stands for is not saved yet. */
+  row: TickerRecord | null;
+  /**
+   * The US venue of the listing a row abroad saved under the bare key gave
+   * way to: NYSE for SAN, whose bare key holds Sanofi's Euronext Paris line
+   * while SAN in New York is Banco Santander. A command reads the symbol on
+   * it, so nothing that reads the store by the bare key draws the row abroad.
+   */
+  usExchange?: string;
+}
+
 /**
  * The saved row a bare symbol stands for, read as the command bar reads it
  * (`savedAbroadForBareSymbol`): a row abroad saved under the bare key (SHEL on
- * LSE, saved from SHEL.L) gives way to the symbol's US listing, the row of it
- * saved under another key, or null when that listing is not saved yet. The
- * row abroad stands when the symbol lists on no US exchange, or search could
- * not say.
+ * LSE, saved from SHEL.L) gives way to the symbol's US listing that trades,
+ * the row of it saved under another key, or null when that listing is not
+ * saved yet, with that listing's venue. The row abroad stands when the symbol
+ * lists on no US exchange, its US line stopped trading (SOL saved on ASX,
+ * beside Emeren Group's NYSE line), or search could not say.
  */
-export async function savedRowOfBareSymbol(symbol: string, saved: TickerRecord | null, { store, dataProvider }: ListingDeps): Promise<TickerRecord | null> {
-  if (!saved || !savedAbroadForBareSymbol(symbol, saved)) return saved;
+export async function savedRowOfBareSymbol(symbol: string, saved: TickerRecord | null, { store, dataProvider }: ListingDeps): Promise<BareSymbolRow> {
+  if (!saved || !savedAbroadForBareSymbol(symbol, saved)) return { row: saved };
   try {
     const tickers = new Map((await store.loadAllTickers()).map((ticker) => [ticker.metadata.ticker.toUpperCase(), ticker] as const));
     const resolved = await resolveTickerSearch({ query: symbol, activeTicker: null, tickers, dataProvider });
-    return resolved?.kind === "local" ? resolved.ticker : resolved ? null : saved;
+    if (!resolved || (resolved.kind === "local" && resolved.ticker === saved)) return { row: saved };
+    const row = resolved.kind === "local" ? resolved.ticker : null;
+    const exchange = canonicalExchange(resolved.kind === "local" ? resolved.ticker.metadata.exchange : listingExchange(resolved.result));
+    return { row, ...isUsListingExchange(exchange) ? { usExchange: exchange } : {} };
   } catch (error) {
     // US listings no quote settles between: the lookup asks which, as with nothing saved.
-    if (error instanceof AmbiguousTickerError && !(error instanceof AmbiguousContractError)) return null;
+    if (error instanceof AmbiguousTickerError && !(error instanceof AmbiguousContractError)) return { row: null };
     logFailure("tickers-listing-venues", "Could not resolve bare symbol")(error);
-    return saved;
+    return { row: saved };
   }
 }
 
@@ -246,6 +257,9 @@ export async function readSharedCode(symbol: string, code: string, deps: Listing
  */
 export async function settleTypedListingKey(typed: string, deps: ListingDeps): Promise<string> {
   const key = typed.trim().toUpperCase();
+  const hkex = /^(\d{1,5})\.HK$/.exec(key);
+  const hkCode = hkex ? hongKongWorkingCode(hkex[1]!) : null;
+  if (hkCode) return `${hkCode}:HKEX`;
   const code = typedExchangeCode(key);
   if (!isSharedExchangeCode(code)) return typed;
   const { symbol } = parsePublicTickerKey(key);

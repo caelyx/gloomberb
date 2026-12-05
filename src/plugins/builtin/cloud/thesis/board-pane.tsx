@@ -21,8 +21,7 @@ import { useDialog } from "../../../../ui/dialog";
 import { formatCompactAmount } from "../../../../utils/format";
 import { isPlainKey } from "../../../../utils/keyboard";
 import { usePluginAppActions } from "../../../runtime";
-import { SignInWall } from "../auth-actions";
-import { useCloudUpgradeAction } from "../../shared/cloud-upgrade";
+import { SignInWall, useCloudUpgradeAction } from "../../../cloud-ui";
 import { usePlanAccess } from "../../../../api-client/plan-access";
 import { teamStore } from "../../../../team/store";
 import { ThesisDetail } from "./detail";
@@ -50,15 +49,12 @@ import {
   type BoardGroup,
   type UntrackedRow,
 } from "./model";
-import { promptChoice, promptText } from "./prompts";
+import { promptText, promptThesisScope } from "./prompts";
 import { subscribeRequestedThesis, type ThesisPaneRequest } from "./pane-request";
 import { thesisStore } from "./store";
 
 export const THESIS_PANE_ID = "thesis-board";
-/**
- * The scope select's value for the whole book, whose collection id is null.
- * Not a plain word, so a portfolio or watchlist id named "all" cannot collide.
- */
+/** The scope select's value for the whole book, whose collection id is null. */
 const ALL_SCOPE = "__all__";
 
 type BoardItem =
@@ -200,15 +196,8 @@ export function ThesisBoardPane({ focused, width, height }: PaneProps) {
     if (!typed) return;
     const symbols = parseSymbolList(typed);
     if (symbols.length === 0) return;
-    let scope: { scope: "user" } | { scope: "team"; teamId: string } = { scope: "user" };
-    if (teams.length > 0) {
-      const owner = await promptChoice(dialog, "Whose thesis?", [
-        { id: "user", label: "Mine" },
-        ...teams.map((team) => ({ id: team.id, label: team.name, description: "Shared with the team; teammates can challenge it." })),
-      ], teamStore.getDefaultTeamId() ?? "user");
-      if (!owner) return;
-      if (owner !== "user") scope = { scope: "team", teamId: owner };
-    }
+    const scope = await promptThesisScope(dialog, teams);
+    if (!scope) return;
     const instruments = symbols.map((symbol) => {
       const ticker = tickersBySymbol.get(symbol);
       return { symbol, ...(ticker?.metadata.exchange ? { exchange: ticker.metadata.exchange } : {}) };
@@ -356,7 +345,7 @@ export function ThesisBoardPane({ focused, width, height }: PaneProps) {
 
   const footerInfo = useMemo<PaneFooterSegment[]>(() => {
     const segments: PaneFooterSegment[] = [];
-    if (snapshot.loading) segments.push({ id: "loading", parts: [{ text: "loading", tone: "muted" }] });
+    if (snapshot.loading) segments.push({ id: "loading", progress: true, parts: [{ text: "loading", tone: "muted" }] });
     if (snapshot.offline) segments.push({ id: "offline", parts: [{ text: "offline copy", tone: "warning" }] });
     if (snapshot.error && !snapshot.offline) segments.push({ id: "error", parts: [{ text: snapshot.error, tone: "warning" }] });
     if (exposure.bookValue > 0 && snapshot.theses.length > 0) {

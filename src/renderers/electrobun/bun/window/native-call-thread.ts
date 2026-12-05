@@ -1,14 +1,11 @@
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { debugLog } from "../../../../utils/debug-log";
+import { errorMessage } from "../../../../utils/errors";
 
 const threadLog = debugLog.createLogger("native-call-thread");
 
-/**
- * Electrobun's native library, where its SDK opens it for this process: the
- * working folder, else beside the running Bun. Another thread opens the same
- * one, already loaded.
- */
+/** Electrobun's native library, where its SDK opens it for this process: the working folder, else beside the running Bun. */
 export function nativeWrapperLibraryPath(): string {
   const name = `libNativeWrapper.${process.platform === "win32" ? "dll" : process.platform === "darwin" ? "dylib" : "so"}`;
   const candidates = [join(process.cwd(), name), join(dirname(process.argv0 || process.execPath), name), join(dirname(process.execPath), name)];
@@ -59,7 +56,7 @@ self.onmessage = (event) => {
 export type NativeCallThreadFailure = "open-failed" | "ended" | "stuck";
 
 /** A call the thread took and never began. */
-export interface UnstartedNativeCall {
+interface UnstartedNativeCall {
   /** When it was taken (performance.now()). */
   takenAt: number;
   /** What the caller gave `call` to make it another way. */
@@ -209,7 +206,7 @@ export function startNativeCallThread(
       try {
         worker.postMessage({ type: "call", id, bytes, pointer });
       } catch (error) {
-        fail("ended", error instanceof Error ? error.message : String(error));
+        fail("ended", errorMessage(error));
         return false;
       }
       owed.set(id, { takenAt: performance.now(), replay, started: false });

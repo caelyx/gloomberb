@@ -7,15 +7,18 @@ import { getListingIndexVersion, knownListings, listingIndexKey, subscribeListin
 import {
   DID_YOU_MEAN_CATEGORY,
   isExactTickerResultMatch,
+  isLiteralTickerResult,
+  isThreeLetterTickerQuery,
   leadWithShownListings,
   listingRowKey,
   mergePlainRootTickerResults,
+  mergeShortcutTickerResults,
   mergeTickerSearchResultItems,
   QUICK_LOOK_TICKER_SEARCH_OPTIONS,
   tickerSearchFailureItems,
   underAnotherSymbol,
   venueDropdownResults,
-  withMajorCoinCandidate,
+  withTypedInstrumentCandidates,
   wordNamesCommand,
   type RootTickerReading,
 } from "../ticker-search/results";
@@ -25,18 +28,14 @@ import { orderListResults, type ResultItem } from "../../list/model";
 import { assistAfterListings, exactMatchAfterCommands, type CommandBarCategoryPriorities, type CommandBarSectionOrder } from "../../view-model";
 import type { CommandBarRoute } from "../../workflow/types";
 
-/**
- * How long the root symbol search may take. Gloom Cloud gives up after ten
- * seconds, so a search still going at this point is stuck on something else (a
- * broker that never answers) and the bar stops searching for it.
- */
+/** How long the root symbol search may take. */
 const ROOT_SEARCH_TIMEOUT_MS = 15_000;
 
 /**
  * The search's answer, or a busy service once `timeoutMs` passes: the same row a
  * rate-limited search gets, since nothing was found and a retry may find it.
  */
-export async function searchWithinDeadline<T>(search: Promise<T>, timeoutMs = ROOT_SEARCH_TIMEOUT_MS): Promise<T> {
+async function searchWithinDeadline<T>(search: Promise<T>, timeoutMs = ROOT_SEARCH_TIMEOUT_MS): Promise<T> {
   try {
     return await withDeadline(search, timeoutMs, "Symbol search timed out");
   } catch (error) {
@@ -63,10 +62,8 @@ interface ShownListings {
 }
 
 /**
- * What the bar can show for a symbol the moment it is typed: this visit's
- * answer for the same text, or else the lines the listing index and the
- * saved tickers name exactly, built by the same steps as search's answer so
- * each row is the row the answer brings. Null when neither knows the symbol.
+ * What the bar can show for a symbol the moment it is typed: this visit's answer for the same text, or
+ * else the lines the listing index and the saved tickers name exactly, built by the same steps as search's answer so each row is the row the answer brings.
  */
 function buildInstantAnswer(options: {
   query: string;
@@ -82,13 +79,13 @@ function buildInstantAnswer(options: {
   const { query, fromIndex, cached, tickers, savedSymbolKeys, buildTickerSearchResultItems, localTickerSearchResultItems, homeVenue } = options;
   const localItems = () => localTickerSearchResultItems(query, { limit: 6 });
   if (cached) {
-    return { query, items: mergeTickerSearchResultItems(query, buildTickerSearchResultItems(withMajorCoinCandidate(query, cached, tickers), query), localItems()), fromIndex: false };
+    return { query, items: mergeTickerSearchResultItems(query, buildTickerSearchResultItems(withTypedInstrumentCandidates(query, cached, tickers), query), localItems()), fromIndex: false };
   }
   if (!fromIndex) return null;
   const symbol = symbolSearchQuery(query);
   const known = knownListings(symbol);
   if (known.length === 0 && !savedSymbolKeys.has(listingIndexKey(symbol))) return null;
-  const candidates = withMajorCoinCandidate(symbol, buildTickerSearchCandidates({
+  const candidates = withTypedInstrumentCandidates(symbol, buildTickerSearchCandidates({
     query: symbol,
     tickers,
     providerResults: known,
@@ -111,15 +108,8 @@ function answerTopListing(items: readonly ResultItem[], query: string | null): s
 }
 
 /**
- * Whether an answer says the index named the wrong lines for the text: it
- * leads with another listing, or, of the exact matches it would draw on its
- * own, it puts one of another symbol ahead of a line the index named. The
- * index knows a symbol's own lines. The other exact matches are the company
- * the service marks with the word as typed (HSBC's home line in London and
- * its 0005 in Hong Kong for "hsbc", AIA Group's 1299 for "aia"), which the
- * index cannot know: held behind the ticker's lines on other venues, they
- * would be pushed down, or out of the list. A further line of the symbol
- * itself still goes below the named ones.
+ * Whether an answer says the index named the wrong lines for the text: it leads with another listing,
+ * or, of the exact matches it would draw on its own, it puts one of another symbol ahead of a line the index named.
  */
 function answerOverrulesIndex(items: ResultItem[], query: string, named: readonly string[]): boolean {
   if (answerTopListing(items, query) !== named[0]) return true;
@@ -145,6 +135,7 @@ export function useRootProviderSearch(options: {
     brokerInstanceId?: string | null,
   ) => TickerSearchCandidate[] | null;
   rootPlainTickerSearchArg: string | null;
+  shortcutTickerQuery: string | null;
   /** Set when the query is `NET:` or `NET:N`. Empty string lists every venue. */
   listingSuffix: string | null;
   /** What a plain query written as a terminal's code or a near miss reads as (`VOD LN`, `700.HK`). */
@@ -186,6 +177,7 @@ export function useRootProviderSearch(options: {
     portfolios,
     readTickerSearchCache,
     rootPlainTickerSearchArg,
+    shortcutTickerQuery,
     listingSuffix,
     reading = null,
     rootResultItems,
@@ -208,15 +200,12 @@ export function useRootProviderSearch(options: {
   const activeSearchPortfolio = portfolios.find((portfolio) => portfolio.id === activeCollectionId);
   const searchBrokerId = activeSearchPortfolio?.brokerId;
   const searchBrokerInstanceId = activeSearchPortfolio?.brokerInstanceId;
-  // Built with the keystroke, so the first frame for the text already has it. The index
-  // answers only for a plain symbol: a venue list, a code or near miss whose listing the
-  // answer decides, DES's own list, which the answer replaces whole, and a broker account's
-  // search, whose rows are its own contracts, wait for search.
+  // Built with the keystroke, so the first frame for the text already has it.
   const instantAnswer = useMemo(() => {
     if (currentRoute || !rootTickerSearchArg) return null;
-    return buildInstantAnswer({
+    const answer = buildInstantAnswer({
       query: rootTickerSearchArg,
-      fromIndex: rootTickerSearchArg === rootPlainTickerSearchArg && listingSuffix == null && !reading
+      fromIndex: (rootTickerSearchArg === rootPlainTickerSearchArg || shortcutTickerQuery !== null) && listingSuffix == null && !reading
         && !searchBrokerId && !searchBrokerInstanceId,
       cached: readTickerSearchCache(rootTickerSearchArg, searchBrokerId, searchBrokerInstanceId),
       tickers,
@@ -225,6 +214,9 @@ export function useRootProviderSearch(options: {
       localTickerSearchResultItems,
       homeVenue,
     });
+    if (isThreeLetterTickerQuery(rootTickerSearchArg)
+      && !answer?.items.some((item) => isLiteralTickerResult(item, rootTickerSearchArg))) return null;
+    return answer;
   // The index is read inside; its version says when what it knows changed.
   }, [
     buildTickerSearchResultItems,
@@ -236,6 +228,7 @@ export function useRootProviderSearch(options: {
     readTickerSearchCache,
     reading,
     rootPlainTickerSearchArg,
+    shortcutTickerQuery,
     rootTickerSearchArg,
     savedSymbolKeys,
     searchBrokerId,
@@ -293,7 +286,7 @@ export function useRootProviderSearch(options: {
         published = true;
         setRootProviderResults(mergeTickerSearchResultItems(
           searchQuery,
-          buildTickerSearchResultItems(withMajorCoinCandidate(searchQuery, candidates, tickers), searchQuery),
+          buildTickerSearchResultItems(withTypedInstrumentCandidates(searchQuery, candidates, tickers), searchQuery),
           localTickerSearchResultItems(searchQuery, { limit: 6 }),
         ));
         setRootProviderResultsQuery(searchQuery);
@@ -362,10 +355,7 @@ export function useRootProviderSearch(options: {
 
   const answered = !!rootTickerSearchArg && rootProviderResultsQuery === rootTickerSearchArg && !!rootProviderResults;
   const showingInstant = !answered && !!instantAnswer && instantAnswer.query === rootTickerSearchArg;
-  // An answer keeps the listing rows on screen where they are, its own following, so the row
-  // under the cursor stays put. Not when the index named them, the user has not moved the
-  // highlight, and the answer says the index named the wrong lines (`answerOverrulesIndex`):
-  // then the answer's order and its first row stand.
+  // An answer keeps the listing rows on screen where they are, its own following, so the row under the cursor stays put.
   if (answered && answerLeadRef.current?.answer !== rootProviderResults) {
     const shown = shownListingsRef.current?.query === rootTickerSearchArg ? shownListingsRef.current : null;
     const overruled = !!shown && shown.fromIndex && shown.keys.length > 0 && !rootSelectionNavigatedRef?.current
@@ -388,6 +378,7 @@ export function useRootProviderSearch(options: {
       return [];
     }
     if (rootTickerSearchArg && providerItems) {
+      if (shortcutTickerQuery) return mergeShortcutTickerResults(shortcutTickerQuery, providerItems, rootResultItems);
       if (rootPlainTickerSearchArg) {
         return mergePlainRootTickerResults(rootPlainTickerSearchArg, providerItems, rootResultItems, reading, answerLead);
       }
@@ -401,6 +392,7 @@ export function useRootProviderSearch(options: {
     rootPlainTickerSearchArg,
     rootResultItems,
     rootTickerSearchArg,
+    shortcutTickerQuery,
     answerLead,
   ]);
   // The listing rows as drawn, for the next answer to keep in place.
@@ -413,7 +405,7 @@ export function useRootProviderSearch(options: {
       shownListingsRef.current = { query: rootTickerSearchArg, keys, fromIndex };
     }
   }
-  const rootSectionOrder: CommandBarSectionOrder = listingSuffix != null
+  const rootSectionOrder: CommandBarSectionOrder = listingSuffix != null || shortcutTickerQuery
     ? "ranked"
     : rootPlainTickerSearchArg
       ? "app-first"
@@ -434,21 +426,21 @@ export function useRootProviderSearch(options: {
     () => orderListResults(rootResults, { sectionOrder: rootSectionOrder, categoryPriorities: rootCategoryPriorities }),
     [rootCategoryPriorities, rootResults, rootSectionOrder],
   );
-  // Only the DES route replaces the list wholesale and so wants the selection
-  // reset when the answer lands; a plain query's instruments append below the
-  // local matches, and the row the user is on must stay put.
+  // Only the DES route replaces the list wholesale and so wants the selection reset when the answer lands.
   const activeRootProviderResultsKey = useMemo(() => {
-    if (rootPlainTickerSearchArg) return null;
+    if (rootPlainTickerSearchArg || shortcutTickerQuery) return null;
     if (!rootTickerSearchArg || rootProviderResultsQuery !== rootTickerSearchArg || !rootProviderResults) return null;
     return [
       rootTickerSearchArg,
       ...rootProviderResults.map((item) => `${item.id}:${item.category}:${item.label}:${item.right || ""}`),
     ].join("\n");
-  }, [rootPlainTickerSearchArg, rootProviderResults, rootProviderResultsQuery, rootTickerSearchArg]);
+  }, [rootPlainTickerSearchArg, rootProviderResults, rootProviderResultsQuery, rootTickerSearchArg, shortcutTickerQuery]);
 
   // The rows before the answer are for whatever the query matches locally, not the rows Enter will land on,
   // unless the bar already knows the symbol's lines.
-  const rootResultsCurrent = !rootTickerSearchArg || !!providerItems;
+  const rootResultsCurrent = !rootTickerSearchArg || (!!providerItems && (!rootSearching
+    || !isThreeLetterTickerQuery(rootTickerSearchArg)
+    || providerItems.some((item) => isLiteralTickerResult(item, rootTickerSearchArg))));
 
   return {
     activeRootProviderResultsKey,

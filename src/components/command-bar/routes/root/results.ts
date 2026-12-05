@@ -13,14 +13,14 @@ import {
   type AssistRowHandlers,
 } from "../../assist/model";
 import { matchPrefix, type Command } from "../../commands/registry";
-import { pastedRootList } from "../../commands/collection-list";
+import { pastedRootList, type PastedRootList } from "../../commands/collection-list";
 import { isCollectionCommand, SECURITY_DESCRIPTION_SEARCH } from "../../helpers";
 
 /** A command's code that is a ticker's shape too: letters, as a US listing's symbol is written. */
 const TICKER_SHAPED_CODE = /^[A-Z]{1,5}$/;
 import { recentPaneTemplateArg } from "../../pane-templates/items";
 import { dedupeById, PASTED_LIST_CATEGORY } from "../../view-model";
-import type { ResultItem } from "../../list/model";
+import { isDefaultSelectable, type ResultItem } from "../../list/model";
 import { commandShortcutQuery, shortcutArgument, type parseRootShortcutIntent } from "./shortcuts";
 import type { CommandBarRoute } from "../../workflow/types";
 import { createRootCommandItemBuilder } from "./command-items";
@@ -87,24 +87,13 @@ export interface RootResultModelOptions {
   paneShortcutItems: (options?: PaneShortcutItemsOptions) => ResultItem[];
   pluginCommandItems: () => ResultItem[];
   pluginCommandResultItems: (command: CommandDef, shortcutArg: string) => ResultItem[];
-  /**
-   * The install row for a code only an official plugin the user lacks answers
-   * to. It leads the list but claims nothing: the same text may be a ticker.
-   */
+  /** The install row for a code only an official plugin the user lacks answers to. */
   pluginInstallItem?: ResultItem | null;
   rootQuery: string;
   rootShortcutIntent: RootShortcutIntent;
-  /**
-   * Rows from plugin search providers, already ordered by provider priority.
-   * Appended after the local matches so a late answer never moves the row the
-   * user is aiming at, and only ever adds to what the bar already resolved.
-   */
+  /** Rows from plugin search providers, already ordered by provider priority. */
   providerResultItems?: ResultItem[];
-  /**
-   * Rows from providers that answer from memory, built with the keystroke. The
-   * empty bar shows them under Suggested; typed text ranks them as one block
-   * among the local matches, at the place of their best row.
-   */
+  /** Rows from providers that answer from memory, built with the keystroke. */
   providerMatchItems?: ResultItem[];
   runDirectCommand: (command: Command, arg: string) => void;
   runSecurityDescriptionShortcut: (query?: string) => void | Promise<void>;
@@ -113,9 +102,8 @@ export interface RootResultModelOptions {
 }
 
 /**
- * The row that opens a function's code as a ticker instead (`FB as a ticker`,
- * `CATL as a ticker`): the security search for the code. Null for a code no
- * ticker is written like, or with no security search to open.
+ * The row that opens a function's code as a ticker instead (`FB as a ticker`, `CATL as a ticker`): the
+ * security search for the code.
  */
 function tickerCodeItem(
   code: string,
@@ -157,16 +145,20 @@ function isAssistSectionVisible(
   return assist.auto;
 }
 
-/** "Add 4 symbols to a watchlist", which runs AW on the list as its entries, Bloomberg's codes kept whole. */
+/**
+ * "Add 4 symbols to a watchlist", which runs AW on the list as its entries, Bloomberg's codes kept whole; the sheet's
+ * cells it left out (`N/A`, `#REF!`, `Subtotal`) are named after them.
+ */
 function pastedListItem(
-  symbols: readonly string[],
+  { symbols, skipped }: PastedRootList,
   executeCollectionCommand: RootResultModelOptions["executeCollectionCommand"],
 ): ResultItem {
   const shown = symbols.slice(0, 6).join(", ");
+  const listed = symbols.length > 6 ? `${shown} and ${symbols.length - 6} more` : shown;
   return {
     id: `pasted-list:${symbols.length}:${symbols[0]}`,
     label: `Add ${symbols.length} symbols to a watchlist`,
-    detail: symbols.length > 6 ? `${shown} and ${symbols.length - 6} more` : shown,
+    detail: skipped.length > 0 ? `${listed} · leaves out ${skipped.join(" ")}` : listed,
     category: PASTED_LIST_CATEGORY,
     kind: "action",
     action: () => { void executeCollectionCommand("add-watchlist", symbols.join(", ")); },
@@ -204,7 +196,7 @@ const CONFIG_QUERY_WORDS = new Set(["config", "configuration", "preferences", "p
 const APP_SETTING_COMMAND_IDS = [
   "theme", "language", "header-market", "release-channel", "cycle-chart-renderer", "toggle-value-flashing", "toggle-since-last-visit",
   "toggle-status-bar", "toggle-presentation-mode", "font-size-increase", "font-size-decrease", "toggle-crash-reports",
-  "toggle-usage-counts", "toggle-attention-counts", "check-for-updates",
+  "toggle-usage-counts", "check-for-updates",
 ];
 
 /**
@@ -218,19 +210,25 @@ function rankMatchBlock(
   blockItems: ResultItem[],
   query: string,
 ): ResultItem[] {
+  const namedViews = localItems.filter((item) => item.exactViewMatch);
+  const searchable = namedViews.length ? localItems.filter((item) => !item.exactViewMatch) : localItems;
   if (blockItems.length === 0) {
-    return fuzzyFilter(localItems, query, rootItemSearchText, (item) => item.label);
+    return [...namedViews, ...fuzzyFilter(searchable, query, rootItemSearchText, (item) => item.label, rootItemIsFunction)];
   }
   const block = new Set(blockItems);
-  const ranked = fuzzyFilter([...localItems, ...blockItems], query, rootItemSearchText, (item) => item.label);
+  const ranked = fuzzyFilter([...searchable, ...blockItems], query, rootItemSearchText, (item) => item.label, rootItemIsFunction);
   const firstBlockIndex = ranked.findIndex((item) => block.has(item));
   const local = ranked.filter((item) => !block.has(item));
-  if (firstBlockIndex < 0) return [...local, ...blockItems];
-  return [...local.slice(0, firstBlockIndex), ...blockItems, ...local.slice(firstBlockIndex)];
+  if (firstBlockIndex < 0) return [...namedViews, ...local, ...blockItems];
+  return [...namedViews, ...local.slice(0, firstBlockIndex), ...blockItems, ...local.slice(firstBlockIndex)];
 }
 
 function rootItemSearchText(item: ResultItem): string {
   return `${item.label} ${item.searchText || ""} ${item.detail} ${item.right || ""}`;
+}
+
+function rootItemIsFunction(item: ResultItem): boolean {
+  return item.kind === "command" || item.category === "Panes";
 }
 
 /** Kept short: the empty bar is still a browse list of everything below. */
@@ -492,6 +490,13 @@ export function buildRootResultModel(options: RootResultModelOptions): RootResul
   }
 
   const shortcutClaimedQuery = rootShortcutIntent.kind !== "none";
+  if (shortcutClaimedQuery && shortcutRuns && rootShortcutIntent.prefix === rootQuery.trim().toUpperCase()) {
+    const index = items.findIndex((item) => isDefaultSelectable(item) && (item.kind === "command" || item.kind === "action"));
+    const item = items[index];
+    if (item && item.shortcutQuery !== rootShortcutIntent.prefix) {
+      items[index] = { ...item, shortcutQuery: rootShortcutIntent.prefix };
+    }
+  }
   // Counted before the provider rows: they arrive whenever the network answers,
   // and an assist offer must not appear and vanish as they land.
   const matchCount = items.length;

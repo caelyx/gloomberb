@@ -4,8 +4,11 @@ import { buildTickerSearchCandidates } from "../../../../tickers/search";
 import type { InstrumentSearchResult } from "../../../../types/instrument";
 import { orderListResults } from "../../list/model";
 import { exactMatchAfterCommands } from "../../view-model";
-import { DID_YOU_MEAN_CATEGORY, formatInstrumentBadge, mergePlainRootTickerResults, mergeTickerSearchResultItems, readRootTickerQuery, venueDropdownResults, withMajorCoinCandidate, wordNamesCommand } from "./results";
+import { DID_YOU_MEAN_CATEGORY, formatInstrumentBadge, mergePlainRootTickerResults, mergeShortcutTickerResults, mergeTickerSearchResultItems, readRootTickerQuery, venueDropdownResults, withMajorCoinCandidate, withTypedInstrumentCandidates, wordNamesCommand } from "./results";
+import { resolveTickerSearchRouteQueries, searchTickerRouteCandidates } from "./route";
+import { createTestDataProvider } from "../../../../test-support/data-provider";
 import searchAnswers from "../../../../tickers/search/fixtures/search-answers-2026-11-13.json";
+import { createTestTicker } from "../../../../test-support/ticker";
 
 function resultItem(id: string, label: string, right: string, kind: ResultItem["kind"] = "ticker"): ResultItem {
   return {
@@ -18,6 +21,26 @@ function resultItem(id: string, label: string, right: string, kind: ResultItem["
     action: () => {},
   };
 }
+
+test.each([["MAP", "World Map"], ["FXC", "FX Cross Rates"], ["CAT", "Series Catalog"], ["GE", "P/E Across Tickers"], ["HP", "Price History"], ["BR", "Brokers"], ["G", "Chart"], ["CMP", "Compare"]])(
+  "%s runs its exact function while keeping its colliding listings selectable",
+  (symbol, label) => {
+    const shortcut = { ...resultItem("function", label, "", "command"), category: "Functions", shortcutQuery: symbol };
+    const ticker = symbol === "MAP" ? resultItem("listing", "MAP:MCE", "MCE", "search") : resultItem("listing", symbol, "NASDAQ", "search");
+    const alias = { ...resultItem("alias", "CL=F", "NYMEX", "search"), category: "Exact Match" };
+    const otherVenue = resultItem("other-venue", `${symbol}:TSX`, "TSX", "search");
+    expect(orderListResults(mergeShortcutTickerResults(symbol, [alias, ticker, otherVenue], [shortcut]), { sectionOrder: "ranked" })
+      .map((row) => row.id)).toEqual(["function", "listing", "other-venue"]);
+    expect(mergeShortcutTickerResults(symbol, [ticker], [{ ...shortcut, disabled: true }])[0]?.id).toBe("listing");
+    expect(mergeShortcutTickerResults(symbol, [alias], [shortcut])).toEqual([shortcut]);
+    expect(wordNamesCommand(symbol, [shortcut])).toBe(false);
+    const lowercase = symbol.toLowerCase();
+    expect(wordNamesCommand(lowercase, [shortcut])).toBe(true);
+    expect(orderListResults(mergePlainRootTickerResults(lowercase, [ticker], [shortcut]), {
+      categoryPriorities: exactMatchAfterCommands(),
+    }).map((row) => row.id)).toEqual(["function", "listing"]);
+  },
+);
 
 test("keeps completed ticker-search results authoritative over provisional rows", () => {
   const authoritative = [
@@ -88,9 +111,15 @@ test("\"full\" runs Fullscreen Pane: a line that stopped trading goes last, and 
   expect(wordNamesCommand("maxim", [fullscreen])).toBe(true);
   expect(orderListResults(rows, { sectionOrder: "app-first", categoryPriorities: exactMatchAfterCommands() }).map((item) => item.id))
     .toEqual(["fullscreen", "eq-full"]);
-  // Capitals are a ticker, and three letters are too few to name a command.
+  // Capitals are a ticker, and three letters name a command only as its whole word: "ask" is Ask Gloom, above EQ ASK.
   expect(wordNamesCommand("FULL", [fullscreen])).toBe(false);
   expect(wordNamesCommand("ful", [fullscreen])).toBe(false);
+  const askGloom = { ...resultItem("pane-template:askg", "Ask Gloom", "", "command"), category: "Panes", shortcutQuery: "ASKG" };
+  expect(wordNamesCommand("ask", [askGloom])).toBe(true);
+  expect(wordNamesCommand("ASK", [askGloom])).toBe(false);
+  const ask = { ...resultItem("eq-ask", "ASK", "SET", "search"), category: "Other Listings" };
+  expect(orderListResults(mergePlainRootTickerResults("ask", [ask], [askGloom]), { sectionOrder: "app-first", categoryPriorities: exactMatchAfterCommands() })
+    .map((item) => item.id)).toEqual(["pane-template:askg", "eq-ask"]);
   // A function's examples name no command: "nvda" is not EXPO's `NVDA=40%`.
   expect(wordNamesCommand("nvda", [{ ...resultItem("expo", "Exposure", "", "action"), shortcutQuery: "EXPO", searchText: "AAPL=60% NVDA=40%" }])).toBe(false);
   expect(orderListResults(rows, { sectionOrder: "app-first" }).map((item) => item.id)).toEqual(["eq-full", "fullscreen"]);
@@ -151,6 +180,40 @@ test("a major coin's bare ticker offers the coin, first when the listing ahead c
     { ...resultItem("pair", "BCH-USD", "CCC", "search"), category: "Other Listings", instrumentType: "CRYPTOCURRENCY" },
   ], []);
   expect(rows.map((row) => row.category)).toEqual(["Exact Match", "Other Listings"]);
+});
+
+// SPX in the bar listed SpaceX's six German lines first and the S&P 500 twelfth; `fn SEAS SPX` opens ^SPX.
+test("an index root leads with its index, unless a US listing or a saved ticker trades as the letters", () => {
+  const listing = (symbol: string, name: string, exchange: string, type = "Common Stock"): InstrumentSearchResult => (
+    { providerId: "gloomberb-cloud", symbol, name, exchange, type }
+  );
+  const order = (query: string, results: InstrumentSearchResult[], tickers = new Map()) => withTypedInstrumentCandidates(
+    query,
+    buildTickerSearchCandidates({ query, tickers, providerResults: results, totalLimit: 30 }),
+    tickers,
+  ).map((candidate) => `${candidate.symbol}:${candidate.result?.exchange ?? candidate.ticker?.metadata.exchange}`);
+
+  expect(order("spx", [listing("SPX", "Space Exploration Technologies Corp.", "XETRA"), listing("SPX", "Spirax Group plc", "LSE"),
+    { ...listing("^GSPC", "S&P 500", "SNP", "INDEX"), searchAliases: ["SPX"] }]).slice(0, 2)).toEqual(["^SPX:", "SPX:XETRA"]);
+  // A root with no listing at all, and one quoted under another symbol (VHSI is ^HSIL).
+  expect(order("VIX", [])).toEqual(["^VIX:"]);
+  expect(order("vhsi", [])).toEqual(["^HSIL:"]);
+  // An index search sent keeps its own row, moved to the front.
+  expect(order("NDX", [listing("NDX", "Nordex SE", "XETRA"), listing("^NDX", "NASDAQ-100", "NIM", "INDEX")])).toEqual(["^NDX:NIM", "NDX:XETRA"]);
+  // MOVE trades as Corvex in New York, as every command reads it: the index follows it.
+  expect(order("MOVE", [listing("MOVE", "Corvex, Inc.", "NASDAQ"), listing("MOVE", "Movella", "TSX")])).toEqual(["MOVE:NASDAQ", "^MOVE:", "MOVE:TSX"]);
+  // A ticker saved under the letters is what the user meant by them before.
+  const saved = new Map([["RUT", createTestTicker("RUT", "Saved RUT")]]);
+  expect(order("RUT", [], saved).map((key) => key.split(":")[0])).toEqual(["RUT", "^RUT"]);
+  // Neither a caret nor a word that is no root adds an index.
+  expect(order("^SPX", [listing("^SPX", "S&P 500 Index", "", "INDEX")])).toEqual(["^SPX:"]);
+  expect(order("AAPL", [listing("AAPL", "Apple Inc.", "NASDAQ")])).toEqual(["AAPL:NASDAQ"]);
+
+  // The index is the exact match for its root, as the coin is for BTC.
+  const rows = mergeTickerSearchResultItems("spx", [
+    { ...resultItem("index", "^SPX", "", "search"), detail: "S&P 500 Index", category: "Other Listings", instrumentType: "INDEX" },
+  ], []);
+  expect(rows.map((row) => row.category)).toEqual(["Exact Match"]);
 });
 
 test("an index typed by its code is the exact match; the fund named for it and a name search are not", () => {
@@ -299,6 +362,9 @@ test("a colon dropdown is one exact venue per row, narrowed by the exchange pref
   expect(venueDropdownResults("NET", items, "N").map((item) => item.right)).toEqual(["NYSE"]);
   expect(venueDropdownResults("NET", items, "X").map((item) => item.right)).toEqual(["LSE", "NYSE"]);
   expect(venueDropdownResults("NET", items, "LON").map((item) => item.right)).toEqual(["LSE"]);
+  // A code Gloom Cloud reads as a venue the app has no code of: INTP:IDX is Jakarta's line, and a row saved on IDX.
+  const intp = [resultItem("jakarta", "INTP", "JAKARTA", "search"), resultItem("saved", "INTP", "IDX"), resultItem("us", "INTP", "NYSE", "search")];
+  expect(venueDropdownResults("INTP", intp, "IDX").map((item) => item.id)).toEqual(["jakarta", "saved"]);
   // EURUSD:FX and EURUSD:CCY pick the pair search lists on the currency venue.
   const pairs = [resultItem("eurusd", "EURUSD=X", "CCY", "search"), resultItem("fund", "EURUSD", "LSE", "search")];
   for (const suffix of ["FX", "CCY", ""]) {
@@ -379,6 +445,80 @@ test("a Bloomberg code's listing is the exact match; an unknown market code or a
   expect(merged("700.HK", [search("tencent", "0700", "HKEX")])[0]).toEqual(["tencent", DID_YOU_MEAN_CATEGORY]);
   expect(merged("6758.JP", [search("sony", "6758", "JPX")])[0]).toEqual(["sony", DID_YOU_MEAN_CATEGORY]);
   expect(merged("BRK/B", [search("brk", "BRK.B", "NYSE")])[0]).toEqual(["brk", DID_YOU_MEAN_CATEGORY]);
-  // A name before a legal form is searched as typed, so search finds the company: SE is also SIX Swiss's code.
-  for (const query of ["AAPL", "apple", "VOD.L", "AAPL MSFT", "vod ln", "SAP SE", "SIEMENS AG", "P/E"]) expect(readRootTickerQuery(query), query).toBeNull();
+  // A name before a legal form, lowercase company-name phrases (`nestle sw`), and US preferred tickers (`USB-PA`) stay untouched.
+  for (const query of ["AAPL", "apple", "VOD.L", "AAPL MSFT", "vod ln", "nestle sw", "apple us", "USB-PA", "BAC-PL", "SAP SE", "SIEMENS AG", "P/E"]) expect(readRootTickerQuery(query), query).toBeNull();
+  // Spaced and dashed exchange suffixes ("mbg-de", "vow3 de") promote the intended venue listing even beyond top 5.
+  const mbgRows = [
+    search("otc1", "MBGNF", "OTC"),
+    search("otc2", "MBGYY", "OTC"),
+    search("other1", "MBG1", "NYSE"),
+    search("other2", "MBG2", "NASDAQ"),
+    search("other3", "MBG3", "LSE"),
+    search("xetra", "MBG", "XETRA"),
+  ];
+  expect(readRootTickerQuery("mbg-de")).toMatchObject({ search: "MBG.DE" });
+  expect(merged("mbg-de", mbgRows)[0]).toEqual(["xetra", DID_YOU_MEAN_CATEGORY]);
+  expect(readRootTickerQuery("vow3 de")).toMatchObject({ search: "VOW3.DE" });
+});
+
+test("ticker-search route preserves literal US preferreds and company-name lookups alongside suffix rewrites", async () => {
+  const seenQueries: string[] = [];
+  const dataProvider = createTestDataProvider({
+    search: async (query) => {
+      seenQueries.push(query);
+      const q = query.trim().toUpperCase();
+      if (q === "USB-PA") return [{ providerId: "test", symbol: "USB-PA", name: "U.S. Bancorp Series A Preferred", exchange: "NYSE", currency: "USD", type: "Preferred Stock" }];
+      if (q === "USB.PA") return [{ providerId: "test", symbol: "USB", name: "USB Paris Listing", exchange: "EPA", currency: "EUR", type: "Common Stock" }];
+      if (q === "NESTLE SW") return [{ providerId: "test", symbol: "NESN", name: "Nestle S.A.", exchange: "SWX", currency: "CHF", type: "Common Stock" }];
+      if (q === "NESTLE.SW") return [{ providerId: "test", symbol: "NESTLE", name: "Wrong Rewrite Listing", exchange: "SWX", currency: "CHF", type: "Common Stock" }];
+      if (q === "MBG.DE") return [{ providerId: "test", symbol: "MBG", name: "Mercedes-Benz Group AG", exchange: "XETRA", currency: "EUR", type: "Common Stock" }];
+      if (q === "MBG-DE") return [{ providerId: "test", symbol: "MBGNF", name: "Many Bright Ideas Technologies Inc.", exchange: "OTC", currency: "USD", type: "Common Stock" }];
+      if (q === "VOW3.DE") return [{ providerId: "test", symbol: "VOW3", name: "Volkswagen AG", exchange: "XETRA", currency: "EUR", type: "Common Stock" }];
+      if (q === "FORD DE") return [{ providerId: "test", symbol: "F", name: "Ford Deutschland Motor Co.", exchange: "NYSE", currency: "USD", type: "Common Stock" }];
+      if (q === "XYZ-DE") return [{ providerId: "test", symbol: "XYZ-DE", name: "XYZ Series DE Preferred", exchange: "NYSE", currency: "USD", type: "Preferred Stock" }];
+      if (q === "XYZ.DE") return [{ providerId: "test", symbol: "XYZ", name: "XYZ Xetra AG", exchange: "XETRA", currency: "EUR", type: "Common Stock" }];
+      return [];
+    },
+  });
+  const tickers = new Map();
+
+  // Literal US preferred USB-PA is never rewritten to USB.PA, and its exact NYSE preferred beats any `.PA` alias hit.
+  expect(resolveTickerSearchRouteQueries("USB-PA")).toEqual({ rawQuery: "USB-PA", rewrittenQuery: null });
+  seenQueries.length = 0;
+  const pref = await searchTickerRouteCandidates({ routeQuery: "USB-PA", tickers, dataProvider });
+  expect(pref.effectiveQuery).toBe("USB-PA");
+  expect(pref.candidates[0]).toMatchObject({ symbol: "USB-PA", exchangeLabel: "NYSE" });
+  expect(seenQueries[0]).toBe("USB-PA");
+
+  // Existing company-name query `nestle sw` is never rewritten to NESTLE.SW, so the company match leads.
+  expect(resolveTickerSearchRouteQueries("nestle sw")).toEqual({ rawQuery: "nestle sw", rewrittenQuery: null });
+  seenQueries.length = 0;
+  const nestle = await searchTickerRouteCandidates({ routeQuery: "nestle sw", tickers, dataProvider });
+  expect(nestle.effectiveQuery).toBe("nestle sw");
+  expect(nestle.candidates[0]).toMatchObject({ symbol: "NESN", exchangeLabel: "SWX" });
+  expect(seenQueries[0]).toBe("nestle sw");
+
+  // Intended dashed/spaced suffix forms promote the exact XETRA listing while keeping fallback hits.
+  expect(resolveTickerSearchRouteQueries("mbg-de")).toEqual({ rawQuery: "mbg-de", rewrittenQuery: "MBG.DE" });
+  const mbg = await searchTickerRouteCandidates({ routeQuery: "mbg-de", tickers, dataProvider });
+  expect(mbg.effectiveQuery).toBe("MBG.DE");
+  expect(mbg.candidates[0]).toMatchObject({ symbol: "MBG", exchangeLabel: "XETRA" });
+
+  expect(resolveTickerSearchRouteQueries("vow3 de")).toEqual({ rawQuery: "vow3 de", rewrittenQuery: "VOW3.DE" });
+  const vow3 = await searchTickerRouteCandidates({ routeQuery: "vow3 de", tickers, dataProvider });
+  expect(vow3.effectiveQuery).toBe("VOW3.DE");
+  expect(vow3.candidates[0]).toMatchObject({ symbol: "VOW3", exchangeLabel: "XETRA" });
+
+  // When a literal ticker exists verbatim (`XYZ-DE`), the literal match wins even though a suffix rewrite (`XYZ.DE`) also matches.
+  expect(resolveTickerSearchRouteQueries("XYZ-DE")).toEqual({ rawQuery: "XYZ-DE", rewrittenQuery: "XYZ.DE" });
+  const literalWins = await searchTickerRouteCandidates({ routeQuery: "XYZ-DE", tickers, dataProvider });
+  expect(literalWins.effectiveQuery).toBe("XYZ-DE");
+  expect(literalWins.candidates[0]).toMatchObject({ symbol: "XYZ-DE", exchangeLabel: "NYSE" });
+  expect(literalWins.candidates.some((item) => item.symbol === "XYZ" && item.exchangeLabel === "XETRA")).toBe(true);
+
+  // Even when a short two-word query triggers a rewrite with no listing match (`ford de` -> `FORD.DE`), company-name lookup survives.
+  expect(resolveTickerSearchRouteQueries("ford de")).toEqual({ rawQuery: "ford de", rewrittenQuery: "FORD.DE" });
+  const ford = await searchTickerRouteCandidates({ routeQuery: "ford de", tickers, dataProvider });
+  expect(ford.effectiveQuery).toBe("ford de");
+  expect(ford.candidates[0]).toMatchObject({ symbol: "F", exchangeLabel: "NYSE" });
 });

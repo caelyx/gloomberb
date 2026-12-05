@@ -1,9 +1,6 @@
 /**
- * Public records about companies in difficulty: US 8-K filings under the
- * bankruptcy, obligation and listing items, SEC going-concern disclosures,
- * exchange listing designations and company insolvency notices. Every route
- * is anonymous; field names follow the server, which serves the last three in
- * snake case.
+ * Public records about companies in difficulty: US 8-K filings under the bankruptcy, obligation and
+ * listing items, SEC going-concern disclosures, exchange listing designations and company insolvency notices.
  */
 import type { CloudFilingEventPayload } from "./types";
 
@@ -151,14 +148,4 @@ export interface InsolvencyNoticesPayload {
   limit: number;
   offset: number;
   attributions: DistressAttribution[];
-}
-
-/** `?a=1&b=2` from the defined, non-empty values; empty when there are none. */
-export function distressQuery(params: object): string {
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== null && value !== "") query.set(key, String(value));
-  }
-  const text = query.toString();
-  return text ? `?${text}` : "";
 }

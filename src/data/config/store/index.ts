@@ -1,3 +1,4 @@
+import { logFailure } from "../../../utils/log-failure";
 import type { AppConfig } from "../../../types/config";
 
 export { sanitizeLayout } from "../layout";
@@ -12,15 +13,12 @@ export interface ConfigStoreHost {
   getDataDir(): Promise<string | null>;
   loadConfig(dataDir: string): Promise<AppConfig>;
   saveConfig(config: AppConfig): Promise<void>;
+  claimReleaseNotes?(dataDir: string, version: string): Promise<boolean>;
   initDataDir(dataDir: string): Promise<AppConfig>;
   resetAllData(dataDir: string): Promise<void>;
   exportConfig(config: AppConfig, destPath: string): Promise<void>;
   importConfig(dataDir: string, srcPath: string): Promise<AppConfig>;
-  /**
-   * Reports each change another program makes to the config while this one
-   * runs (a `gloom` command run beside the app). A host whose config no other
-   * program writes leaves it out.
-   */
+  /** Reports each change another program makes to the config while this one runs (a `gloom` command run beside the app). */
   watchExternalChanges?(dataDir: string, listener: (change: ExternalConfigChange) => void): () => void;
 }
 
@@ -58,6 +56,16 @@ export async function saveConfig(config: AppConfig): Promise<void> {
   return (await getHost()).saveConfig(config);
 }
 
+/** Only a known prior claim suppresses the automatic open. */
+export async function claimReleaseNotes(dataDir: string, version: string): Promise<boolean> {
+  try {
+    const host = await getHost();
+    return await (host.claimReleaseNotes?.(dataDir, version) ?? true);
+  } catch (error) {
+    return logFailure("config", "Claiming the automatic release notes failed", true)(error);
+  }
+}
+
 export async function initDataDir(dataDir: string): Promise<AppConfig> {
   return (await getHost()).initDataDir(dataDir);
 }
@@ -74,11 +82,7 @@ export async function importConfig(dataDir: string, srcPath: string): Promise<Ap
   return (await getHost()).importConfig(dataDir, srcPath);
 }
 
-/**
- * Calls `listener` with each change another program makes to the config of
- * `dataDir` while this one runs. The listener folds it into the app's state
- * at once: saves already waiting are written with it.
- */
+/** Calls `listener` with each change another program makes to the config of `dataDir` while this one runs. */
 export function watchExternalConfigChanges(dataDir: string, listener: (change: ExternalConfigChange) => void): () => void {
   let stop: (() => void) | null = null;
   let stopped = false;

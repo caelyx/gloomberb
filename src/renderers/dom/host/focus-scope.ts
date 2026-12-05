@@ -1,16 +1,4 @@
-/**
- * The browser gives up a field's focus when you press somewhere else. Panes,
- * charts and rows all consume their own mousedown, which is exactly what
- * suppresses that, so a field can hold the keyboard long after it looks done.
- *
- * One rule restores the default: a press outside the widget that owns the focus
- * releases it. Widgets whose own chrome must not take focus from their field,
- * such as a suggestion list under an input, mark it with the scope attribute.
- *
- * A dialog is exempt. It owns the pointer while it is open, and releasing a
- * field underneath it re-renders whatever hosts the dialog, which costs the
- * dialog the focus it just took.
- */
+/** The browser gives up a field's focus when you press somewhere else. */
 const FOCUS_SCOPE_ATTRIBUTE = "data-gloom-focus-scope";
 const DIALOG_CLASS_SELECTOR = ".gloom-dialog";
 
@@ -35,7 +23,7 @@ export function isEditableTarget(node: unknown): boolean {
   return tag === "INPUT" || tag === "TEXTAREA";
 }
 
-export function shouldReleaseFocus(active: unknown, target: unknown): boolean {
+function shouldReleaseFocus(active: unknown, target: unknown): boolean {
   if (!isEditableTarget(active) || !target || active === target) return false;
   if (asFocusable(target)?.closest?.(DIALOG_CLASS_SELECTOR)) return false;
   const element = asFocusable(active)!;

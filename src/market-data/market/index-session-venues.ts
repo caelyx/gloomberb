@@ -1,11 +1,4 @@
-/**
- * The venue whose trading days and hours an index's bars follow, for the
- * bare index symbols quoted outside the US. A bare symbol is otherwise read
- * as its US listing, so the Hang Seng's hourly bars, which end at 16:10 Hong
- * Kong time, were judged against New York's close and refused as behind:
- * `history ^HSI --range 1W` answered "No history provider available".
- * Venues are the ones the session tables know (freshness.ts).
- */
+/** The venue whose trading days and hours an index's bars follow, for the bare index symbols quoted outside the US. */
 const INDEX_SESSION_VENUES: Readonly<Record<string, string>> = {
   "^HSI": "HKEX",
   "^HSCE": "HKEX",
@@ -14,6 +7,8 @@ const INDEX_SESSION_VENUES: Readonly<Record<string, string>> = {
   "^KS11": "KRX",
   "^KQ11": "KOSDAQ",
   "^TWII": "TWSE",
+  "000001.SS": "SSE",
+  "399001.SZ": "SZSE",
   "^AXJO": "ASX",
   "^AORD": "ASX",
   "^NSEI": "NSE",
@@ -36,6 +31,7 @@ const INDEX_SESSION_VENUES: Readonly<Record<string, string>> = {
   "^PSI20": "LIS",
   "^GSPTSE": "TSX",
   "^MXX": "BMV",
+  "^BVSP": "B3",
 };
 
 /** The venue a bare index symbol's sessions follow; null for any other symbol and for US indices. */

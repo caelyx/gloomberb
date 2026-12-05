@@ -1,6 +1,6 @@
 import type { GloomPlugin, PluginTarget } from "../types/plugin";
 import type { LoadedExternalPlugin } from "./loader";
-import { debugPlugin } from "./builtin/debug";
+import { debugPlugin } from "./builtin/app/debug";
 import { uiBuiltinPlugins } from "./catalog-ui";
 
 export interface PluginCatalogEntry {
@@ -8,11 +8,7 @@ export interface PluginCatalogEntry {
   source: "builtin" | "external";
   path?: string;
   error?: string;
-  /**
-   * Set when the plugin installed cleanly but cannot run here — IBKR Gateway on
-   * the web build, for example. The catalog still lists it so the marketplace
-   * can explain why it is inert instead of leaving the user wondering.
-   */
+  /** Set when the plugin installed cleanly but cannot run here — IBKR Gateway on the web build, for example. */
   unsupportedTarget?: PluginTarget;
 }
 

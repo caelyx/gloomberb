@@ -19,6 +19,7 @@ import { SocketFeatures } from "./socket-features";
 import { dispatchSocketFrame, type SocketFrameRoutes, type SocketReadyFrame } from "./socket-frames";
 import { SocketListeners } from "./socket-listeners";
 import { QuoteStreamSubscriptions } from "./socket-quotes";
+import { errorMessage } from "../utils/errors";
 
 export { CHAT_ATTACHMENTS_FEATURE, TERMINAL_RELAY_FEATURE } from "./socket-features";
 export { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_FIRST_RECONNECT_MAX_MS, SOCKET_PING_ANSWER_MS, SOCKET_QUIET_PING_MS } from "./socket-connection";
@@ -26,10 +27,8 @@ export { SOCKET_CONNECT_TIMEOUT_MS, SOCKET_FIRST_RECONNECT_MAX_MS, SOCKET_PING_A
 const cloudApiLog = debugLog.createLogger("cloud-api");
 
 /**
- * A hello after this long without any frame (a laptop asleep, an outage)
- * says what changed meanwhile was missed, and the account's listeners load
- * their data again. A deploy's reconnect, a few seconds without frames, does
- * not: every client reconnects then, and each reloading would come at once.
+ * A hello after this long without any frame (a laptop asleep, an outage) says what changed meanwhile
+ * was missed, and the account's listeners load their data again.
  */
 export const SOCKET_RESYNC_AFTER_SILENCE_MS = 60_000;
 
@@ -67,13 +66,7 @@ type ChatChannelConnection = {
   close: () => void;
 };
 
-/**
- * The app's realtime link to Gloom Cloud: quotes, chat, team and scanner
- * feeds over one WebSocket. It keeps the connection open while anything
- * listens and decides what each subscription needs from it; the connection
- * itself, inbound frames, quote batching, feature negotiation and the listener
- * registries live in the `socket-*` modules beside it.
- */
+/** The app's realtime link to Gloom Cloud: quotes, chat, team and scanner feeds over one WebSocket. */
 export class CloudApiSocket {
   private readonly listeners = new SocketListeners();
   private readonly connection: SocketConnection;
@@ -166,7 +159,7 @@ export class CloudApiSocket {
           onMessage(message);
           return message;
         } catch (error) {
-          onError?.(error instanceof Error ? error.message : String(error));
+          onError?.(errorMessage(error));
           throw error;
         }
       },
@@ -189,10 +182,7 @@ export class CloudApiSocket {
     return this.listeners.chatMentionCandidates.add(listener);
   }
 
-  /**
-   * The reader's read state or mute changed on another device or window. Like
-   * notifications, it never opens the socket by itself.
-   */
+  /** The reader's read state or mute changed on another device or window. */
   subscribeChatChannelState(listener: ChatChannelStateListener): () => void {
     return this.listeners.chatChannelState.add(listener);
   }
@@ -244,10 +234,7 @@ export class CloudApiSocket {
     };
   }
 
-  /**
-   * Subscribes to a shared server-computed scanner. Every open pane of the same
-   * kind shares one upstream subscription; the socket fans the payload out.
-   */
+  /** Subscribes to a shared server-computed scanner. */
   subscribeScanner(
     scanner: ScannerKind,
     listener: ScannerListener,

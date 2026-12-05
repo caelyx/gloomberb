@@ -48,12 +48,7 @@ type FocusableNode = {
 type FocusedNode = { blur?(): void; closest?(selector: string): unknown; matches?(selector: string): boolean };
 type SettingsDocument = { activeElement: FocusedNode | null; getElementById(id: string): FocusableNode | null };
 
-/**
- * The highlighted row is where the keyboard acts. A control a click or a closed
- * menu left focused elsewhere in the dialog would take Enter for its own row,
- * so it lets go when the highlight moves away from it. Returns the DOM id the
- * row carries: a Box ref is cell geometry, not the element.
- */
+/** The highlighted row is where the keyboard acts. */
 function useFollowHighlight(selected: boolean): string {
   const rowId = `pane-setting-row-${useId()}`;
   useEffect(() => {
@@ -159,49 +154,6 @@ function DesktopSettingsRow({
   );
 }
 
-function DesktopSettingsList({
-  fields,
-  selectedIndex,
-  settings,
-  noteFor,
-  onHover,
-  onEdit,
-  onSelectRef,
-  onApply,
-}: {
-  fields: PaneSettingField[];
-  selectedIndex: number;
-  settings: Record<string, unknown>;
-  noteFor?: (field: PaneSettingField) => PaneSettingRowNote | null;
-  onHover: (field: PaneSettingField, index: number) => void;
-  onEdit: (field: PaneSettingField, index: number) => void;
-  onSelectRef: (fieldKey: string, element: SelectFieldHandle | null) => void;
-  onApply: (field: PaneSettingField, value: unknown, index: number) => void;
-}) {
-  return (
-    <Box
-      flexDirection="column"
-      style={{
-        marginTop: 2,
-      }}
-    >
-      {fields.map((field, index) => (
-        <DesktopSettingsRow
-          key={field.key}
-          field={field}
-          selected={index === selectedIndex}
-          currentValue={paneSettingValue(field, settings)}
-          note={noteFor?.(field) ?? null}
-          onHover={() => onHover(field, index)}
-          onEdit={() => onEdit(field, index)}
-          onSelectRef={onSelectRef}
-          onApply={(targetField, value) => onApply(targetField, value, index)}
-        />
-      ))}
-    </Box>
-  );
-}
-
 export function DesktopUnavailablePaneSettingsDialog({ dismiss }: { dismiss: () => void }) {
   return (
     <DesktopDialogSurface title="Pane Settings" dismiss={dismiss}>
@@ -236,25 +188,27 @@ export function DesktopPaneSettingsDialogBody({
   onApply: (field: PaneSettingField, value: unknown, index: number) => void;
 }) {
   return (
-    <DesktopDialogSurface
-      title={title}
-      dismiss={dismiss}
-    >
+    <DesktopDialogSurface title={title} dismiss={dismiss}>
       {fields.length === 0 ? (
         <Text fg={colors.textDim} wrapText style={desktopText()}>
           No settings available.
         </Text>
       ) : (
-        <DesktopSettingsList
-          fields={fields}
-          selectedIndex={selectedIndex}
-          settings={settings}
-          noteFor={noteFor}
-          onHover={onHover}
-          onEdit={onEdit}
-          onSelectRef={onSelectRef}
-          onApply={onApply}
-        />
+        <Box flexDirection="column" style={{ marginTop: 2 }}>
+          {fields.map((field, index) => (
+            <DesktopSettingsRow
+              key={field.key}
+              field={field}
+              selected={index === selectedIndex}
+              currentValue={paneSettingValue(field, settings)}
+              note={noteFor?.(field) ?? null}
+              onHover={() => onHover(field, index)}
+              onEdit={() => onEdit(field, index)}
+              onSelectRef={onSelectRef}
+              onApply={(targetField, value) => onApply(targetField, value, index)}
+            />
+          ))}
+        </Box>
       )}
     </DesktopDialogSurface>
   );

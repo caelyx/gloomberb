@@ -1,3 +1,5 @@
+import type { CompanyFrom } from "../../types/company-from";
+
 interface CloudJobsSeriesPoint {
   day: string;
   open: number;
@@ -59,12 +61,16 @@ export interface CloudJobsChange {
 
 export interface CloudJobsSummaryPayload {
   status: "ok";
+  /** The listing whose careers source answers: the one asked, or another line of its company. */
   ticker: string;
   companyName: string | null;
+  /** The line of the company the roles come from, when not the listing asked (an H share's A share, a receipt's home line). */
+  companyFrom?: CompanyFrom;
   coverage: {
     status: string;
     vendor: string | null;
     careersUrl: string | null;
+    boardScope?: string;
     lastCollectedAt: string | null;
     firstObservedAt: string | null;
     daysObserved: number;
@@ -82,12 +88,7 @@ export interface CloudJobsSummaryPayload {
   /** Open postings the system dates within the last 30 days. */
   posted30d?: number | null;
   remoteShare: number | null;
-  /**
-   * Open roles that are standing postings for continuous-hiring positions
-   * (baristas, servers, store associates, nurses). One more of those says
-   * nothing about the company's plans; open minus evergreen is the count of
-   * specific roles.
-   */
+  /** Open roles that are standing postings for continuous-hiring positions (baristas, servers, store associates, nurses). */
   evergreenCount?: number;
   evergreenShare?: number | null;
   /** Share of open roles that are contract or temporary, among those known. */

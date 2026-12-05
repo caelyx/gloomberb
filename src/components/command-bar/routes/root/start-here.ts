@@ -11,11 +11,7 @@ interface StartHereRow {
   codes: readonly string[];
 }
 
-/**
- * The empty bar's first group, for someone who does not know a code yet. Each
- * row runs the same function its code's own row runs, so nothing here is a
- * second way of doing anything; the browse list below still lists them all.
- */
+/** The empty bar's first group, for someone who does not know a code yet. */
 const START_HERE_ROWS: readonly StartHereRow[] = [
   { label: "Look up a company", codes: ["DES"] },
   { label: "Ask Gloom a question", codes: ["ASKG"] },
@@ -24,7 +20,7 @@ const START_HERE_ROWS: readonly StartHereRow[] = [
   // offered, and relative valuation compares that one with its peers.
   { label: "Compare stocks", codes: ["CMP", "RV"] },
   { label: "See who reports earnings", codes: ["ERN"] },
-  // The web has no market movers; the heat map shows the same day.
+  // Fall back to the heat map if Screeners & Movers is disabled.
   { label: "See what is moving today", codes: ["MOST", "HM"] },
   { label: "Read the top news", codes: ["TOP"] },
   { label: "Screen for ideas", codes: ["EQS"] },
@@ -63,9 +59,8 @@ function resolveCodeItem(code: string, sources: StartHereSources): ResultItem | 
 }
 
 /**
- * One row per entry whose function is available here, labelled with what it
- * does, its code in the badge column as every other function's row has it. A row runs exactly what its code's row in
- * the list runs; an entry none of whose codes is available is left out.
+ * One row per entry whose function is available here, labelled with what it does, its code in the
+ * badge column as every other function's row has it.
  */
 export function buildStartHereItems(sources: StartHereSources): ResultItem[] {
   const items: ResultItem[] = [];

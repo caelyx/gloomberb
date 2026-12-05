@@ -51,6 +51,12 @@ export interface BrokerTradingCapabilities {
   orderClasses?: BrokerOrderClass[];
   /** How a trailing stop (`TRAIL` in `orderTypes`) can be set: by price, by percent or both. */
   trailing?: BrokerTrailingUnit[];
+  /**
+   * How the broker holds the orders of a bracket or OCO pair (orders sharing a `linkGroup`). `each`, or omitted: each
+   * changes and cancels on its own. `group`: cancelling any of them cancels the group's other working orders, and none
+   * can be changed (it is cancelled and placed again).
+   */
+  linkedOrders?: "each" | "group";
 }
 
 export interface BrokerCashBalance {
@@ -69,11 +75,13 @@ export interface BrokerAccount {
   currency?: string;
   /** "cloud" is a connection held by the user's Gloom Cloud account. */
   source?: "gateway" | "flex" | "cloud";
-  /**
-   * The account's own number at its brokerage, for one held through an
-   * aggregator (SnapTrade). Another profile that holds that number keeps it.
-   */
+  /** The account's own number at its brokerage, for one held through an aggregator (SnapTrade). */
   brokerageAccountId?: string;
+  /**
+   * Brackets and OCO pairs this account's own brokerage runs, adding to the broker's `orderClasses`: for an aggregator
+   * (SnapTrade) whose accounts sit at different brokerages. The ticket offers the union for this account only.
+   */
+  orderClasses?: BrokerOrderClass[];
   updatedAt?: number;
   asOfDate?: string;
   netLiquidation?: number;
@@ -122,10 +130,7 @@ export interface BrokerPortfolioPerformance {
   points: BrokerPortfolioPerformancePoint[];
 }
 
-/**
- * One leg of a multi-leg option order. The action is what happens to this
- * contract when the order fills; the ratio is its contracts per spread.
- */
+/** One leg of a multi-leg option order. */
 export interface BrokerOrderLeg {
   contract: BrokerContractRef;
   action: BrokerOrderAction;
@@ -137,10 +142,7 @@ export interface BrokerOrderRequest {
   accountId?: string;
   /** A combo contract (`secType: "BAG"`, the underlying's symbol) when the order has legs. */
   contract: BrokerContractRef;
-  /**
-   * BUY pays a net debit and SELL receives a net credit. With legs, the
-   * legs' own actions say which contracts are bought and sold.
-   */
+  /** BUY pays a net debit and SELL receives a net credit. */
   action: BrokerOrderAction;
   orderType: BrokerOrderType;
   quantity: number;
@@ -226,10 +228,7 @@ export interface BrokerOrder {
   legs?: BrokerOrderLeg[];
   trailingAmount?: number;
   trailingPercent?: number;
-  /**
-   * Orders the broker holds together (a bracket's entry and exits, an OCO
-   * pair) share this id; the broker cancels or activates them as one fills.
-   */
+  /** Orders the broker holds together (a bracket's entry and exits, an OCO pair) share this id. */
   linkGroup?: string;
   linkRole?: BrokerOrderLinkRole;
 }

@@ -1,19 +1,17 @@
 import type { GloomPlugin } from "../types/plugin";
 import type { LoadedExternalPlugin } from "./loader";
-import { newsPlugin } from "./builtin/news";
-import { notesPlugin } from "./builtin/notes";
-import { customViewPlugin } from "./builtin/custom-view";
+import { newsPlugin } from "./builtin/markets/news";
+import { notesPlugin } from "./builtin/app/notes";
+import { customViewPlugin } from "./builtin/app/custom-view";
 import { gloomberbCloudPlugin } from "./builtin/cloud";
-import { alertsPlugin } from "./builtin/alerts";
-import { researchSearchPlugin } from "./builtin/research-search";
-import { marketHeatmapPlugin } from "./builtin/market-heatmap";
-import { marketHaltsPlugin } from "./builtin/market-halts";
-import { fearGreedPlugin } from "./builtin/fear-greed";
-import { membersPlugin } from "./builtin/members";
-import { ipoCalendarPlugin } from "./builtin/ipo-calendar";
-import { clinicalTrialsPlugin } from "./builtin/clinical-trials";
-import { commentLettersPlugin } from "./builtin/comment-letters";
-import { openFdaPlugin } from "./builtin/openfda";
+import { alertsPlugin } from "./builtin/app/alerts";
+import { researchSearchPlugin } from "./builtin/equities/research-search";
+import { marketHeatmapPlugin } from "./builtin/markets/market-heatmap";
+import { marketHaltsPlugin } from "./builtin/markets/market-halts";
+import { fearGreedPlugin } from "./builtin/markets/fear-greed";
+import { membersPlugin } from "./builtin/markets/members";
+import { ipoCalendarPlugin } from "./builtin/markets/ipo-calendar";
+import { commentLettersPlugin } from "./builtin/filings/comment-letters";
 import { altDataPlugin } from "./builtin/composite/alt-data";
 import { applicationPlugin } from "./builtin/composite/application";
 import { brokerPlugin } from "./builtin/composite/broker";
@@ -54,9 +52,7 @@ export const uiBuiltinPlugins: GloomPlugin[] = [
   fearGreedPlugin,
   membersPlugin,
   ipoCalendarPlugin,
-  clinicalTrialsPlugin,
   commentLettersPlugin,
-  openFdaPlugin,
   ratesMacroPlugin,
   creditPlugin,
   earningsPlugin,
@@ -65,12 +61,8 @@ export const uiBuiltinPlugins: GloomPlugin[] = [
 ];
 
 /**
- * The plugin list for a UI renderer: the built-ins it ships with, plus any
- * external plugins that loaded and support this renderer.
- *
- * Deliberately not `getLoadablePlugins`, which is the CLI catalog and also
- * carries the debug plugin. Routing the desktop
- * through it would quietly change which plugins the app runs.
+ * The plugin list for a UI renderer: the built-ins it ships with, plus any external plugins that
+ * loaded and support this renderer.
  */
 export function getRendererPlugins(externalPlugins: readonly LoadedExternalPlugin[] = []): GloomPlugin[] {
   return [

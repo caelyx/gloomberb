@@ -1,21 +1,33 @@
 import { logFailure } from "../../../utils/log-failure";
-import type { HeadlessPaneFreshness } from "../../../types/headless";
+import type { HeadlessPaneContext, HeadlessPaneFreshness } from "../../../types/headless";
 import type { Quote, QuoteIndexSession } from "../../../types/financials";
-import { isQuoteBeforeLatestSession, isQuoteStaleForCurrentSession } from "../../../market-data/quotes/freshness";
-import { delayedFeedLagMs, readIndexSession } from "../../../market-data/market/freshness";
+import { awaitingFirstDelayedPrint, indexSessionToVerifiedClose, isQuoteBeforeLatestSession, isQuoteStaleForDisplay } from "../../../market-data/quotes/freshness";
+import { quoteFeedDelayMinutes } from "../../../market-data/market/freshness";
 import { quoteHeadlineTime } from "../../../market-data/market/status";
 import { indexLevelMarketState } from "../../../market-data/market/index-level";
+import { isOutsideFuturesProductHours } from "../../../market-data/market/futures-product-hours";
 import { barSizeFromGap, medianBarGap } from "../../../time-series/bar-spacing";
 import { apiClient } from "../../../api-client";
-import { isPerpetualExchange } from "../../../tickers/perpetual-listing";
-import { hasProAccess } from "../../../api-client/plan-rules";
+import { CLOUD_NEWS_DELAY_HOURS, hasLiveAccess, type PlanAccessUser } from "../../../api-client/plan-rules";
 import { savedCopyMark } from "../../../data/saved-copies";
+import { CLOUD_SOURCE, quotesSourceName, type BrokerNameOf } from "../../../market-data/quotes/export-identity";
+
+/** Freshness declarations shared by built-in reports. */
+
+/** A broker's quote names the broker as its source, by the adapters a report reads its account through. */
+export function brokerNameOf(ctx: Pick<HeadlessPaneContext, "resolveBroker">): BrokerNameOf {
+  return (providerId) => ctx.resolveBroker?.(providerId)?.name;
+}
 
 /**
- * Freshness declarations shared by built-in reports. Each `fn` report ends
- * with the source, as-of and status line these feed; see
- * docs/usage.md#how-current-a-report-is.
+ * The source of a book (a portfolio or watchlist) valued at its quotes: where its holdings are from,
+ * then where the prices are (`Local portfolio and Gloom Cloud`, `Local watchlist and Interactive Brokers`), the prices' source left out when one of them has no name to give.
  */
+export function bookSource(holdings: string, quotes: Iterable<Quote | null | undefined>, brokerName?: BrokerNameOf): string {
+  const shown = [...quotes].filter((quote): quote is Quote => quote != null);
+  const prices = shown.length > 0 ? quotesSourceName(shown, brokerName) : CLOUD_SOURCE;
+  return prices ? `${holdings} and ${prices}` : holdings;
+}
 
 /** Analyses over end-of-day history: not a feed, but stale once the closes stop arriving. */
 export const DAILY_CLOSES: HeadlessPaneFreshness = { status: "not-a-feed", basis: "daily closes", cadence: "daily" };
@@ -67,17 +79,11 @@ export const SEC_FILINGS_VIEW: Pick<HeadlessPaneFreshness, "source" | "status" |
   basis: "filed data",
 };
 
-/** Places and listings that change only when someone edits them: venues, ports, pipelines. */
-export const REFERENCE_DATA: HeadlessPaneFreshness = { status: "not-a-feed", basis: "reference data", oldest: null };
-
 /** Company fundamentals, estimates and calendars: reported figures, not a feed. */
 export const REPORTED_DATA: HeadlessPaneFreshness = { status: "not-a-feed", basis: "reported data" };
 
 /** What a news list's as-of is: its newest story, not the time it was read. */
 const NEWEST_STORY = "newest story";
-
-/** Gloom Cloud's delayed quotes run behind each venue by a lag the app knows (`delayedFeedLagMs`). */
-const CLOUD_QUOTE_PROVIDER_ID = "gloomberb-cloud";
 
 interface QuoteFreshnessFields {
   dataSource?: "live" | "delayed";
@@ -104,9 +110,8 @@ export function quoteFreshnessFields(
 ): QuoteFreshnessFields {
   if (!quote) return {};
   const exchange = quote.listingExchangeName || quote.exchangeName;
-  // A perpetual's venue is read about once a minute, not held back by a feed lag.
-  const delayed = quote.dataSource === "delayed" && quote.providerId === CLOUD_QUOTE_PROVIDER_ID && !isPerpetualExchange(exchange);
-  const sessionCalendar = readIndexSession(quote.indexSession);
+  const delayMinutes = quoteFeedDelayMinutes(quote);
+  const sessionCalendar = indexSessionToVerifiedClose(quote, now);
   // A print older than its venue's latest session says nothing of where that market stands now (no "markets open" beside it);
   // a nominal price is that session's, its last trade older.
   const session = !!quote.nominalPrice || !isQuoteBeforeLatestSession(quote, now);
@@ -114,12 +119,15 @@ export function quoteFreshnessFields(
     // A quote served from its saved copy, its refresh having failed, marks the row drawn from it.
     ...savedCopyMark(quote),
     ...(quote.dataSource === "live" || quote.dataSource === "delayed" ? { dataSource: quote.dataSource } : {}),
-    stale: isQuoteStaleForCurrentSession(quote, now),
+    stale: isQuoteStaleForDisplay(quote, now),
     ...(quote.nominalPrice ? { nominal: true as const } : {}),
-    ...(delayed ? { delayMinutes: delayedFeedLagMs(exchange) / 60_000 } : {}),
+    ...(delayMinutes != null ? { delayMinutes } : {}),
     ...(exchange && session ? { sessionExchange: exchange } : {}),
-    // An index's final close reads as a close, not after hours.
-    ...(quote.marketState && session ? { marketState: indexLevelMarketState(quote) } : {}),
+    // An index's final close reads as a close, not after hours; a grain or a soft outside its own hours, as closed.
+    ...(awaitingFirstDelayedPrint(quote, now) ? { marketState: "REGULAR" as const }
+      : quote.marketState && session
+        ? { marketState: isOutsideFuturesProductHours(quote, now) ? "CLOSED" as const : indexLevelMarketState(quote) }
+        : {}),
     ...(sessionCalendar && session ? { sessionCalendar } : {}),
   };
 }
@@ -132,23 +140,30 @@ export function quoteFreshnessFields(
  * for (`asOfDate`), not by the older last trade. A board publishes one per
  * quote it shows, so `fn` and `shot` date it as `quote` dates the same quotes.
  */
-export function quoteObservation(quote: Quote, now = Date.now()): QuoteFreshnessFields & { updatedAt: number; asOfDate?: string } {
+export function quoteObservation(quote: Quote, now = Date.now()): QuoteFreshnessFields & {
+  quoteSymbol: string; updatedAt: number; asOfDate?: string; futuresPriceKind?: Quote["futuresPriceKind"];
+} {
   return {
     ...quoteFreshnessFields(quote, now),
+    quoteSymbol: quote.symbol,
     updatedAt: quoteHeadlineTime(quote),
+    ...(quote.futuresPriceKind ? { futuresPriceKind: quote.futuresPriceKind } : {}),
     ...(quote.nominalPrice ? { asOfDate: quote.nominalPrice.session } : {}),
   };
 }
 
-/**
- * Whether the Gloom Cloud session a report reads with has real-time access:
- * no session reads as a free account; a session is asked for its plan. Null
- * when the plan cannot be read, so the report does not guess a delay.
- */
+/** Null when there is no known entitlement, rather than assuming Free. */
+export function cloudPlanRealtimeAccess(user: PlanAccessUser | null): boolean | null {
+  if (!user) return null;
+  if (hasLiveAccess(user)) return true;
+  return user.emailVerified === false || user.plan != null || user.effectivePlan != null ? false : null;
+}
+
+/** Signed-out reports read as Free; a signed-in account needs a known plan. */
 export async function cloudRealtimeAccess(): Promise<boolean | null> {
   if (!apiClient.isSignedIn()) return false;
   try {
-    return hasProAccess(apiClient.getCurrentUser() ?? await apiClient.getSession());
+    return cloudPlanRealtimeAccess(apiClient.getCurrentUser() ?? await apiClient.getSession());
   } catch (error) {
     return logFailure("shared.report-freshness", "Read Cloud plan for report freshness failed", null)(error);
   }
@@ -163,5 +178,6 @@ export async function cloudRealtimeAccess(): Promise<boolean | null> {
 export function cloudNewsFreshness(realtime: boolean | null): HeadlessPaneFreshness {
   const stories: HeadlessPaneFreshness = { observedKey: "publishedAt", oldest: null, asOfLabel: NEWEST_STORY };
   if (realtime === true) return { ...stories, status: "live" };
-  return { ...stories, status: "not-a-feed", basis: "published stories" };
+  if (realtime === false) return { ...stories, status: "delayed", delayMinutes: CLOUD_NEWS_DELAY_HOURS * 60 };
+  return { ...stories, status: "unreported" };
 }

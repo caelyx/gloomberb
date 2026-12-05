@@ -3,13 +3,12 @@ import type { HeadlessPaneFreshness, HeadlessPaneRow } from "../types/headless";
 import { deriveHeadlessFreshness, type ReportFreshness } from "./pane-functions/freshness";
 import { quoteObservation, REPORTED_DATA } from "../plugins/builtin/shared/report-freshness";
 import { latestReportedPeriod } from "../utils/latest-financial-period";
-import { quoteSourceName } from "../market-data/quotes/export-identity";
+import { quotesSourceName, type BrokerNameOf } from "../market-data/quotes/export-identity";
+import { canonicalExchange, parsePublicTickerKey } from "../utils/exchanges";
 
 /**
- * The source, as-of and status line of a plain CLI command, derived exactly as
- * an `fn` report derives it: rows read like a headless report's rows (quote
- * `dataSource`, `delayMinutes`, `stale` flags, observation times, worst of
- * across rows) under what the command declares about them. Nothing to cite, no line.
+ * The source, as-of and status line of a plain CLI command, derived exactly as an `fn` report derives
+ * it: rows read like a headless report's rows (quote `dataSource`, `delayMinutes`, `stale` flags, observation times, worst of across rows) under what the command declares about them.
  */
 export function rowsFreshness(
   rows: readonly object[],
@@ -25,28 +24,21 @@ export function rowsFreshness(
   );
 }
 
-/**
- * Worst of across the quotes shown, dated by the newest, with their delay and
- * where their markets stand. Quotes that failed to load say nothing.
- */
+/** Worst of across the quotes shown, dated by the newest, with their delay and where their markets stand. */
 export function quotesFreshness(
   quotes: Iterable<Quote | null | undefined>,
   declared?: HeadlessPaneFreshness,
   now = Date.now(),
+  brokerName?: BrokerNameOf,
 ): ReportFreshness | undefined {
-  const shown = [...quotes].filter((quote): quote is Quote => quote != null);
+  const shown = newestPerListing(quotes);
   const rows = shown.map((quote) => quoteObservation(quote, now));
-  // A coin priced by an exchange's own trade names the exchange, as its pane footer does: `Coinbase and Kraken`.
-  const names = shown.some((quote) => quote.priceVenue) ? [...new Set(shown.map((quote) => quoteSourceName(quote)))] : [];
-  const source = !declared?.source && names.length > 0 && names.every(Boolean) ? names.join(" and ") : undefined;
-  return rows.length > 0 ? rowsFreshness(rows, source ? { ...declared, source } : declared, undefined, now) : undefined;
+  const declaresSource = declared?.source === null || !!declared?.source?.trim() || !!declared?.sources?.length;
+  const source = declaresSource ? undefined : quotesSourceName(shown, brokerName) || null;
+  return rows.length > 0 ? rowsFreshness(rows, source === undefined ? declared : { ...declared, source }, undefined, now) : undefined;
 }
 
-/**
- * Fundamentals: reported figures, not a feed. Dated by when the statistics
- * block was observed, with the newest statement period they run through
- * named in the status; stale only when the block says so.
- */
+/** Fundamentals: reported figures, not a feed. */
 export function fundamentalsFreshness(financials: TickerFinancials, now = Date.now()): ReportFreshness {
   const fundamentals = financials.fundamentals;
   const period = latestReportedPeriod(financials);
@@ -70,4 +62,21 @@ export function valuationFreshness(financials: TickerFinancials, now = Date.now(
   if (!quote || financials.fundamentals?.stale === true) return fundamentalsFreshness(financials, now);
   const period = latestReportedPeriod(financials);
   return rowsFreshness([quoteObservation(quote, now)], period ? { note: `reported through ${period}` } : undefined, undefined, now)!;
+}
+
+/**
+ * Each listing's newest quote (its symbol on its venue, however the symbol is spelled), in the order first seen. Of
+ * two copies of one print, the stale one: a stale listing is never hidden behind a copy that does not say so.
+ */
+function newestPerListing(quotes: Iterable<Quote | null | undefined>): Quote[] {
+  const newest = new Map<string, Quote>();
+  for (const quote of quotes) {
+    if (quote == null) continue;
+    const listing = parsePublicTickerKey(quote.symbol ?? "");
+    const key = `${listing.symbol}:${canonicalExchange(listing.exchange || quote.listingExchangeName || quote.exchangeName)}`;
+    const held = newest.get(key);
+    const newer = !held || !(held.lastUpdated >= quote.lastUpdated);
+    if (newer || (held.lastUpdated === quote.lastUpdated && quote.stale === true && held.stale !== true)) newest.set(key, quote);
+  }
+  return [...newest.values()];
 }

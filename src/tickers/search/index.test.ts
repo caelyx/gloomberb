@@ -3,7 +3,7 @@ import { describe, expect, jest, test } from "bun:test";
 import type { DataProvider } from "../../types/data-provider";
 import type { InstrumentSearchResult } from "../../types/instrument";
 import type { TickerRecord } from "../../types/ticker";
-import { createTestDataProvider } from "../../test-support/data-provider";
+import { createTestDataProvider, createTestQuote } from "../../test-support/data-provider";
 import {
   AmbiguousTickerError,
   buildTickerSearchCandidates,
@@ -35,6 +35,16 @@ function makeSearchResult(
     ...overrides,
   };
 }
+
+test("a fresh exact coin-name search offers spot before tracker listings, without rewriting explicit searches", () => {
+  const tracker = makeSearchResult("BITCOIN.XBT", "Bitcoin Tracker One XBT Provider", { exchange: "SFB", type: "ETF" });
+  const spot = makeSearchResult("BTC-USD", "Bitcoin", { exchange: "CCC", type: "CRYPTOCURRENCY" });
+  const search = (query: string, providerResults: InstrumentSearchResult[]) =>
+    buildTickerSearchCandidates({ query, providerResults, tickers: new Map() }).map((row) => row.symbol);
+  expect(search("bitcoin", [tracker])).toEqual(["BTC-USD", "BITCOIN.XBT"]);
+  expect(search("Bitcoin", [tracker, spot])).toEqual(["BTC-USD", "BITCOIN.XBT"]);
+  for (const query of ["Bitcoin Tracker One", "BITCOIN.XBT", "BTC"]) expect(search(query, [tracker])).not.toContain("BTC-USD");
+});
 
 function makeDataProvider(results: InstrumentSearchResult[]): DataProvider {
   return createTestDataProvider({
@@ -161,6 +171,27 @@ describe("ticker-search utilities", () => {
     expect(error).toBeInstanceOf(AmbiguousTickerError);
     expect(error.listings[0]).toMatch(/^YAR:(OSL|XOSL)$/);
     expect(error.listings).toHaveLength(4);
+  });
+
+  test("a bare symbol whose own line stopped trading is the company's home line that still trades, saved abroad or not", async () => {
+    // /market/search?q=SOL on 2026-11-21: the bare quote is Emeren's NYSE receipt, last traded 12 Dec 2025.
+    const delisting = { status: "inactive" as const, lastTradeDate: "2025-12-12", historyStart: "2016-01-04" };
+    const emeren = makeSearchResult("SOL", "Emeren Group Ltd American Depositary Shares", { exchange: "NYSE", currency: "USD", delisting });
+    const soul = makeSearchResult("SOL", "Washington H. Soul Pattinson and Company Limited", { exchange: "ASX", currency: "AUD", homeListing: true });
+    const solvay = makeSearchResult("SOL", "Solvay SA", { exchange: "XETRA", currency: "EUR" });
+    const resolve = (rows: InstrumentSearchResult[], tickers = new Map<string, TickerRecord>()) => resolveTickerSearch({
+      query: "SOL", activeTicker: null, tickers,
+      dataProvider: createTestDataProvider({ search: async () => rows,
+        getQuote: async () => createTestQuote({ symbol: "SOL", listingExchangeName: "NYSE", currency: "USD", delisting }) }),
+    });
+    // The command bar leads with Soul Pattinson once search answers; Enter before it does, and every command, agree.
+    expect(await resolve([emeren, solvay, soul])).toMatchObject({ kind: "provider", result: { exchange: "ASX" } });
+    // A row saved abroad under the bare key stands: the US line that stopped never takes the symbol from it.
+    const saved = createTestTicker("SOL", soul.name, { exchange: "ASX", currency: "AUD" });
+    expect(await resolve([emeren, solvay, soul], new Map([["SOL", saved]]))).toMatchObject({ kind: "local", ticker: saved });
+    // With no home line that trades (HFC's Hampton Financial is no company's marked home), the stopped line stays the
+    // symbol's, so `quote HFC` can say it became DINO.
+    expect(await resolve([emeren, solvay, { ...soul, homeListing: false }])).toMatchObject({ kind: "provider", result: { exchange: "NYSE" } });
   });
 
   test("ambiguous symbols require venue, currency and exact quote evidence", async () => {
@@ -611,6 +642,28 @@ describe("ticker-search utilities", () => {
     });
     expect(asked).toContain("BTC-USD");
     expect(asked).not.toContain("BTC CRYP");
+  });
+
+  test.each(["CL", "ES", "GC", "NG", "SI"])("%s keeps the stock first and the exact future above prefix matches", async (root) => {
+    const future = `${root}=F`;
+    const verified: string[] = [];
+    let listed = false;
+    const dataProvider = createTestDataProvider({
+      search: async (query) => query === future ? listed ? [makeSearchResult(future, `${root} continuous`, { exchange: "CME", type: "FUTURE" })] : [] : [
+        makeSearchResult(root, `${root} stock`, { exchange: "NYSE" }),
+        ...Array.from({ length: 26 }, (_, index) => makeSearchResult(`${root}${index}`, `${root} prefix ${index}`)),
+      ],
+      getQuote: async (symbol) => {
+        verified.push(symbol);
+        return createTestQuote({ symbol, name: `${root} continuous`, exchangeName: "CME", instrumentType: "FUTURE" });
+      },
+    });
+    const lookup = (query: string) => searchTickerCandidates({ query, tickers: new Map(), dataProvider, includeOptionContracts: false, totalLimit: 2 });
+    for (listed of [false, true]) {
+      expect((await lookup(root)).map((row) => row.symbol)).toEqual([root, future]);
+      expect((await lookup(`${root} FUT`)).map((row) => row.symbol)).toEqual([future]);
+    }
+    expect(verified).toEqual([future, future]);
   });
 
   test("a name ending in Fund keeps every fund, and ETF only exchange-traded ones", () => {

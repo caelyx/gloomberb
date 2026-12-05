@@ -33,18 +33,13 @@ export interface FuturesContractTermsPayload {
   /** The newest exchange settlement confirmed for the contract, with its session. */
   settlement: { price: number; date: string } | null
   /**
-   * For a continuous symbol (CL=F) or a front generic: the nearest contract
-   * still trading once the symbol has rolled past it on its roll date, with
-   * its last trade; null when it prices the nearest itself. Absent from
-   * servers that do not send it.
+   * For a continuous symbol (CL=F) or a front generic: the nearest contract still trading once the
+   * symbol has rolled past it on its roll date, with its last trade; null when it prices the nearest itself.
    */
   nearest?: FuturesNearestContract | null
   /**
-   * For a continuous symbol or a generic: how it rolls ("1 day before last
-   * trade") and the first session it is on the next contract; the date is
-   * null under the open interest switch. Absent from older servers.
-   * `mostTraded`: a continuous symbol that follows the most traded month
-   * (GC=F), whatever month it holds today.
+   * For a continuous symbol or a generic: how it rolls ("1 day before last trade") and the first session
+   * it is on the next contract.
    */
   roll?: { label: string; date: string | null; mostTraded?: true } | null
   /**
@@ -88,17 +83,18 @@ export interface FuturesContract {
   quoteUnit: string
   volume: number | null
   openInterest: number | null
+  /**
+   * The session `openInterest` counts (YYYY-MM-DD): exchanges publish it once a session, a day or so after, so it is
+   * not as of `asOf`. Null when the server cannot date a count it carried forward; absent from older servers.
+   */
+  openInterestAsOf?: string | null
   delayMinutes: number | null
   stale: boolean
   percentile: number | null
   samples: number
   historyStart: string | null
   historyEnd: string | null
-  /**
-   * The exchange settlement for the curve's settlementDate; null when none is
-   * confirmed for that session. `price` is the latest trade, never a settlement,
-   * except on a Cboe curve, whose prices are settlements.
-   */
+  /** The exchange settlement for the curve's settlementDate; null when none is confirmed for that session. */
   settlement?: number | null
   /** The last trading day. */
   lastTrade?: string | null
@@ -107,9 +103,8 @@ export interface FuturesContract {
   /** Past first notice: a long can be assigned delivery. */
   inDelivery?: boolean
   /**
-   * A CME crypto contract's spot in the minute of its last trade: the close
-   * of the USD pair's one-minute bar that opened then. Null when no bar
-   * opened in that minute; absent on other roots and from older servers.
+   * A CME crypto contract's spot in the minute of its last trade: the close of the USD pair's one-minute
+   * bar that opened then.
    */
   spot?: { symbol: string; price: number; minute: string } | null
 }
@@ -148,26 +143,20 @@ export interface FuturesCurvePayload {
     historyEnd: string | null
     asOf: string | null
     /**
-     * What the spread subtracts: two last trades made at the same time
-     * ("last"), or both contracts' settlements for the session in `asOf`
-     * ("settle"). Absent from a server that does not say.
+     * What the spread subtracts: two last trades made at the same time ("last"), or both contracts'
+     * settlements for the session in `asOf` ("settle").
      */
     basis?: "last" | "settle" | null
     /** The leg that makes the spread thin (state "thin"): too few lots this session, or no trade in it. */
     thinSymbol?: string | null
-    /**
-     * The months between the front and `nextSymbol` the spread passed over:
-     * held too thinly to roll into (GCF27 beside GCG27). Absent from a server
-     * that does not say.
-     */
+    /** The months passed over before or between the spread's legs. */
     skippedSymbols?: string[] | null
     state: "contango" | "backwardation" | "flat" | "thin" | "unavailable"
   }
   gaps: string[]
   /**
-   * A past curve's caveats about the prices it shows, never what it lacks:
-   * earlier prices of contracts that did not trade, last trades whose
-   * settlement is not archived yet. Absent from a live curve.
+   * A past curve's caveats about the prices it shows, never what it lacks: earlier prices of contracts
+   * that did not trade, last trades whose settlement is not archived yet.
    */
   notes?: string[]
   /** The session the contracts' settlements are for; null when none is confirmed. */

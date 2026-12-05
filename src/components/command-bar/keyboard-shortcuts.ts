@@ -3,17 +3,18 @@ import { matchesKeyChord, useKeybindings, type ResolvedKeybindings } from "../..
 import { useDialogState } from "../../ui/dialog";
 import {
   consumeShortcutEvent,
+  cutAtCaret,
   handlePickerRouteShortcut,
   handleRouteBackShortcut,
   handleThemePickerShortcut,
   isCommitShortcut,
-  isMoveDownShortcut,
-  isMoveUpShortcut,
+  commandBarListStep,
   isPlainTab,
   resolveListJump,
   type RefLike,
 } from "./keyboard-handlers";
 import type { ListJump, ListScreenState } from "./list/model";
+import { commandBarPromptCaret, placeCommandBarPromptCaret } from "./panel/prompt-binding";
 import type { ThemePickerHandle } from "./theme-picker";
 import type { CommandBarRoute } from "./workflow/types";
 
@@ -35,13 +36,7 @@ interface CommandBarKeyboardShortcutArgs {
   visibleListStateRef: RefLike<ListScreenState | null>;
 }
 
-/**
- * Whether the key that opens ticker search should close the bar instead. The
- * bar toggles on any ticker-search chord that could not be typed into the
- * query: a modifier chord, a function key, or the backtick, which has always
- * closed the bar and is not a character anyone searches for. A plain letter
- * bound to ticker search stays typeable here.
- */
+/** Whether the key that opens ticker search should close the bar instead. */
 function isTickerSearchToggle(event: KeyEventLike, keybindings: ResolvedKeybindings): boolean {
   const chords = keybindings.actionsById.get("ticker-search")?.chords ?? [];
   return chords.some((chord) => (
@@ -67,9 +62,7 @@ export function useCommandBarKeyboardShortcuts({
   visibleListStateRef,
 }: CommandBarKeyboardShortcutArgs): void {
   const keybindings = useKeybindings();
-  // The bar sits under every dialog; one opened over it (a form, a sign-in)
-  // gets the keyboard. The bar's handler runs first in the dispatch, so it
-  // steps aside rather than relying on the dialog to stop it.
+  // The bar sits under every dialog; one opened over it (a form, a sign-in) gets the keyboard.
   const dialogOpen = useDialogState((state) => state.isOpen);
   useShortcut((event) => {
     if (event.name === "escape" || isTickerSearchToggle(event, keybindings)) {
@@ -107,10 +100,12 @@ export function useCommandBarKeyboardShortcuts({
       return;
     }
 
+    const listStep = commandBarListStep(event, keybindings);
     if (handlePickerRouteShortcut({
       activateListSelection,
       currentRoute,
       event,
+      listStep,
       moveListSelection,
     })) {
       return;
@@ -118,6 +113,7 @@ export function useCommandBarKeyboardShortcuts({
 
     if (handleThemePickerShortcut({
       event,
+      listStep,
       themePickerActive,
       themePickerRef,
     })) {
@@ -127,29 +123,24 @@ export function useCommandBarKeyboardShortcuts({
     const activeListState = visibleListStateRef.current;
     if (!activeListState) return;
 
-    if (isMoveDownShortcut(event)) {
+    if (listStep) {
       consumeShortcutEvent(event);
-      moveListSelection(1);
+      moveListSelection(listStep);
       return;
     }
 
-    if (isMoveUpShortcut(event)) {
+    // The shell's line keys, at the caret as in every other field: the
+    // browser would close its tab on Ctrl+W and show the source on Ctrl+U.
+    const extent = (event.meta && event.name === "backspace") || (event.ctrl && event.name === "u") ? "line-start"
+      : (event.ctrl && event.name === "w") || (event.meta && (event.name === "h" || event.name === "u")) ? "word-start"
+        : event.meta && event.name === "delete" ? "line-end" : null;
+    if (extent) {
       consumeShortcutEvent(event);
-      moveListSelection(-1);
-      return;
-    }
-
-    if ((event.meta && (event.name === "backspace" || event.name === "delete")) || (event.ctrl && event.name === "u")) {
-      consumeShortcutEvent(event);
-      setActiveListQuery("");
-      return;
-    }
-
-    if ((event.ctrl && event.name === "w") || (event.meta && (event.name === "h" || event.name === "u"))) {
-      consumeShortcutEvent(event);
-      const trimmed = activeListState.query.replace(/\s+$/, "");
-      const nextQuery = trimmed.replace(/[^\s]+$/, "").replace(/\s+$/, "");
-      setActiveListQuery(nextQuery);
+      const { query } = activeListState;
+      const cut = cutAtCaret(query, commandBarPromptCaret() ?? query.length, extent);
+      if (cut.query === query) return;
+      placeCommandBarPromptCaret(cut.query, cut.caret);
+      setActiveListQuery(cut.query);
       return;
     }
 

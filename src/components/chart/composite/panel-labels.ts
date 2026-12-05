@@ -5,15 +5,16 @@ import {
   compositeAxisTagFormatter,
   compositeAxisTicks,
   formatCompositeAxisValue,
+  isCurrencyTotal,
   type CompositeAxisValueFormatter,
 } from "./format";
 import { projectCompositeValue, unprojectCompositeValue } from "./scene";
 import type { CompositeAxisDomain, CompositeChartScene, CompositePanelScene } from "./types";
+import { isOhlcSeriesStyle } from "../../../time-series/spec";
 
 /**
- * The crosshair, and a marker where it crosses each line: hollow where the
- * line has no observation at the cursor's time and carries its last one.
- * Columns are read off their own bars.
+ * The crosshair, and a marker where it crosses each line: hollow where the line has no observation at
+ * the cursor's time and carries its last one.
  */
 export function resolvePanelCrosshair(
   panel: CompositePanelScene,
@@ -107,10 +108,7 @@ export function cursorAxisLabel(
 
 export const MINIMUM_AXIS_LABEL_WIDTH = 3;
 
-/**
- * Reserve cursor precision even when the tick values are round numbers. This
- * keeps the plot stable while the pointer moves between integer tick values.
- */
+/** Reserve cursor precision even when the tick values are round numbers. */
 export function compositeAxisLabelWidth(
   domain: CompositeAxisDomain | undefined,
   format: CompositeAxisValueFormatter | undefined,
@@ -138,7 +136,7 @@ function axisLabelWidth(
       labels.push(cursorFormat(value, domain));
       // Totals use two decimals at their compact scale; prices can use four
       // below one currency unit. Probe those digits without changing the data.
-      const scale = domain.unitGroup.toLowerCase().split(":")[0] === "currency-total"
+      const scale = isCurrencyTotal(domain.unit, domain.unitGroup)
         ? 10 ** Math.max(0, Math.min(12, Math.floor(Math.log10(Math.abs(value) || 1) / 3) * 3))
         : Math.abs(value) > 0 && Math.abs(value) < 0.01
           ? 10 ** Math.floor(Math.log10(Math.abs(value))) : 1;
@@ -164,4 +162,32 @@ export function resolveSeriesCursorYRatio(
     if (yRatio !== null) return yRatio;
   }
   return null;
+}
+
+/** The one colour a line is drawn in; null for one drawn in two (candles, a histogram with its own colour below zero). */
+function singleColor(series: CompositePanelScene["series"][number]): string | null {
+  const { style, color, negativeColor } = series.source;
+  return isOhlcSeriesStyle(style) || (negativeColor && negativeColor !== color) ? null : color;
+}
+
+/**
+ * The colour an axis's labels are drawn in. The chart's first axis (its top
+ * panel's left, or its right where it has no left) is `neutral`; any other,
+ * a second scale beside it or a lower panel's, takes its lines' colour where
+ * they are drawn in one, so each line is read against the axis in its colour,
+ * as its cursor tag is. An axis lines of several colours share stays
+ * `neutral`: the legend tells them apart.
+ */
+export function compositeAxisLabelColor(
+  scene: Pick<CompositeChartScene, "panels">,
+  panel: CompositePanelScene,
+  side: "left" | "right",
+  neutral: string,
+): string {
+  const domain = panel.axes[side];
+  const first = scene.panels[0];
+  if (!domain || !first || (panel.id === first.id && side === (first.axes.left ? "left" : "right"))) return neutral;
+  const colors = new Set(panel.series.filter((series) => domain.seriesIds.includes(series.source.id)).map(singleColor));
+  const [color] = colors;
+  return colors.size === 1 && color ? color : neutral;
 }

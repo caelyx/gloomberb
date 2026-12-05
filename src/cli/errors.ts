@@ -4,10 +4,12 @@ import { DEFAULT_CLI_OPTIONS, type CliGlobalOptions } from "./options";
 import { serializeCliError, type CliErrorObject } from "./result";
 import { unreachableHint } from "./unreachable";
 import { cliStyles, cliTerminalWidth, wrapText } from "../utils/cli-output";
+import { withoutControlCharacters } from "../utils/untrusted-text";
 import { withSearchHints, type FredSeriesCheck } from "./not-a-ticker";
 import { isProviderBusy, isSourceFailure, SEARCH_BUSY_CODE, SEARCH_BUSY_MESSAGE, serviceDidNotAnswerMessage } from "../sources/provider-errors";
 import { DATA_SERVICE_UNREACHABLE_MESSAGE, isNetworkFailure } from "../utils/network-failure";
 import { isReasonCode, readableError } from "../utils/reason-codes";
+import { errorMessage } from "../utils/errors";
 
 const USAGE_PREFIX = "Usage: ";
 /** The code of every error a command fails with: bad input, nothing found, an option it does not take. */
@@ -22,9 +24,8 @@ const SOURCE_UNAVAILABLE_CODE = "source_unavailable";
 
 
 /**
- * An answer of the data service that a source it reads failed and nothing it
- * kept could stand in (the 13F source down): the service was reached, and
- * asked again later it may answer.
+ * An answer of the data service that a source it reads failed and nothing it kept could stand in (the
+ * 13F source down): the service was reached, and asked again later it may answer.
  */
 export function isSourceUnavailableAnswer(error: unknown): error is ApiRequestError {
   return error instanceof ApiRequestError && error.code === SOURCE_UNAVAILABLE_CODE;
@@ -61,9 +62,8 @@ export function fail(message: string, details?: unknown, code?: string): never {
 }
 
 /**
- * Fails with its own code and the fields `--json` reads beside the message:
- * `{ ok: false, error: { code, message, ...fields } }`. Text prints the
- * message alone, and the exit status is any failure's.
+ * Fails with its own code and the fields `--json` reads beside the message: `{ ok: false, error: {
+ * code, message, ...fields } }`.
  */
 export function failWithFields(message: string, code: string, fields: Record<string, unknown>): never {
   throw new CliFailure(message, undefined, code, undefined, fields);
@@ -81,9 +81,8 @@ export function failRetryable(message: string, code: string): never {
 }
 
 /**
- * What a command says when its requests never reached the data service:
- * `message` names what it could not get (by default only that), and the
- * details what to check. `--json` marks it retryable.
+ * What a command says when its requests never reached the data service: `message` names what it could
+ * not get (by default only that), and the details what to check.
  */
 export function unreachableError(message = DATA_SERVICE_UNREACHABLE_MESSAGE): CliErrorObject {
   return { code: SERVICE_UNREACHABLE_CODE, message, details: unreachableHint(), retryable: true };
@@ -106,7 +105,7 @@ export function isCliFailure(error: unknown): error is CliFailure {
 
 /** A global option that does not parse is a usage error like any other, not an unexpected one. */
 export function asUsageError(error: unknown): Error {
-  return isCliFailure(error) ? error : new CliFailure(error instanceof Error ? error.message : String(error));
+  return isCliFailure(error) ? error : new CliFailure(errorMessage(error));
 }
 
 function cliErrorObject(error: unknown): CliErrorObject {
@@ -129,7 +128,7 @@ function cliErrorObject(error: unknown): CliErrorObject {
   }
   // A source failed (a timeout, a rate limit) where none had the data to answer: asked again it may.
   if (isSourceFailure(error) || isSourceUnavailableAnswer(error)) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     // It failed, it is not missing: says to ask again unless the message already says when.
     return { code: SOURCE_UNAVAILABLE_CODE, message, ...(/\btry again\b/i.test(message) ? {} : { details: "Try again in a moment." }), retryable: true };
   }
@@ -141,7 +140,7 @@ function cliErrorObject(error: unknown): CliErrorObject {
   if (error instanceof ApiRequestError && error.status === 400) {
     return { code: CLI_ERROR_CODE, message: error.message };
   }
-  const message = error instanceof Error ? error.message : String(error);
+  const message = errorMessage(error);
   // A read that ended in the data service's bare reason code: it had nothing, or its source failed and may answer later.
   if (isReasonCode(message)) {
     return NOTHING_CODES.has(message.trim())
@@ -181,21 +180,21 @@ export function inferCliErrorOptions(rawArgs: string[]): CliGlobalOptions {
 
 function formatCliErrorText(error: CliErrorObject, context: CliErrorContext): string {
   const width = cliTerminalWidth();
-  const details = error.details == null
-    ? []
-    : width == null ? String(error.details).split("\n") : wrapText(String(error.details), width);
-  if (error.message.startsWith(USAGE_PREFIX)) {
+  const detail = error.details == null ? "" : withoutControlCharacters(String(error.details));
+  const details = !detail ? [] : width == null ? detail.split("\n") : wrapText(detail, width);
+  const message = withoutControlCharacters(error.message);
+  if (message.startsWith(USAGE_PREFIX)) {
     const lines = [
-      `${cliStyles.heading("Usage:")} ${error.message.slice(USAGE_PREFIX.length)}`,
+      `${cliStyles.heading("Usage:")} ${message.slice(USAGE_PREFIX.length)}`,
       ...details.map((line) => cliStyles.muted(line)),
     ];
     if (context.command) {
-      lines.push(cliStyles.muted(`Run gloom help ${context.command} for details.`));
+      lines.push(cliStyles.muted(withoutControlCharacters(`Run gloom help ${context.command} for details.`)));
     }
     return lines.join("\n");
   }
   return [
-    `${cliStyles.danger(cliStyles.bold("error:"))} ${error.message}`,
+    `${cliStyles.danger(cliStyles.bold("error:"))} ${message}`,
     ...details.map((line) => cliStyles.muted(line)),
   ].join("\n");
 }
