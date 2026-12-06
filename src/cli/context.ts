@@ -20,6 +20,8 @@ import { resolvePersistedCloudSessionToken } from "./pane-functions/cloud-sessio
 import { cloudStatementReportSources } from "./statement-filings";
 import type { ConfigContext, MarketContext } from "./types";
 import { attachFuturesTermsPersistence } from "../market-data/futures-contract";
+import { registerServedOptionsVenues } from "../market-data/served-options-venues";
+import type { AssetDataProvider } from "../types/data-provider";
 import { createCommandPluginPersistence } from "./saved-copy-persistence";
 
 /** Where a command keeps the futures terms it read, beside the app's other saved copies. */
@@ -125,6 +127,10 @@ export async function initMarketData(options: CliContextOptions = {}): Promise<M
     if (capability.kind === "asset-data" && "provider" in capability && capability.provider instanceof GloomberbCloudProvider) {
       capability.provider.knownUsStock = isKnownUsStock;
     }
+  }
+  // A plugin's provider that serves chains abroad (ASX options) is asked for them, as in the app.
+  for (const capability of capabilities) {
+    if (capability.kind === "asset-data" && "provider" in capability) registerServedOptionsVenues((capability.provider as AssetDataProvider).optionsVenues);
   }
   const dataProvider = new AssetDataRouter(null, [], context.persistence.resources);
   const registryAdapter: Pick<PluginRegistry, "brokers" | "getEnabledCapabilities"> = {
