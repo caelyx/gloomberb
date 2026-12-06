@@ -1,5 +1,5 @@
 import type { TickerRecord } from "gloomberb/types/ticker";
-import { canonicalExchange, normalizeSymbol, parsePublicTickerKey } from "gloomberb/utils";
+import { canonicalExchange, normalizeSymbol, parsePublicTickerKey, publicTickerKey } from "gloomberb/utils";
 
 /** All ASX wall-clock times (announcement stamps, sessions) are Sydney time. */
 export const ASX_TIME_ZONE = "Australia/Sydney";
@@ -16,6 +16,15 @@ export function isAsxVenue(exchange: string | null | undefined): boolean {
   if (!exchange) return false;
   const value = exchange.trim().toUpperCase();
   return ASX_VENUES.has(value) || ASX_VENUES.has(canonicalExchange(value));
+}
+
+/**
+ * The key an ASX code opens: the listing's own row (`BHP:XASX`). Gloom moves a
+ * held `BHP.AX` onto that row at startup, so a suffixed key would open a
+ * second, unfiled row beside it.
+ */
+export function asxTickerKey(code: string): string {
+  return publicTickerKey(code, "ASX");
 }
 
 /**

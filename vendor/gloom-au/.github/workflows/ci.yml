@@ -10,7 +10,7 @@ permissions:
 env:
   # The Gloomberb revision the plugin is checked against. Bump it after
   # checking the plugin against a newer Gloomberb.
-  GLOOMBERB_REVISION: 787cf06a19147d6102ed368bc0eb97a68b5465bd
+  GLOOMBERB_REVISION: 605dd5fcaa1937eeeb08281cce8b432a05ff3828 # v0.20.28
 
 jobs:
   check:

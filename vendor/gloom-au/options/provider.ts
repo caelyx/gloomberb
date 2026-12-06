@@ -1,5 +1,6 @@
 import type { AssetDataProvider } from "gloomberb/types/data-provider";
 import type { OptionsChain, TickerFinancials } from "gloomberb/types/financials";
+import { createProviderMiss } from "gloomberb/market-data";
 import { asxCodeFromSymbol } from "../shared/asx";
 import { createMemoryCache, fetchJson } from "../shared/http";
 import { buildChain, expiryDate, parseExpiryGroupsResponse, parseOptionsOverview, type AsxOptionsOverview, type ExpiryContracts } from "./model";
@@ -14,16 +15,20 @@ const expiryCache = createMemoryCache<ExpiryContracts | null>(2 * 60_000, 200);
  * failing too. Financials whose listing identity is deliberately blank fail
  * the router's identity check, so it moves on silently.
  */
-const NOT_THIS_SOURCE = Object.freeze({
+export const NOT_THIS_SOURCE = Object.freeze({
   annualStatements: [],
   quarterlyStatements: [],
   priceHistory: [],
   quoteMetadata: { symbol: "" },
 }) as unknown as TickerFinancials;
 
-/** The router does not log a miss whose message says so; a miss is not a failure of this source. */
-function miss(detail: string): Error {
-  return new Error(`No data found: ${detail}`);
+/**
+ * A miss moves the router on without counting against this source. A reason
+ * shows where the chain would be, so only an ASX code's miss gives one; a
+ * listing elsewhere leaves the word to the sources that cover it.
+ */
+function miss(detail: string, reason?: string): Error {
+  return createProviderMiss(`No data found: ${detail}`, reason);
 }
 
 function loadOverview(code: string): Promise<AsxOptionsOverview> {
@@ -42,13 +47,19 @@ function loadExpiry(code: string, expiration: number, underlying: number | null)
 /** A chain for one expiry: the nearest by default, any listed one on request. */
 export async function loadAsxOptions(code: string, underlyingSymbol: string, expiration?: number): Promise<OptionsChain> {
   const overview = await loadOverview(code);
-  if (!overview.first || overview.expirations.length === 0) throw miss(`no listed options for ${code}`);
+  if (!overview.first || overview.expirations.length === 0) {
+    throw miss(`no listed options for ${code}`, `ASX lists no exchange-traded options for ${code}`);
+  }
   if (expiration == null || expiration === overview.first.expiration) {
     return buildChain(underlyingSymbol, overview.expirations, overview.first);
   }
-  if (!overview.expirations.includes(expiration)) throw miss(`no ${code} options expire on ${expiryDate(expiration)}`);
+  if (!overview.expirations.includes(expiration)) {
+    throw miss(`no ${code} options expire on ${expiryDate(expiration)}`, `No ${code} options expire on ${expiryDate(expiration)}`);
+  }
   const contracts = await loadExpiry(code, expiration, overview.underlying);
-  if (!contracts || (contracts.calls.length === 0 && contracts.puts.length === 0)) throw miss(`no ${code} series for ${expiryDate(expiration)}`);
+  if (!contracts || (contracts.calls.length === 0 && contracts.puts.length === 0)) {
+    throw miss(`no ${code} series for ${expiryDate(expiration)}`, `ASX shows no ${code} series for ${expiryDate(expiration)}`);
+  }
   return buildChain(underlyingSymbol, overview.expirations, contracts);
 }
 
@@ -58,10 +69,13 @@ export async function loadAsxOptions(code: string, underlyingSymbol: string, exp
  * listing today). Everything else it answers with "nothing" rather than an
  * error, so the router moves on and this source never looks unhealthy.
  */
-export const asxOptionsProvider: AssetDataProvider = {
+export const asxOptionsProvider: AssetDataProvider & { readonly optionsVenues?: readonly string[] } = {
   id: "au-markets-asx-options",
   name: "ASX Options",
   priority: 150,
+  // Gloom asks a provider for chains abroad only on the venues it declares here
+  // (caelyx/gloomberb#29); stock Gloom ignores the field and serves no ASX chains.
+  optionsVenues: ["ASX"],
   // Only history and chart routing consult this; ASX options bring no history.
   canProvide: () => false,
   async getTickerFinancials() { return NOT_THIS_SOURCE; },

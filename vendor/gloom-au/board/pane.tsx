@@ -4,6 +4,7 @@ import {
   DataTableView,
   formatPercentAxis,
   PaneStatusBody,
+  usePaneFooter,
   usePaneNoticeFooter,
   usePaneStatusFooter,
   usePaneTabs,
@@ -20,6 +21,8 @@ import type { PaneProps } from "gloomberb/types/plugin";
 import { Box, TextAttributes } from "gloomberb/ui";
 import { compareSortValues, isPlainKey, nextHeaderSort, type SortPreference } from "gloomberb/utils";
 import { loadBoard, loadMovers, type BoardRow } from "./client";
+import { asxTickerKey } from "../shared/asx";
+import { asxDelayedSegment } from "../shared/delay";
 import { paneSeries } from "../shared/series";
 import { BENCHMARK, sinceCommonStart, YEAR_SESSIONS, type Mover, type Quadrant } from "./model";
 import { capLabel, level, pct, toneColor } from "./format";
@@ -75,6 +78,8 @@ export function BoardPane({ focused, width, height }: PaneProps) {
   const [tab, setTab] = usePluginPaneState<Tab>("tab", "market");
   const tabs = usePaneTabs({ tabs: TABS, activeValue: tab, onSelect: (value) => setTab(value as Tab), focused });
   const bodyHeight = Math.max(1, height - tabs.rows);
+  // Both tabs draw Gloomberb's ASX quotes.
+  usePaneFooter(`${BOARD_PANE_ID}:delay`, () => ({ info: [asxDelayedSegment("asx-delay")] }), []);
   return (
     <Box flexDirection="column" width={width} height={height}>
       {tabs.strip}
@@ -239,7 +244,7 @@ function MoversView({ focused, width, height }: Pick<PaneProps, "focused" | "wid
         firstDirection: (id) => (id === "code" || id === "name" ? "asc" : "desc"),
       }))}
       getItemKey={(row) => row.code}
-      onActivate={(row) => pinTicker(`${row.code}.AX`, { floating: true, paneType: TICKER_RESEARCH_PANE_ID })}
+      onActivate={(row) => pinTicker(asxTickerKey(row.code), { floating: true, paneType: TICKER_RESEARCH_PANE_ID })}
       renderCell={renderCell}
       selectedTextOverridesCellColor
       emptyStateTitle="No quotes for the largest companies."

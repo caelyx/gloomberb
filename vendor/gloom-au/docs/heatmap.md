@@ -1,20 +1,20 @@
 # ASX heatmap
 
-`HMA` (gloom-asx's code, kept) draws the ASX as a treemap: each tile is sized by market cap and coloured by the day's move. Quotes come through Gloomberb (Gloom Cloud, 15 minutes delayed for ASX).
+`HMA` (gloom-asx's code, kept) draws the ASX as a treemap: each tile is sized by market cap and coloured by the day's move. Quotes come through Gloom (Gloom Cloud, 15 minutes delayed for ASX).
 
 ## Boards
 
 Pick the board in the query bar, with `1`, `2` and `3`, or in the pane settings (which, with **Top N by market cap** chosen, name the first two Top 50 and Top 200 by market cap):
 
 - **ASX 50** (the default): the S&P/ASX 50.
-- **ASX 200**: the S&P/ASX 200. Signed out, Gloom Cloud quotes at most 100 symbols per request, so this board asks in two batches, one after the other. Any name that comes back without a quote is left out and a `⚠` in the footer counts them; if Gloom Cloud's signed-out rate limit was the reason, the footer says so and the second batch is not asked for (a refused batch makes Gloomberb ask for each of its names on its own, which only deepens the limit).
+- **ASX 200**: the S&P/ASX 200. Signed out, Gloom Cloud quotes at most 100 symbols per request, so this board asks in two batches, one after the other. Any name that comes back without a quote is left out and a `⚠` in the footer counts them; if Gloom Cloud's signed-out rate limit was the reason, the footer says so and the second batch is not asked for (a refused batch makes Gloom ask for each of its names on its own, which only deepens the limit).
 - **Sectors**: the eleven S&P/ASX 200 GICS sector indices (`^AXEJ`, `^AXFJ`, `^AXMJ` …), one tile each, sized by the market cap of the sector's ASX 200 members. If the ASX company directory cannot be loaded the sectors are sized evenly, and the footer says so.
 
 On the ASX 50 and ASX 200 the tiles are grouped into sector blocks, each headed by the sector's market-cap-weighted move, with the industry group on each tile. Untick **Grouped** in the query bar (or **Group by sector** in the settings or the `.` menu) for one flat map, which then names each tile's sector. A board whose sectors could not be loaded is always flat, and so is a pane too small for any sector header. A pane too small for a single tile asks to be enlarged.
 
-Tile area grows with the square root of market cap, as on Gloomberb's `HM`, so mid-caps have room beside BHP and CBA. A line that does not fit its tile is left off rather than cut short; a sector name too long for its header or tile takes a short form (Cons Disc, Cons Staples, Comm Svcs, Info Tech, Real Est).
+Tile area grows with the square root of market cap, as on Gloom's `HM`, so mid-caps have room beside BHP and CBA. A line that does not fit its tile is left off rather than cut short; a sector name too long for its header or tile takes a short form (Cons Disc, Cons Staples, Comm Svcs, Info Tech, Real Est).
 
-Colour, in the terminal, runs from pale to full strength at a 3% move; a move that rounds to 0.00% is flat, and grey means no move is known yet. The selected tile keeps its colour, lifted brighter. On the desktop each sector block is drawn by Gloomberb's own treemap surface, which colours tiles on its own scale: graded up to about a 30% move, so a 3% day is mid-strength, and the same neutral colour for a flat tile and one with no move yet. (Gloomberb does not yet let a plugin set those colours.)
+Colour, in the terminal, runs from pale to full strength at a 3% move; a move that rounds to 0.00% is flat, and grey means no move is known yet. The selected tile keeps its colour, lifted brighter. On the desktop each sector block is drawn by Gloom's own treemap surface, which colours tiles on its own scale: graded up to about a 30% move, so a 3% day is mid-strength, and the same neutral colour for a flat tile and one with no move yet. (Gloom does not yet let a plugin set those colours.)
 
 Keys: arrows (or `h`/`l`) move between neighbouring tiles, `j`/`k` step to the next or previous tile in sector order, `[` and `]` step through the boards, Enter (or a double click) opens the selected company or index in Ticker Research, `r` fetches fresh quotes.
 
@@ -37,4 +37,4 @@ Sectors come from the ASX directory's GICS industry group, mapped to its sector.
 
 ## Report
 
-`gloomberb fn HMA` prints the board (universe, where its constituents came from, up/down count, cap-weighted move), each sector's weight, cap-weighted move and best and worst names, and the five biggest gainers and losers. Options: `--universe asx50|asx200|sectors` and `--source tradingview|market-cap`. A fallback from TradingView, an older member list, or a failed refresh is listed under Notes; names without a quote are listed under errors and mark the report incomplete.
+`gloom fn HMA` prints the board (universe, where its constituents came from, up/down count, cap-weighted move), each sector's weight, cap-weighted move and best and worst names, and the five biggest gainers and losers. Options: `--universe asx50|asx200|sectors` and `--source tradingview|market-cap`. A fallback from TradingView, an older member list, or a failed refresh is listed under Notes; names without a quote are listed under errors and mark the report incomplete.

@@ -13,9 +13,9 @@ function requireCode(value: string | undefined, usage: string, ctx: CliCommandCo
 
 const subcommands: Record<string, { usage: string; run: Subcommand }> = {
   franking: {
-    usage: "gloomberb au franking <ASX ticker>",
+    usage: "gloom au franking <ASX ticker>",
     async run(args, ctx) {
-      const code = requireCode(args[0], "Usage: gloomberb au franking <ASX ticker>", ctx);
+      const code = requireCode(args[0], "Usage: gloom au franking <ASX ticker>", ctx);
       const snapshot = await loadFranking(code, { force: ctx.cliOptions.refresh });
       const franking = snapshot.frankingPercent;
       const amount = snapshot.amount;
@@ -45,7 +45,7 @@ export const auCliCommand: CliCommandDef = {
   description: "Australian market data: franking and more",
   help: {
     group: "Australian Markets",
-    usage: Object.values(subcommands).map((entry) => entry.usage.replace(/^gloomberb /, "")),
+    usage: Object.values(subcommands).map((entry) => entry.usage.replace(/^gloom /, "")),
     examples: ["au franking CBA", "au franking BHP.AX --json"],
   },
   async execute(args, ctx) {

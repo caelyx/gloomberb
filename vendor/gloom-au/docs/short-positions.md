@@ -6,7 +6,7 @@ ASIC requires anyone holding a reportable short position in an ASX product to re
 
 - **`ASXS`**: every product with reported short positions on the latest report, most shorted first, with the change in percentage points over the previous week of reports. Search narrows by code or name; Enter opens the company on its Short positions tab.
 - **Ticker Research → Short positions** (ASX listings), and **`ASXS <ticker>`** in its own pane: the latest figure, its one-week and one-month change, the range over the window, a chart of the short percentage, and the daily history. Choose 1M, 3M, or 1Y (one report a week, to keep the download small). The selected row is the chart's cursor: Left and Right step through the reports in time, and clicking the chart selects the nearest one. Days the product was not reported are gaps in the line.
-- **`gloomberb fn ASXS [ticker] [--top N] [--window 1M|3M|1Y]`** prints the same tables.
+- **`gloom fn ASXS [ticker] [--top N] [--window 1M|3M|1Y]`** prints the same tables.
 
 ## Reading it
 

@@ -1,6 +1,6 @@
 import type { CommandBarSearchProvider, GloomPluginContext } from "gloomberb/types/plugin";
 import type { InstrumentSearchResult } from "gloomberb/types/instrument";
-import { asxCodeFromSymbol } from "../shared/asx";
+import { asxCodeFromSymbol, asxTickerKey } from "../shared/asx";
 import { cachedAsxDirectory, loadAsxDirectory, searchAsx, searchAsxDirectory, type AsxCompany } from "./client";
 import { loadAsxFunds } from "./funds";
 
@@ -9,11 +9,6 @@ function formatCap(value: number | null): string | undefined {
   if (value >= 1e9) return `A$${(value / 1e9).toFixed(value >= 1e10 ? 0 : 1)}B`;
   if (value >= 1e6) return `A$${(value / 1e6).toFixed(0)}M`;
   return `A$${Math.round(value / 1e3)}K`;
-}
-
-/** The symbol form the host resolves to the ASX listing. */
-export function asxSymbol(code: string): string {
-  return `${code}.AX`;
 }
 
 /** Where the "ASX Listings" rows come from; injected so tests run on fixtures. */
@@ -120,7 +115,7 @@ export function createAsxSearchProvider(ctx: Pick<GloomPluginContext, "pinTicker
     badge: company.code,
     detail: company.industryGroup ?? undefined,
     right: formatCap(company.marketCap),
-    execute: () => ctx.pinTicker(asxSymbol(company.code)),
+    execute: () => ctx.pinTicker(asxTickerKey(company.code)),
   });
   const sources: AsxListingSources = {
     live: searchAsx,

@@ -1,6 +1,6 @@
 # RBA rate path
 
-The `RBAP` pane (alias `WIRA`) is the Australian counterpart of Gloomberb's `WIRP`. It shows the cash rate target the market prices after each upcoming Monetary Policy Board meeting, read from ASX 30-day interbank cash rate futures, the same contracts behind ASX's RBA Rate Tracker. Open it next to `RBA`, which shows the rates as they are.
+The `RBAP` pane (alias `WIRA`) is the Australian counterpart of Gloom's `WIRP`. It shows the cash rate target the market prices after each upcoming Monetary Policy Board meeting, read from ASX 30-day interbank cash rate futures, the same contracts behind ASX's RBA Rate Tracker. Open it next to `RBA`, which shows the rates as they are.
 
 ## Tabs
 
@@ -22,7 +22,7 @@ The `RBAP` pane (alias `WIRA`) is the Australian counterpart of Gloomberb's `WIR
 
   A last trade from before the settlement day is dimmed (one during the next session is not): most of the strip trades rarely, and its settlement is ASX's daily mark, not a trade.
 
-The figures at the top give the next meeting's odds, the cash rate target, the overnight cash rate (and its gap to the target) and how far the path moves by its last meeting. `o` opens ASX's RBA Rate Tracker; `r` reloads. `gloomberb fn RBAP` prints the summary, the path, the probabilities and the contracts (`--json`, `--csv`).
+The figures at the top give the next meeting's odds, the cash rate target, the overnight cash rate (and its gap to the target) and how far the path moves by its last meeting. `o` opens ASX's RBA Rate Tracker; `r` reloads. `gloom fn RBAP` prints the summary, the path, the probabilities and the contracts (`--json`, `--csv`).
 
 ## Method
 
@@ -76,7 +76,7 @@ ASX publishes no history for the strip, so the pane builds its own. Each time it
 
 Each look-back is priced from its own day's cash rate, so a meeting held since then still links it to today's meetings. It then shows only the meetings still to come.
 
-The copies build only on days the pane loads in the app. `gloomberb fn` keeps nothing on disk, so `fn RBAP` shows no look-backs.
+The copies build only on days the pane loads in the app. `gloom fn` keeps nothing on disk, so `fn RBAP` shows no look-backs.
 
 ASX's own one- and five-day change fields are not used. They are measured from each contract's last trade, which for most of the strip is days or weeks old.
 

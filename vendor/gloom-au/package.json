@@ -1,7 +1,7 @@
 {
   "name": "gloom-au",
-  "version": "0.2.0",
-  "description": "Australian (ASX) market data for Gloomberb from free public sources",
+  "version": "0.3.0",
+  "description": "Australian (ASX) market data for Gloom from free public sources",
   "type": "module",
   "main": "index.tsx",
   "license": "MIT",
@@ -19,7 +19,7 @@
     "unpdf": "^1.8.1"
   },
   "peerDependencies": {
-    "gloomberb": ">=0.16.0",
+    "gloomberb": ">=0.18.5",
     "react": ">=19"
   },
   "peerDependenciesMeta": {

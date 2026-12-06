@@ -1,6 +1,7 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import type { TickerFinancials } from "gloomberb/types/financials";
 import type { TickerRecord } from "gloomberb/types/ticker";
-import { frankingPercentColumn } from "./columns";
+import { frankingPercentColumn, grossYieldColumn } from "./columns";
 
 const HOUR = 3_600_000;
 const T0 = Date.parse("2026-10-10T00:00:00Z");
@@ -46,4 +47,31 @@ test("a failed refresh under a stale copy keeps the copy and waits out the back-
   render();
   await Bun.sleep(20);
   expect(calls).toBe(3);
+});
+
+describe("GROSS YLD", () => {
+  const snapshot = { data: { dividend: 2.7, dividendCurrency: "AUD", dividendType: "F", frankingPercent: 100, yieldAnnual: 3.5 } };
+  const financials = (fundamentals: Record<string, unknown>) => ({ fundamentals }) as unknown as TickerFinancials;
+  const renderGross = (code: string, value: TickerFinancials | null) =>
+    grossYieldColumn.render({ metadata: { ticker: `${code}.AX` } } as unknown as TickerRecord, value);
+
+  async function primed(code: string): Promise<void> {
+    globalThis.fetch = (async () => new Response(JSON.stringify(snapshot))) as unknown as typeof fetch;
+    renderGross(code, null);
+    await Bun.sleep(20);
+  }
+
+  test("marks the list's yield forward or trailing, as its fundamentals state", async () => {
+    await primed("WBC");
+    // 4% fully franked grosses up to 4% x 10/7.
+    expect(renderGross("WBC", financials({ dividendYield: 0.04, dividendYieldBasis: "forward" }))).toBe("5.71% F");
+    expect(renderGross("WBC", financials({ dividendYield: 0.04, dividendYieldBasis: "trailing" }))).toBe("5.71% T");
+  });
+
+  test("leaves the basis blank, digits aligned, when it is unstated or ASX's annual yield", async () => {
+    await primed("NAB");
+    expect(renderGross("NAB", financials({ dividendYield: 0.04 }))).toBe("5.71%  ");
+    // ASX's own 3.5% annual yield, grossed up.
+    expect(renderGross("NAB", null)).toBe("5.00%  ");
+  });
 });

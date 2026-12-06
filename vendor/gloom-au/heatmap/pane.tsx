@@ -17,6 +17,8 @@ import type { PaneProps } from "gloomberb/types/plugin";
 import { Box, useUiCapabilities } from "gloomberb/ui";
 import { isPlainKey } from "gloomberb/utils";
 import { capLabel, level, pct } from "../board/format";
+import { asxCodeFromSymbol, asxTickerKey } from "../shared/asx";
+import { asxDelayedSegment } from "../shared/delay";
 import { loadHeatmap, type HeatmapBoard } from "./client";
 import { layoutHeatmap, type HeatmapBlock } from "./layout";
 import {
@@ -115,7 +117,8 @@ export function HeatmapPane({ focused, width, height }: PaneProps) {
   }), []);
 
   const open = useCallback((asset: HeatmapAsset) => {
-    pinTicker(asset.symbol, { floating: true, paneType: TICKER_RESEARCH_PANE_ID });
+    const code = asxCodeFromSymbol(asset.symbol);
+    pinTicker(code ? asxTickerKey(code) : asset.symbol, { floating: true, paneType: TICKER_RESEARCH_PANE_ID });
   }, [pinTicker]);
 
   const selectNeighbor = useCallback((direction: MetricTreemapDirection) => {
@@ -172,6 +175,7 @@ export function HeatmapPane({ focused, width, height }: PaneProps) {
           ...(universe !== "sectors" && selected.size != null ? [{ text: `Mkt ${capLabel(selected.size)}`, tone: "muted" as const }] : []),
         ],
       }] : []),
+      ...(data ? [asxDelayedSegment("asx-delay")] : []),
       ...(fallback ? [{ id: "fallback", parts: [{ text: fallback, tone: "warning" as const }] }] : []),
       ...(updated ? [{ id: "updated", parts: [{ text: `updated ${updated}`, tone: "muted" as const }] }] : []),
       ...(loading && data ? [{ id: "loading", parts: [{ text: "loading", tone: "muted" as const }] }] : []),

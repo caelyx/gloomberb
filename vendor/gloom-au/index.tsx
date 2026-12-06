@@ -1,6 +1,5 @@
 import { assetDataProvider } from "gloomberb/capabilities";
 import type { GloomPlugin, PaneTemplateContext, PaneTemplateCreateOptions } from "gloomberb/types/plugin";
-import { parsePublicTickerKey } from "gloomberb/utils";
 import { AlertsPane } from "./alerts/pane";
 import { INTERVAL_FIELD } from "./alerts/form";
 import { AULRT_PANE_ID, AULRT_TEMPLATE_ID, setupAlerts } from "./alerts/setup";
@@ -8,7 +7,7 @@ import { absChartSource } from "./abs/chart";
 import { absHeadless } from "./abs/headless";
 import { ABS_PANE_ID, AbsPane } from "./abs/pane";
 import { nemChartSource, nemFuelChartSource, nemOpenElectricityChartSource } from "./aemo/chart";
-import { setupOpenElectricity } from "./aemo/settings";
+import { nemPaneSettings, setupOpenElectricity } from "./aemo/settings";
 import { OPEN_ELECTRICITY_KEY_SETTING } from "./aemo/openelectricity";
 import { nemHeadless } from "./aemo/headless";
 import { NEM_PANE_ID, NemPane } from "./aemo/pane";
@@ -23,6 +22,7 @@ import { heatmapHeadless } from "./heatmap/headless";
 import { toSource, toUniverse } from "./heatmap/model";
 import { GROUP_SETTING, HEATMAP_PANE_ID, HeatmapPane } from "./heatmap/pane";
 import { createAsxSearchProvider } from "./directory/search";
+import { asxResultsDatesProvider } from "./earnings/provider";
 import { FRANKING_TAB_ID, registerFrankingCommand } from "./franking/command";
 import { frankingPercentColumn, grossYieldColumn } from "./franking/columns";
 import { FrankingTab } from "./franking/tab";
@@ -33,8 +33,10 @@ import { RBA_PANE_ID, RbaPane } from "./rba/pane";
 import { rbapHeadless } from "./rbap/headless";
 import { CURRENT_TARGET_SETTING, HISTORY_SETTING, RBAP_PANE_ID, RbapPane } from "./rbap/pane";
 import { HISTORY_MONTHS, historyMonths } from "./rbap/view";
-import { asxCodeForTicker, asxCodeFromSymbol } from "./shared/asx";
+import { asxCodeArgError, asxCodeFromArg } from "./shared/arg-error";
+import { asxCodeForTicker, asxTickerKey } from "./shared/asx";
 import { attachDiskCaches } from "./shared/disk-cache";
+import { AU_CATALOG_SERIES } from "./shared/catalog-series";
 import { createAuChartSeriesCapability, registerChartSource } from "./shared/chart-series";
 import { shortsHeadless } from "./shorts/headless";
 import { SHORTS_PANE_ID, SHORTS_TAB_ID, ShortPositionsPane } from "./shorts/pane";
@@ -60,7 +62,7 @@ registerChartSource(nemOpenElectricityChartSource);
 function templateCode(context: PaneTemplateContext, options?: PaneTemplateCreateOptions): string | null {
   // The host passes the picked listing's key as the argument (`VAS:XWBO`); keep its symbol.
   const explicit = options?.arg?.trim() || options?.searchResult?.symbol;
-  if (explicit) return asxCodeFromSymbol(explicit) ?? asxCodeFromSymbol(parsePublicTickerKey(explicit).symbol, "ASX");
+  if (explicit) return asxCodeFromArg(explicit);
   return asxCodeForTicker(options?.ticker ?? null, options?.symbol ?? context.activeTicker);
 }
 
@@ -69,7 +71,7 @@ function marketOrCompany(paneId: string, prefix: string) {
   return (context: PaneTemplateContext, options?: PaneTemplateCreateOptions) => {
     const code = templateCode(context, options);
     return code
-      ? { instanceId: `${paneId}:${code}`, title: `${prefix} ${code}`, binding: { kind: "fixed" as const, symbol: `${code}.AX` }, placement: "floating" as const }
+      ? { instanceId: `${paneId}:${code}`, title: `${prefix} ${code}`, binding: { kind: "fixed" as const, symbol: asxTickerKey(code) }, placement: "floating" as const }
       : { placement: "floating" as const };
   };
 }
@@ -77,7 +79,7 @@ function marketOrCompany(paneId: string, prefix: string) {
 export const auMarketsPlugin: GloomPlugin = {
   id: PLUGIN_ID,
   name: "Australian Markets",
-  version: "0.2.0",
+  version: "0.3.0",
   description: "Australian market data from free public sources: ASX announcements and alerts, franking, options and short positions, RBA rates, ABS indicators, an ASX market board and heatmap, Australian news, government contracts and electricity prices",
   homepage: "https://github.com/caelyx/gloom-au",
   toggleable: true,
@@ -104,7 +106,8 @@ export const auMarketsPlugin: GloomPlugin = {
     INTERVAL_FIELD,
   ],
   cliCommands: [auCliCommand],
-  capabilities: [assetDataProvider(asxOptionsProvider), createAuChartSeriesCapability(), createAuNewsCapability()],
+  capabilities: [assetDataProvider(asxOptionsProvider), assetDataProvider(asxResultsDatesProvider), createAuChartSeriesCapability(), createAuNewsCapability()],
+  series: AU_CATALOG_SERIES,
 
   panes: [
     {
@@ -226,6 +229,7 @@ export const auMarketsPlugin: GloomPlugin = {
       defaultFloatingSize: { width: 110, height: 30 },
       tableExport: true,
       headless: nemHeadless,
+      settings: () => nemPaneSettings(),
     },
     {
       id: HEATMAP_PANE_ID,
@@ -306,6 +310,7 @@ export const auMarketsPlugin: GloomPlugin = {
         argKind: "ticker",
         argOptional: true,
         openWithoutArg: true,
+        argError: (arg) => asxCodeArgError("ASXA", arg),
       },
       headless: announcementsHeadless,
       createInstance: marketOrCompany(ANNOUNCEMENTS_PANE_ID, "ASXA"),
@@ -316,7 +321,7 @@ export const auMarketsPlugin: GloomPlugin = {
       label: "ASX Short Positions",
       description: "ASIC's daily report of short positions in ASX products, most shorted first, or one company's history with an ASX ticker.",
       keywords: ["asx", "short", "short interest", "short positions", "asic", "shorted", "australia"],
-      shortcut: { prefix: "ASXS", argPlaceholder: "ASX ticker", argKind: "ticker", argOptional: true, openWithoutArg: true },
+      shortcut: { prefix: "ASXS", argPlaceholder: "ASX ticker", argKind: "ticker", argOptional: true, openWithoutArg: true, argError: (arg) => asxCodeArgError("ASXS", arg) },
       headless: shortsHeadless,
       createInstance: marketOrCompany(SHORTS_PANE_ID, "ASXS"),
     },
