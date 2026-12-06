@@ -10,11 +10,13 @@ The `RBA` pane reads the Reserve Bank of Australia's statistical tables directly
 
 On the Rates and AUD tabs the chart above the table follows the selected row: the series over 1Y, 5Y or all of the table (F1 from 2011, F2 from 2013, F11.1 from 2023), chosen in the bar above it or from the pane menu (`.`). The cash rate target is drawn as steps, since it moves only on decision days. The Board tab charts the cash rate target over the same range, above the meetings.
 
-`o` opens the matching RBA page. `gloomberb fn RBA` prints all three.
+`o` opens the matching RBA page. `gloom fn RBA` prints all three.
 
 ## Charts
 
-Every series in the pane is also in Gloomberb's chart catalogue as an "Australian statistics" series (`rba:FIRMMCRTD` for the cash rate, `rba:FCMYGBAG10D` for the 10-year bond, `rba:FXRUSD` for AUD/USD, and so on), so it can be drawn and compared in custom charts.
+Every series in the pane is also in the data catalogue (`CAT`), under **Australia**, so it can be drawn and compared in custom charts (`G`): search for "cash rate", "bond yield" or "aussie", or add `CAP:au-rba:FIRMMCRTD` (the cash rate target), `CAP:au-rba:FCMYGBAG10D` (the 10-year bond), `CAP:au-rba:FXRUSD` (AUD/USD) and so on, by RBA series id. `gloom fn G CAP:au-rba:FIRMMCRTD` charts one in the terminal without the app running.
+
+Charts saved before version 0.3 name these series `CAP:au-markets:rba:…`; they still load.
 
 ## Timing
 

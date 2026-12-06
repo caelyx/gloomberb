@@ -1,6 +1,6 @@
 # ASX market board
 
-`ASXM` is an Australian market overview built from Gloomberb's own quotes and price history (Gloom Cloud, 15 minutes delayed for ASX).
+`ASXM` is an Australian market overview built from Gloom's own quotes and price history (Gloom Cloud, 15 minutes delayed for ASX).
 
 ## Market tab
 
@@ -26,4 +26,4 @@ Sectors usually move round the quadrants clockwise: Improving, Leading, Weakenin
 
 The 100 largest ASX companies by market cap (from the ASX company directory), sortable, most risen first. This approximates the S&P/ASX 100: index membership is licensed data, so the plugin ranks by market cap instead. Enter opens the company.
 
-`gloomberb fn ASXM` prints the indices, sectors and the top ten gainers and losers; `--movers 0` skips the movers scan, which is the slow part.
+`gloom fn ASXM` prints the indices, sectors and the top ten gainers and losers; `--movers 0` skips the movers scan, which is the slow part.

@@ -16,7 +16,7 @@ import { TICKER_RESEARCH_PANE_ID } from "gloomberb/types/config";
 import type { PaneProps } from "gloomberb/types/plugin";
 import { Box, TextAttributes } from "gloomberb/ui";
 import { compareSortValues, isPlainKey, nextHeaderSort, type SortPreference } from "gloomberb/utils";
-import { asxCodeForTicker } from "../shared/asx";
+import { asxCodeForTicker, asxTickerKey } from "../shared/asx";
 import { useCacheStatus } from "../shared/cache-status";
 import { cachedLatestShorts, loadLatestShorts } from "./client";
 import { productName, weekChange } from "./model";
@@ -117,7 +117,7 @@ function MarketShorts({ focused, width, height }: Pick<PaneProps, "focused" | "w
   usePaneNoticeFooter({ registrationId: `${SHORTS_PANE_ID}:notices`, focused, notices: cacheStatus.notices });
 
   const openTicker = useCallback((row: Row) => {
-    pinTicker(`${row.code}.AX`, { floating: true, paneType: TICKER_RESEARCH_PANE_ID, tabId: SHORTS_TAB_ID });
+    pinTicker(asxTickerKey(row.code), { floating: true, paneType: TICKER_RESEARCH_PANE_ID, tabId: SHORTS_TAB_ID });
   }, [pinTicker]);
 
   const handleKey = useCallback((event: DataTableKeyEvent): boolean => {

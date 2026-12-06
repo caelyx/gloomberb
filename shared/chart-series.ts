@@ -1,6 +1,6 @@
 import { chartSeriesProvider, type ChartSeriesCatalogItem } from "gloomberb/capabilities";
 import { loadRbaTable } from "../rba/client";
-import { RBA_SERIES, findRbaSeries } from "../rba/model";
+import { findRbaSeries } from "../rba/model";
 import { resolvedSeries } from "./series";
 
 export const AU_CHART_CAPABILITY_ID = "au-markets";
@@ -11,14 +11,13 @@ export interface ChartSource {
   resolve(seriesId: string, signal?: AbortSignal): Promise<ReturnType<typeof resolvedSeries>> | null;
 }
 
+/**
+ * `rba:<id>`, which charts saved before the RBA series moved to the data
+ * catalogue (`CAP:au-rba:<id>`, rba/series.ts) still name. Not listed, so the
+ * catalogue shows each series once.
+ */
 const rbaSource: ChartSource = {
-  catalog: () => RBA_SERIES.map((def) => ({
-    seriesId: `rba:${def.id}`,
-    label: def.label,
-    description: `RBA ${def.table.toUpperCase()} ${def.id}`,
-    detail: def.group,
-    style: "line",
-  })),
+  catalog: () => [],
   resolve(seriesId, signal) {
     if (!seriesId.startsWith("rba:")) return null;
     const def = findRbaSeries(seriesId.slice(4));
@@ -51,7 +50,7 @@ export function matchesQuery(item: ChartSeriesCatalogItem, needle: string): bool
   return needle.split(/\s+/).filter(Boolean).every((word) => haystack.includes(word));
 }
 
-/** RBA (and ABS, NEM) series in Gloomberb's chart catalogue and custom charts. */
+/** NEM series in Gloomberb's chart catalogue and custom charts, and the RBA and ABS ids older saved charts name. */
 export function createAuChartSeriesCapability() {
   return chartSeriesProvider({
     id: AU_CHART_CAPABILITY_ID,

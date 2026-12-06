@@ -1,4 +1,5 @@
 import type { HeadlessPaneContext, HeadlessPaneDefinition, HeadlessPaneRow } from "gloomberb/types/plugin";
+import { loadAsxDirectory } from "../directory/client";
 import { asxCodeFromSymbol } from "../shared/asx";
 import { refreshNotice } from "../shared/cache-status";
 import { loadCompanyAnnouncements, loadMarketFeed } from "./client";
@@ -36,11 +37,25 @@ function toRow(row: AsxAnnouncement): HeadlessPaneRow {
   };
 }
 
-async function resolveCode(symbol: string, ctx: HeadlessPaneContext): Promise<string | null> {
+/**
+ * The ASX code a typed symbol names. A venue the host knows for it wins (a
+ * saved `S32` held on the JSE is not ASX's); a bare code it cannot place is
+ * read as ASX's when the ASX directory lists it, since held ASX rows sit under
+ * `BHP:XASX` or `BHP.AX`, never the bare `BHP` the host looks up.
+ */
+export async function resolveAsxCode(
+  symbol: string,
+  ctx: Pick<HeadlessPaneContext, "resolveInstrument">,
+  directory: () => Promise<ReadonlyArray<{ code: string }>> = () => loadAsxDirectory(),
+): Promise<string | null> {
   const direct = asxCodeFromSymbol(symbol);
   if (direct) return direct;
   const resolved = await ctx.resolveInstrument?.(symbol);
-  return resolved ? asxCodeFromSymbol(resolved.symbol, resolved.exchange) : null;
+  if (resolved?.exchange) return asxCodeFromSymbol(resolved.symbol, resolved.exchange);
+  const code = asxCodeFromSymbol(resolved?.symbol ?? symbol, "ASX");
+  if (!code) return null;
+  const listed = await directory().catch(() => []);
+  return listed.some((company) => company.code === code) ? code : null;
 }
 
 /** `gloomberb fn ASXA` for the market feed, `gloomberb fn ASXA BHP.AX` for one company. */
@@ -92,7 +107,7 @@ export const announcementsHeadless = {
         ...(feed.refreshError ? { notes: refreshNotice(feed) } : {}),
       };
     }
-    const code = await resolveCode(symbol, ctx);
+    const code = await resolveAsxCode(symbol, ctx);
     if (!code) {
       return { rows: [], unavailableSymbols: [symbol], errors: [`${symbol} is not an ASX listing.`] };
     }

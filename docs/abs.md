@@ -22,10 +22,10 @@ The **Releases** tab lists what the ABS has scheduled over roughly the next mont
 
 ## Charts
 
-Besides the chart in the pane, each indicator is a chart series (`abs:cpi`, `abs:cpi-trimmed-mean`, `abs:unemployment`, `abs:participation`, `abs:employment-change`, `abs:wpi`, `abs:gdp-qoq`, `abs:gdp-yoy`) beside the RBA series.
+Besides the chart in the pane, each indicator is in the data catalogue (`CAT`) under **Australia**, beside the RBA series, for custom charts (`G`) and `gloom fn G`: `CAP:au-abs:cpi`, `CAP:au-abs:cpi-trimmed-mean`, `CAP:au-abs:cpi-weighted-median`, `CAP:au-abs:unemployment`, `CAP:au-abs:participation`, `CAP:au-abs:employment-change`, `CAP:au-abs:wpi`, `CAP:au-abs:gdp-qoq` and `CAP:au-abs:gdp-yoy`. Search finds them by "inflation", "wages", "jobs" and similar words. Charts saved before version 0.3 name them `CAP:au-markets:abs:…`; they still load.
 
 The indicators and release calendar are kept on disk, so the pane opens with them at once and asks the ABS again after six hours; the footer says how old they are ([caching](caching.md)).
 
 ## Source
 
-ABS Data API (data.api.abs.gov.au) and the ABS release calendar, CC BY 4.0. `o` opens the matching ABS page; `gloomberb fn ABS` prints both tables.
+ABS Data API (data.api.abs.gov.au) and the ABS release calendar, CC BY 4.0. `o` opens the matching ABS page; `gloom fn ABS` prints both tables.

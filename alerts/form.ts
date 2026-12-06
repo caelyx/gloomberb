@@ -20,7 +20,7 @@ export const INTERVAL_FIELD = {
   type: "select" as const,
   required: false,
   defaultValue: String(DEFAULT_INTERVAL_MINUTES),
-  description: "How often AULRT reads ASX's announcement feed while Gloomberb is open. R in the AULRT pane checks at once.",
+  description: "How often AULRT reads ASX's announcement feed while Gloom is open. R in the AULRT pane checks at once.",
   options: INTERVAL_OPTIONS.map((minutes) => ({ value: String(minutes), label: minutes < 60 ? `${minutes} minutes` : minutes === 60 ? "1 hour" : `${minutes / 60} hours` })),
 };
 

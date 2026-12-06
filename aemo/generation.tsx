@@ -5,6 +5,7 @@ import {
   PaneStatusBody,
   QueryBar,
   RatioBar,
+  stackedSeries,
   usePaneNoticeFooter,
   usePaneStatusFooter,
   type ChartTableChart,
@@ -13,6 +14,7 @@ import {
   type DataTableColumn,
   type DataTableKeyEvent,
   type QueryBarSelectFilter,
+  type StackedLayer,
   type StatItem,
 } from "gloomberb/components";
 import { useAsyncResource, useAutoRefresh } from "gloomberb/react";
@@ -409,21 +411,32 @@ function windowLabel(range: AemoRange, times: readonly number[]): string {
   }
 }
 
-/** Chart series on NEM market time: the mix in the main panel, battery and price below it. */
+/**
+ * Chart series on NEM market time: the mix stacked in the main panel, the
+ * first fuel at the bottom, with battery and price below it.
+ */
 export function historySeries(history: ReturnType<typeof mixHistory>, prices: ReadonlyMap<number, number> | null): ResolvedSeries[] {
   const cadenceMs = REPORT_HOURS[history.report] * HOUR;
+  const timeBasis = { kind: "market" as const, timeZone: "Australia/Brisbane", cadenceMs };
   const make = (id: string, label: string, unit: string, points: ReadonlyArray<{ at: number; value: number }>) => intervalSeries({
-    id, label, unit, unitGroup: unit === "MW" ? "au-nem-mw" : "au-nem-price", timeZone: "Australia/Brisbane", cadenceMs, points,
+    id, label, unit, unitGroup: unit === "MW" ? "au-nem-mw" : "au-nem-price", timeZone: timeBasis.timeZone, cadenceMs, points,
   });
-  const series: ResolvedSeries[] = [];
+  const layers: StackedLayer[] = [];
+  const lower: ResolvedSeries[] = [];
   for (const entry of history.series) {
-    const points = entry.points.map((point) => ({ at: point.at, value: point.mw }));
     if (entry.fuel.id === "battery" || entry.fuel.id === "battery-charging") {
-      series.push({ ...make(`fuel:${entry.fuel.id}`, entry.fuel.label, "MW", points), color: fuelColor(entry.fuel.id), style: "area", panelId: "battery", axis: "left" });
-    } else if (points.some((point) => point.value > 0)) {
-      series.push({ ...make(`fuel:${entry.fuel.id}`, entry.fuel.label, "MW", points), color: fuelColor(entry.fuel.id), axis: "left" });
+      const points = entry.points.map((point) => ({ at: point.at, value: point.mw }));
+      lower.push({ ...make(`fuel:${entry.fuel.id}`, entry.fuel.label, "MW", points), color: fuelColor(entry.fuel.id), style: "area", panelId: "battery", axis: "left" });
+    } else if (entry.points.some((point) => point.mw > 0)) {
+      const byTime = new Map(entry.points.map((point) => [point.at, point.mw]));
+      // A unit's own draw (a few negative MW) adds nothing to the stack.
+      const values = history.times.map((at) => (byTime.has(at) ? Math.max(0, byTime.get(at)!) : null));
+      layers.push({ id: `fuel:${entry.fuel.id}`, label: entry.fuel.label, color: fuelColor(entry.fuel.id), values });
     }
   }
+  const stacked = stackedSeries(history.times.map((at) => new Date(at)), layers, { calendarSpaced: true })
+    .map((layer) => ({ ...layer, unit: "MW", unitGroup: "au-nem-mw", axis: "left" as const, timeBasis }));
+  const series: ResolvedSeries[] = [...stacked, ...lower];
   if (prices?.size) {
     const points = history.times.flatMap((at) => (prices.has(at) ? [{ at, value: prices.get(at)! }] : []));
     series.push({ ...make("price", "Spot price", "$/MWh", points), color: priceLineColor(), panelId: "battery", axis: "right" });

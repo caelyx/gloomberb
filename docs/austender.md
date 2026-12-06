@@ -22,7 +22,7 @@ Expect a few misses (a subsidiary with a different name) and the occasional wron
 
 Each window's list is kept on disk, so the pane opens with it at once and asks AusTender again after 30 minutes; the footer says how old it is ([caching](caching.md)).
 
-`gloomberb fn AUTN [--window 1D|3D|7D] [--asx] [--top N]` prints the list.
+`gloom fn AUTN [--window 1D|3D|7D] [--asx] [--top N]` prints the list.
 
 ## Source
 

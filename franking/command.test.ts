@@ -37,7 +37,7 @@ describe("FRANK command", () => {
     await command.execute({ shortcut: "cba" });
     select("BHP.AX");
     await command.execute();
-    expect(pinned).toEqual([["CBA.AX", { tabId: FRANKING_TAB_ID }], ["BHP.AX", { tabId: FRANKING_TAB_ID }]]);
+    expect(pinned).toEqual([["CBA:XASX", { tabId: FRANKING_TAB_ID }], ["BHP:XASX", { tabId: FRANKING_TAB_ID }]]);
   });
 
   test("without an ASX ticker it says what to type", () => {

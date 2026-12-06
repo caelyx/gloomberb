@@ -142,7 +142,7 @@ export function quotesFromBatch(results: readonly QuoteBatchResult[]): Map<strin
 
 /** One tile: a company, or a sector index on the Sectors board. */
 export interface HeatmapAsset {
-  /** What the ticker layer opens: `BHP.AX`, or `^AXFJ`. */
+  /** The quote symbol, `BHP.AX` or `^AXFJ`; the pane opens a company at its listing's key (`asxTickerKey`). */
   symbol: string;
   /** The tile's label: an ASX code, or a short sector name. */
   label: string;
@@ -157,6 +157,7 @@ export interface HeatmapAsset {
   lastUpdated: number | null;
 }
 
+/** The symbol the heatmap requests a company's quote by. */
 export const axSymbol = (code: string) => `${code}.AX`;
 
 /**
