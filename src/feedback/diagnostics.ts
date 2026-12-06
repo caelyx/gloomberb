@@ -1,8 +1,4 @@
-/**
- * The debug context attached to every feedback report: what is running, where,
- * and what went wrong recently. It never includes config, portfolios, broker
- * settings or pane params; the logs are scrubbed by `redactText`.
- */
+/** The debug context attached to every feedback report: what is running, where, and what went wrong recently. */
 import { apiClient } from "../api-client";
 import { connectionHealth } from "../core/connection-health";
 import { getLanguage } from "../i18n";
@@ -96,7 +92,7 @@ export function collectFeedbackDiagnostics(state: AppState, registry: PluginRegi
     // The plan tells us which data path they are on. Not `account`: that key
     // is scrubbed as a possible account number.
     cloud: user
-      ? { id: user.id, verified: user.emailVerified, plan: user.plan ?? null, effectivePlan: user.effectivePlan ?? null }
+      ? { id: user.id, verified: user.emailVerified, plan: user.plan ?? null, effectivePlan: user.effectivePlan ?? null, tier: user.tier ?? null }
       : { signedIn: false },
     layout: {
       panes: instances.map((instance) => instance.paneId).slice(0, 60),

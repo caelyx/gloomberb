@@ -8,6 +8,9 @@ export interface CloudPricePointPayload {
   high?: number;
   low?: number;
   close: number;
+  priceVenue?: string;
+  priceAsOf?: string;
+  priceDelayMinutes?: number;
   volume?: number;
   /**
    * One venue's count for a bar whose market volume is unavailable (a US session still trading, counted on IEX
@@ -84,17 +87,11 @@ export interface CloudMarketResponse<T> {
   session?: unknown;
   /** "1day" when daily bars answer an intraday range: the listing has no intraday bars. */
   servedResolution?: unknown;
-  /**
-   * Untrusted: daily sessions the bars leave out and why, as
-   * `[{ date: "2020-04-20", reason: "non-positive-close" }]`. Validated by the history adapter.
-   */
+  /** Untrusted: daily sessions the bars leave out and why, as `[{ date: "2020-04-20", reason: "non-positive-close" }]`. */
   omittedSessions?: unknown;
   /** Untrusted until the history adapter validates its boundary dates. */
   coverage?: CloudHistoryCoverage;
-  /**
-   * Untrusted: a US listing that no longer trades, `{ status, lastTradeDate,
-   * historyStart }`. Its history ends on `lastTradeDate`. Read by parseListingDelisting.
-   */
+  /** Untrusted: a US listing that no longer trades, `{ status, lastTradeDate, historyStart }`. */
   delisting?: unknown;
   providerMeta?: {
     provider?: string;

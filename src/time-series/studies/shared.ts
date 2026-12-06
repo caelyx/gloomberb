@@ -1,4 +1,4 @@
-import { scalarPointValue } from "../alignment";
+import { alignTimeSeries, matchedFreshBarStart, scalarPointValue } from "../alignment";
 import type { ManualChartResolution } from "../resolution";
 import type { StudyBar } from "../trader-studies";
 import type {
@@ -19,10 +19,7 @@ export interface NumericSample {
 }
 
 export const STUDY_COLORS = ["#f6c85f", "#4dabf7", "#b197fc", "#63e6be", "#ffa94d", "#ff6b6b"];
-/**
- * Overlays that sit on the price keep colours of their own, never the blue the
- * first price series takes; the profile is grey so it stays behind the bars.
- */
+/** Overlays that sit on the price keep colours of their own, never the blue the first price series takes. */
 export const KIND_COLORS: Partial<Record<ChartStudyKind, string>> = {
   vwap: "#ffa94d",
   "anchored-vwap": "#b197fc",
@@ -32,11 +29,7 @@ export const KIND_COLORS: Partial<Record<ChartStudyKind, string>> = {
 };
 /** The decay study's two lines: the fund against the daily line, the daily line against the period multiple. */
 export const DECAY_COLORS = ["#ffa94d", "#66d9e8"] as const;
-/**
- * One per anchor, so eight lines never repeat a colour. None is red or pink
- * (falling candles take the theme's negative), orange (VWAP), yellow (the
- * first moving average) or blue (the price).
- */
+/** One per anchor, so eight lines never repeat a colour. */
 export const ANCHOR_COLORS = ["#b197fc", "#66d9e8", "#8ce99a", "#e599f7", "#9775fa", "#3bc9db", "#c0eb75", "#d0bfff"];
 
 export function positiveInteger(value: unknown, fallback: number): number {
@@ -57,6 +50,7 @@ export function derivedPoint(sample: NumericSample, value: number | null): TimeS
     date: new Date(sample.point.date),
     observedAt: new Date(sample.point.observedAt),
     availableAt: sample.point.availableAt ? new Date(sample.point.availableAt) : undefined,
+    ...(sample.point.barStart ? { barStart: new Date(sample.point.barStart) } : {}),
     value,
     periodLabel: sample.point.periodLabel,
     provenance: {
@@ -103,6 +97,9 @@ export function outputSeries(
     priceAssetCategory: options.priceAssetCategory === undefined
       ? sameUnit ? input.priceAssetCategory : undefined
       : options.priceAssetCategory ?? undefined,
+    // A study of a listing's price (a moving average) prints to its tick, as the price does.
+    ...(options.priceAssetCategory === undefined && sameUnit && input.priceListingTickTable
+      ? { priceListingTickTable: input.priceListingTickTable } : {}),
     nativeFrequency: options.nativeFrequency ?? input.nativeFrequency,
     ...(historyResolution !== undefined ? { historyResolution } : {}),
     ...(input.historyStart && historyResolution === input.historyResolution ? { historyStart: input.historyStart } : {}),
@@ -117,6 +114,46 @@ export function outputSeries(
     observationKind: input.observationKind,
     points: options.points,
   };
+}
+
+export interface AlignedDerivedSample {
+  point: TimeSeriesPoint;
+  values: number[];
+  points: TimeSeriesPoint[];
+}
+
+export function alignedDerivedSamples(
+  series: readonly ResolvedSeries[],
+  carryForward: boolean,
+): AlignedDerivedSample[] {
+  return alignTimeSeries(series, { mode: "intersection", carryForward }).flatMap((row) => {
+    const aligned = series.map((input) => row.values[input.id]);
+    if (aligned.some((entry) => !isFiniteNumber(entry?.value))) return [];
+    const availability = Math.max(...aligned.map((entry) => entry!.point.availableAt?.getTime() ?? entry!.point.date.getTime()));
+    const barStart = matchedFreshBarStart(aligned);
+    return [{
+      values: aligned.map((entry) => entry!.value as number),
+      points: aligned.map((entry) => entry!.point),
+      point: {
+        date: new Date(barStart ?? row.date.getTime()),
+        observedAt: new Date(row.date),
+        availableAt: Number.isFinite(availability) ? new Date(availability) : undefined,
+        ...(barStart !== undefined ? { barStart: new Date(barStart) } : {}),
+        value: null,
+        provenance: { quality: "derived" as const },
+      },
+    }];
+  });
+}
+
+export function sharedFrequency(series: readonly ResolvedSeries[]): SeriesPeriod {
+  const first = series[0]?.nativeFrequency ?? "auto";
+  return series.every((input) => input.nativeFrequency === first) ? first : "auto";
+}
+
+export function sharedHistoryResolution(series: readonly ResolvedSeries[]): ManualChartResolution | null | undefined {
+  const first = series[0]?.historyResolution;
+  return series.every((input) => input.historyResolution === first) ? first : null;
 }
 
 export function studyPeriod(spec: ChartStudySpec, fallback: number): number {

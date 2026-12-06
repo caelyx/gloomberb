@@ -17,8 +17,10 @@ import {
   candidateExchange,
   LISTING_SEARCH_LIMIT,
   listingDistance,
+  otherLegalFormRows,
   primaryCompanyLine,
   searchTickerCandidates,
+  withExactCoinNameLead,
   type TickerSearchCandidate,
 } from "../../tickers/search";
 import { initMarketData, withMarketData } from "../context";
@@ -32,10 +34,11 @@ import type { MarketContext } from "../types";
 import type { CliCommandContext, GloomPlugin } from "../../types/plugin";
 import { indexRootTryLine } from "../index-roots";
 import { indexRootFor } from "../../tickers/index-roots";
+import { readNearMissListing } from "../../tickers/terminal-codes";
 import { isTitleCaseWord, readBrokerIndexCode } from "../listing-arg";
 import { knownGapMessage, commandPointer } from "../known-gaps";
 import { instrumentTypeLabel } from "../../tickers/instrument-kind";
-import { canonicalExchange, isKnownExchangeCode, isUsListingExchange } from "../../utils/exchanges";
+import { canonicalExchange, isKnownExchangeCode, isUsEquityExchange, isUsListingExchange } from "../../utils/exchanges";
 import { addedCompanyWords, companyLines, companyNameExtraWords, groupByCompany, namedByService, sameCompany, sameCompanyName } from "../../tickers/company-name";
 import { isDebtLine } from "../../tickers/company-name-listing";
 import { isLowQualityTickerName } from "../../tickers/search/result";
@@ -43,7 +46,7 @@ import { findCatalogSeries, renderSeriesMatches, type SeriesMatch } from "../ser
 import { centralBankAskedAbout, centralBankCiting, type CentralBank } from "../../utils/central-banks";
 import { createPaneCatalog } from "../pane-functions/discovery";
 import { buildPaneCatalogEntries, filterPaneCatalogEntries, selectPaneCatalogMatches } from "../pane-functions/catalog";
-import { normalizeSearchText } from "../../tickers/search/ranking";
+import { answersToFutureCode, isExplicitMarketSymbol, isQualifiedTickerQuery, normalizeSearchText } from "../../tickers/search/ranking";
 import { hasNonLatinLetters } from "../../utils/typed-text";
 import { isKanjiOnlyName, japaneseNameReadAs, readExactJapaneseName, readJapaneseName, type JapaneseNameListing } from "../../tickers/search/japanese-names";
 
@@ -72,12 +75,10 @@ export interface SearchFunctionMatch {
 }
 
 /**
- * The functions that carry every word of the query in their name, keywords
- * or description, best first, as `catalog <query>` ranks them: "target
- * weights rebalance" names no company, but PF does that. None when only some
- * of the words match.
+ * The functions that carry every word of the query in their name, keywords or description, best first,
+ * as `catalog <query>` ranks them: "target weights rebalance" names no company, but PF does that.
  */
-export async function searchFunctionsForCli(query: string, plugins: GloomPlugin[], context: MarketContext): Promise<SearchFunctionMatch[]> {
+async function searchFunctionsForCli(query: string, plugins: GloomPlugin[], context: MarketContext): Promise<SearchFunctionMatch[]> {
   let registry: Awaited<ReturnType<typeof createPaneCatalog>> | null = null;
   try {
     registry = await createPaneCatalog(context, plugins);
@@ -143,7 +144,7 @@ export async function searchCandidatesForCli({
     const ordered = withLiveCompanyPrimary(symbol,
       withQuotedNames(symbol, withUsLineOfPrimary(withHomeListingPrimary(trimmedQuery, withPrimaryListingFirst(symbol, candidates, named ? null : quote))), quote),
       quote);
-    return cutKeepingCompanies(withOtherCompaniesApart(ordered, named ? trimmedQuery : null), totalLimit, symbol);
+    return cutKeepingCompanies(withExactCoinNameLead(trimmedQuery, withOtherCompaniesApart(ordered, symbol, named ? trimmedQuery : null)), totalLimit, symbol);
   } catch (error) {
     // Not "No matches found": a script or a reader would take that for a name nothing lists.
     if (isProviderBusy(error)) failRetryable(SEARCH_BUSY_MESSAGE, SEARCH_BUSY_CODE);
@@ -424,9 +425,12 @@ function withHomeListingPrimary(query: string, candidates: TickerSearchCandidate
     || primary.symbol.toUpperCase() === query.toUpperCase()) return candidates;
   const company = resolveSearchName(primary);
   const marked = !!primary.result && namedByService(query, primary.result);
-  // Never a line of another business its name is in (`companyLines`): Siemens Energy AG is not Siemens AG's.
+  // Never a line of another business its name is in (`companyLines`): Siemens Energy AG is not Siemens AG's, nor
+  // OWL (Blue Owl Capital Inc.) OBDC's for "Blue Owl Capital Corporation" (`otherLegalFormRows`).
+  const otherForm = otherLegalFormRows(candidates, query);
   const lines = companyLines(primary, candidates.filter((candidate) => candidate === primary || (candidate.kind === "search"
-    && candidate.category !== "Funds & Derivatives" && (candidate.instrumentClass === "equity" || candidate.instrumentClass === "other"))),
+    && candidate.category !== "Funds & Derivatives" && !otherForm.has(candidate)
+    && (candidate.instrumentClass === "equity" || candidate.instrumentClass === "other"))),
   (candidate) => ({
     name: resolveSearchName(candidate), exchange: candidateExchange(candidate),
     receipt: listingDistance(candidate) === 2, home: candidate.result?.homeListing === true,
@@ -498,7 +502,7 @@ const baseSymbol = (symbol: string) => symbol.toUpperCase().replace(/[:.][A-Z]{1
  * company named it (`leadsWithNamedCompany`), a company named more words
  * (AEON Biopharma beside Aeon Co., Ltd.) is another company.
  */
-function withOtherCompaniesApart(candidates: TickerSearchCandidate[], namedWord: string | null = null): TickerSearchCandidate[] {
+function withOtherCompaniesApart(candidates: TickerSearchCandidate[], symbol: string, namedWord: string | null): TickerSearchCandidate[] {
   // A line search names no company for: no name, or only its symbol (DKC1O).
   const nameless = (candidate: TickerSearchCandidate) =>
     isLowQualityTickerName(candidate.result ? candidate.result.name ?? "" : resolveSearchName(candidate), candidate.symbol);
@@ -523,11 +527,14 @@ function withOtherCompaniesApart(candidates: TickerSearchCandidate[], namedWord:
     receipt: listingDistance(candidate) === 2, home: candidate.result?.homeListing === true,
   })));
   const primaryName = resolveSearchName(primary);
+  // The name typed with its legal form is the primary's, so the same name under another form is another company's.
+  const otherForm = otherLegalFormRows(candidates, symbol);
   const elsewhere = candidates.filter((candidate) => candidate !== primary && !lines.has(candidate)
     && candidate.kind === "search" && sameCompany(resolveSearchName(candidate), primaryName));
   // Its other lines however a venue spells them: "MITSUBISHI HEAVY IND." goes with Mitsubishi Heavy Industries Ltd.
   const otherLeads = new Set(elsewhere.map((candidate) => addedCompanyWords(resolveSearchName(candidate), primaryName)[0]).filter(Boolean));
   const anotherBusiness = (candidate: TickerSearchCandidate) => elsewhere.includes(candidate)
+    || (otherForm.has(candidate) && !otherForm.has(primary))
     || otherLeads.has(addedCompanyWords(resolveSearchName(candidate), primaryName)[0] ?? "");
   const ownLine = (candidate: TickerSearchCandidate) => id && candidate.result?.companyId ? sameId(candidate)
     : nameless(candidate)
@@ -538,7 +545,8 @@ function withOtherCompaniesApart(candidates: TickerSearchCandidate[], namedWord:
   const others = candidates.filter((candidate) => candidate.category === "Other Listings" && !ownLine(candidate));
   if (others.length === 0) return candidates;
   const kept = candidates.filter((candidate) => !others.includes(candidate));
-  const at = kept.findLastIndex((candidate) => candidate === primary || candidate.category === "Other Listings") + 1;
+  const at = kept.findLastIndex((candidate) => candidate === primary || candidate.category === "Other Listings"
+    || answersToFutureCode(candidate, symbol)) + 1;
   const apart = others.map((candidate) => ({ ...candidate, category: "Other Matches" as const }));
   return [...kept.slice(0, at), ...apart, ...kept.slice(at)];
 }
@@ -611,17 +619,45 @@ function renderStoppedListing(stopped: StoppedListing): string {
 
 /**
  * A line as `quote` takes it. A code of digits names listings on several Asian venues (9042 is a JPX stock and an
- * HKEX fund, and `quote 9042` asks which), so it carries its venue: 9042:HKEX. Any other symbol is printed as listed.
+ * HKEX fund, and `quote 9042` asks which), so it carries its venue: 9042:HKEX. So does a symbol another row of the
+ * results lists too (`sharedLabels`): IEF on BMV is IEF:BMV, as bare IEF quotes the US line. Any other symbol is
+ * printed as listed.
  */
-export function quotableSearchSymbol(candidate: Pick<TickerSearchCandidate, "label" | "result" | "ticker" | "right">): string {
+function quotableSearchSymbol(
+  candidate: Pick<TickerSearchCandidate, "label" | "result" | "ticker" | "right">,
+  shared: ReadonlySet<string> = new Set(),
+  exchangeQualified = false,
+): string {
+  if (candidate.label.includes(":") || isExplicitMarketSymbol(candidate.label)) return candidate.label;
   const exchange = candidateExchange(candidate as TickerSearchCandidate);
-  return /^\d+$/.test(candidate.label) && isKnownExchangeCode(exchange) && !isUsListingExchange(exchange) ? `${candidate.label}:${exchange}` : candidate.label;
+  if (/^\d+$/.test(candidate.label) && isKnownExchangeCode(exchange) && !isUsListingExchange(exchange)) return `${candidate.label}:${exchange}`;
+  // Qualify non-US symbols when the query requested an exchange or when multiple rows share the bare symbol, so the returned symbol always round-trips.
+  return (exchangeQualified || shared.has(candidate.label.toUpperCase())) && exchange && !isUsEquityExchange(exchange)
+    ? `${candidate.label}:${exchange}`
+    : candidate.label;
 }
 
-function searchCandidateRows(candidates: TickerSearchCandidate[]) {
+/** The symbols more than one row lists, in capitals: IEF on NASDAQ, BMV and BVS. */
+function sharedLabels(candidates: readonly Pick<TickerSearchCandidate, "label">[]): Set<string> {
+  const seen = new Set<string>();
+  const shared = new Set<string>();
+  for (const { label } of candidates) {
+    const upper = label.toUpperCase();
+    if (seen.has(upper)) shared.add(upper);
+    seen.add(upper);
+  }
+  return shared;
+}
+
+export function searchCandidateRows(
+  candidates: TickerSearchCandidate[],
+  options: { exchangeQualified?: boolean } = {},
+) {
+  const shared = sharedLabels(candidates);
+  const qualified = options.exchangeQualified === true;
   return candidates.map((candidate) => ({
     category: candidate.category,
-    symbol: quotableSearchSymbol(candidate),
+    symbol: quotableSearchSymbol(candidate, shared, qualified),
     name: resolveSearchName(candidate),
     exchange: candidate.result?.exchange
       || candidate.result?.primaryExchange
@@ -682,9 +718,8 @@ const OTHER_SCRIPT_NO_MATCH = "No matches. Try the ticker or the English name.";
 const FUND_WORDS = new Set(["ETF", "ETFS", "ETN", "ETNS", "FUND", "FUNDS", "UCITS", "TRUST", "INDEX"]);
 
 /**
- * For a fund's name of three words or more that found nothing: try fewer, the
- * first half of the others with the fund's word, as a fund can word its name
- * in another order. Null for any other query.
+ * For a fund's name of three words or more that found nothing: try fewer, the first half of the others
+ * with the fund's word, as a fund can word its name in another order.
  */
 function fundSearchHint(query: string): string | null {
   const words = query.replace(/"/g, "").trim().split(/\s+/).filter(Boolean);
@@ -700,10 +735,8 @@ function emptySearchHint(query: string): string {
 }
 
 /**
- * The notes beside the results: the index a bare root names, data the query
- * asks for that no source carries yet, the central bank it names, the setting
- * it names ("light theme"), and for an empty search the catalog, unless one of
- * those or the functions listed already said where to look instead.
+ * The notes beside the results: the index a bare root names, data the query asks for that no source
+ * carries yet, the central bank it names, the setting it names ("light theme"), and for an empty search the catalog, unless one of those or the functions listed already said where to look instead.
  */
 function searchNotes(
   query: string,
@@ -741,6 +774,7 @@ export function buildSearchReport({
   fate = NO_SEARCH_FATE,
   pointToCatalog = false,
   readAs,
+  exchangeQualified,
 }: {
   query: string;
   candidates: TickerSearchCandidate[];
@@ -754,6 +788,8 @@ export function buildSearchReport({
   pointToCatalog?: boolean;
   /** What the query was searched as: "Read VIX.X as ^VIX (Cboe Volatility Index)." */
   readAs?: string;
+  /** True when the search query targeted an explicit exchange (e.g. `TLT.V`, `TLT:TSXV`). */
+  exchangeQualified?: boolean;
 }): string {
   // Every note is prose: it wraps to a narrow --width.
   const lines = [renderSection(`Search: ${query}`)];
@@ -788,6 +824,8 @@ export function buildSearchReport({
   }
 
   const categories = Array.from(new Set(candidates.map((candidate) => candidate.category)));
+  const shared = sharedLabels(candidates);
+  const qualified = exchangeQualified ?? isQualifiedTickerQuery(query);
   // Where a row came from, only when one is saved or from a broker.
   const showSource = candidates.some((candidate) => searchSourceLabel(candidate));
   for (const category of categories) {
@@ -803,7 +841,7 @@ export function buildSearchReport({
         ...(showSource ? [{ header: "Source" }] : []),
       ],
       categoryRows.map((candidate) => [
-        quotableSearchSymbol(candidate),
+        quotableSearchSymbol(candidate, shared, qualified),
         resolveSearchName(candidate),
         candidate.result?.exchange
           || candidate.result?.primaryExchange
@@ -887,7 +925,10 @@ export async function search(query: string, dependencies: SearchCommandDependenc
     const { store, dataProvider } = context;
     const tickers = await store.loadAllTickers();
     // A broker's code for an index (VIX.X, $VIX) searches for the index, as `quote` reads it.
-    const index = await readBrokerIndexCode(trimmedQuery, context);
+    // So does a symbol written nearly as a listing is (SHY.US, MC.FP, 700.HK): the listing `quote` reads it as.
+    const brokerIndex = await readBrokerIndexCode(trimmedQuery, context);
+    const nearMiss = brokerIndex ? null : readNearMissListing(trimmedQuery);
+    const index = brokerIndex ?? (nearMiss ? { symbol: nearMiss.symbol, readAs: `Read ${nearMiss.typed} as ${nearMiss.symbol}.` } : null);
     const symbol = (index?.symbol ?? trimmedQuery).toUpperCase();
     // A bare symbol's quote and whether it changed (FB is now META) are asked beside the search, so they cost no wait.
     const bare = BARE_SYMBOL.test(symbol);
@@ -922,10 +963,11 @@ export async function search(query: string, dependencies: SearchCommandDependenc
     // A query that names no ticker may name what a function does.
     const functions = await searchedFunctions(trimmedQuery, candidates, fate, dependencies.plugins, context);
     if (!candidates.length && !fate.stopped && !series.length && !functions.length && !bank && !commandPointer(trimmedQuery)) process.exitCode = 1;
+    const exchangeQualified = isQualifiedTickerQuery(index?.symbol ?? trimmedQuery);
     if (dependencies.printResult) {
       const warnings = searchNotes(trimmedQuery, candidates, functions, fate);
       dependencies.printResult({
-        data: [...fate.stopped ? [stoppedListingRow(fate.stopped)] : [], ...searchCandidateRows(candidates)],
+        data: [...fate.stopped ? [stoppedListingRow(fate.stopped)] : [], ...searchCandidateRows(candidates, { exchangeQualified })],
         metadata: { query: trimmedQuery, ...(index ? { searched: index.symbol } : {}), ...(series.length ? { series } : {}), ...(functions.length ? { functions } : {}),
           ...(bank ? { centralBank: { id: bank.id, name: bank.name, place: bank.place, function: "CBR" } } : {}) },
         warnings: readAs || warnings.length ? [...readAs ? [readAs] : [], ...warnings] : undefined,
@@ -950,6 +992,7 @@ export async function search(query: string, dependencies: SearchCommandDependenc
       functions,
       fate,
       readAs,
+      exchangeQualified,
     }));
   });
 }

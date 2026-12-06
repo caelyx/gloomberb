@@ -5,13 +5,12 @@ import { clamp } from "../../../utils/math";
 import type { SeriesAxisTag } from "./panel-labels";
 import { placeSeriesAxisTags, SeriesAxisTags } from "./series-axis-tags";
 import type { ChartMouseEvent } from "../core/pointer";
+import { fitCompositeAxisLabel } from "./format";
 
 function formatAxisCell(label: string | null, width: number): string {
   if (width <= 0) return "";
   if (!label) return " ".repeat(width);
-  // A clipped numeric prefix can change both magnitude and currency. If a
-  // constrained chart cannot fit the complete label, show no partial value.
-  return ([...label].length > width ? "…" : label).padStart(width);
+  return fitCompositeAxisLabel(label, width).padStart(width);
 }
 
 interface PriceAxisMarker {
@@ -62,7 +61,7 @@ interface CursorPriceAxisOverlay {
   topPercent: number | null;
 }
 
-export function buildCursorPriceAxisOverlay({
+function buildCursorPriceAxisOverlay({
   axisWidth,
   height,
   cursorPixelY,
@@ -97,12 +96,7 @@ interface PlacedAxisTick {
   topPercent: number;
 }
 
-/**
- * Tick labels at their exact heights, a line apart. Hosts that do not snap to
- * rows can squeeze ticks closer than the text is tall in a short panel, so the
- * inner ones thin out while the top and bottom stay; any left within a line of
- * the cursor or an anchor badge give way to it.
- */
+/** Tick labels at their exact heights, a line apart. */
 export function placeAxisTicks({
   ticks,
   height,

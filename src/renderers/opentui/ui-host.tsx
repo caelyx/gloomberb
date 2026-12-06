@@ -1,12 +1,13 @@
 import { RGBA, StyledText as OpenTuiStyledText, SyntaxStyle, TextAttributes as OpenTuiTextAttributes } from "@opentui/core";
 import { createElement, forwardRef, useEffect, useRef, useState, type ReactNode } from "react";
-import { TextAttributes, type UiHost, type TextProps } from "../../ui/host";
+import type { UiHost, TextProps } from "../../ui/host";
 import { renderAsciiText } from "../../ui/ascii-font";
 import { scrollBoxScrollsVertically } from "../../ui/scroll-box-axis";
 import { OpenTuiImageSurface } from "./image/surface";
 import { OpenTuiChartSurface } from "./chart-surface";
 import { joinPastedLines } from "../../utils/pasted-lines";
 import { withoutControlCharacters } from "../../utils/untrusted-text";
+import { mapTextAttributes, mapTextContent, plainTextChildren } from "./text-content";
 
 interface OpenTuiPrimitiveProps {
   children?: ReactNode;
@@ -61,12 +62,7 @@ interface AppliedLayout {
   forcedFlexShrink: boolean;
 }
 
-/**
- * @opentui/react sends null for a prop that is no longer passed, and the core
- * layout setters ignore null. A reused host node (a status box turning into
- * the content box) would keep its padding, margins and size, so layout props
- * applied on an earlier render get an explicit reset once they go away.
- */
+/** @opentui/react sends null for a prop that is no longer passed, and the core layout setters ignore null. */
 function withLayoutResets(props: OpenTuiPrimitiveProps, applied: AppliedLayout): OpenTuiPrimitiveProps {
   let next: OpenTuiPrimitiveProps | null = null;
   for (const key of applied.keys) {
@@ -107,63 +103,8 @@ function createOpenTuiPrimitive(tagName: string) {
   });
 }
 
-function mapTextAttributes(appAttributes: number | undefined, props?: TextProps): number | undefined {
-  const flags = typeof appAttributes === "number" ? appAttributes : 0;
-  let attributes = 0;
-  if (flags & TextAttributes.BOLD || props?.bold) attributes |= OpenTuiTextAttributes.BOLD;
-  if (flags & TextAttributes.UNDERLINE || props?.underline) attributes |= OpenTuiTextAttributes.UNDERLINE;
-  if (flags & TextAttributes.INVERSE || props?.inverse) attributes |= OpenTuiTextAttributes.INVERSE;
-  if (flags & TextAttributes.DIM || props?.dim) attributes |= OpenTuiTextAttributes.DIM;
-  if (flags & TextAttributes.ITALIC || props?.italic) attributes |= OpenTuiTextAttributes.ITALIC;
-  if (flags & TextAttributes.STRIKETHROUGH || props?.strikethrough) attributes |= OpenTuiTextAttributes.STRIKETHROUGH;
-  return attributes || undefined;
-}
-
 function stripTextProps({ bold, underline, inverse, dim, italic, strikethrough, ...props }: TextProps) {
   return props;
-}
-
-function mapColor(color: unknown): unknown {
-  return typeof color === "string" ? RGBA.fromHex(color) : color;
-}
-
-/**
- * Every string drawn in the terminal goes through here: a chat message, a
- * name, a headline or a share reaches the screen as the text it is, without
- * control characters (withoutControlCharacters). Colour and weight come from
- * styled chunks, so no text needs an escape sequence of its own.
- */
-function mapTextContent(content: unknown): unknown {
-  if (!content) return content;
-  if (typeof content === "string") return withoutControlCharacters(content);
-  if (
-    typeof content === "object"
-    && Array.isArray((content as { chunks?: unknown }).chunks)
-  ) {
-    return new OpenTuiStyledText((content as { chunks: Array<Record<string, unknown>> }).chunks.map((chunk) => ({
-      ...chunk,
-      text: typeof chunk.text === "string" ? withoutControlCharacters(chunk.text) : chunk.text,
-      fg: mapColor(chunk.fg),
-      bg: mapColor(chunk.bg),
-      attributes: mapTextAttributes(chunk.attributes as number | undefined),
-    })) as any);
-  }
-  return content;
-}
-
-/** The text children of a text element, as mapTextContent draws a string. Elements in them map their own. */
-function plainTextChildren(children: ReactNode): ReactNode {
-  if (typeof children === "string") return withoutControlCharacters(children);
-  if (!Array.isArray(children)) return children;
-  let plain: ReactNode[] | null = null;
-  for (let index = 0; index < children.length; index += 1) {
-    const child = children[index] as ReactNode;
-    const mapped = plainTextChildren(child);
-    if (mapped === child) continue;
-    plain ??= [...children];
-    plain[index] = mapped;
-  }
-  return plain ?? children;
 }
 
 const OpenTuiBox = createOpenTuiPrimitive("box");
@@ -176,11 +117,8 @@ const OpenTuiScrollBox = forwardRef<unknown, OpenTuiPrimitiveProps>(function Ope
 const OpenTuiInputPrimitive = createOpenTuiPrimitive("input");
 
 /**
- * A field's placeholder in the terminal's dim role: faint as well as in the
- * placeholder colour, so an example value (`10`, `USD`) does not read as one
- * typed, nor as the hint under the field in the same muted colour (review,
- * 12 Nov 2026: AP's placeholders and hints were one grey). The desktop draws
- * its placeholder inside a sunken field and keeps the colour alone.
+ * A field's placeholder in the terminal's dim role: faint as well as in the placeholder colour, so an
+ * example value (`10`, `USD`) does not read as one typed, nor as the hint under the field in the same muted colour (review, 12 Nov 2026: AP's placeholders and hints were one grey).
  */
 function dimPlaceholder(props: OpenTuiPrimitiveProps): OpenTuiPrimitiveProps {
   const { placeholder, placeholderColor } = props as { placeholder?: unknown; placeholderColor?: unknown };

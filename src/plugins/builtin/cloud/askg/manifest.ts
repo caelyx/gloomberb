@@ -1,6 +1,6 @@
 import type { PaneFunctionCatalog } from "../../../../cli/pane-functions/catalog";
 import { stableStringify } from "../../../../utils/hash";
-import { describeViewSources } from "../../custom-view/sources";
+import { describeViewSources } from "../../app/custom-view/sources";
 import {
   REMOTE_OPERATIONS,
   REMOTE_RESOURCES,
@@ -28,10 +28,8 @@ import {
 const HEADLESS_TOOL_TIMEOUT_MS = 30_000;
 const REMOTE_TOOL_TIMEOUT_MS = 10_000;
 /**
- * A tool that asks first waits for a person to read the prompt and click, so
- * the server holds the call this long: the minute the terminal relay gives a
- * confirmation. A UI action that may ask declares it too. A server from
- * before the window holds either 10 s.
+ * A tool that asks first waits for a person to read the prompt and click, so the server holds the call
+ * this long: the minute the terminal relay gives a confirmation.
  */
 const CONFIRM_TOOL_TIMEOUT_MS = 60_000;
 const REMOTE_RESOURCE_TOOL_NAME = "app.get_resource";
@@ -42,7 +40,7 @@ function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-export interface SkippedToolManifest {
+interface SkippedToolManifest {
   source: ClientToolManifestSource;
   token: string;
   reason: string;
@@ -69,9 +67,8 @@ function projectArgument(argument: HeadlessPaneDefinition["argument"]): ToolMani
 }
 
 /**
- * An enum whose default is not one of its values ("" for "no section") is a
- * schema the platform cannot build, and it drops the whole tool. Without the
- * default the option is simply optional, and the CLI applies its default.
+ * An enum whose default is not one of its values ("" for "no section") is a schema the platform cannot
+ * build, and it drops the whole tool.
  */
 function hasInvalidEnumDefault(option: HeadlessPaneDefinition["options"][number]): boolean {
   return option.type === "enum"
@@ -322,7 +319,7 @@ function filterCandidates(candidates: ManifestCandidate[]): {
   };
 }
 
-export function buildASKGToolManifests(registry: PaneFunctionCatalog): {
+function buildASKGToolManifests(registry: PaneFunctionCatalog): {
   tools: ClientToolManifest[];
   skipped: SkippedToolManifest[];
 } {
@@ -336,7 +333,7 @@ function bytesToHex(bytes: Uint8Array): string {
   return [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export async function hashASKGToolManifests(tools: readonly ClientToolManifest[]): Promise<string> {
+async function hashASKGToolManifests(tools: readonly ClientToolManifest[]): Promise<string> {
   const sorted = [...tools].sort(compareManifests);
   const digest = await globalThis.crypto.subtle.digest(
     "SHA-256",

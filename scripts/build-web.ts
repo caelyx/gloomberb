@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from "fs/promises";
 import { basename, dirname, extname, join, relative, resolve } from "path";
-import { buildViewBundle, pageBootFrameScript, pageBuildId, type PageBootFrame } from "../src/renderers/dom/build-assets";
+import { fileURLToPath } from "node:url";
+import { buildViewBundle, es2023ArrayMethodsScript, pageBootFrameScript, pageBuildId, type PageBootFrame } from "../src/renderers/dom/build-assets";
 import { BROWSER_STORAGE_KEYS } from "../src/data/json-storage";
 import type { WebBundledPluginDescriptor } from "../src/plugins/web-bundled";
 import { isProxiedHost, PROXY_ALLOWED_HOSTS, WEB_DIRECT_HOSTS } from "../src/utils/plugin-proxy-hosts";
@@ -9,11 +10,11 @@ import { compileExtraWebPlugins, compileWebBundledPlugins } from "./web-plugins"
 
 /**
  *   bun run web:build
- *   bun scripts/build-web.ts [--out <dir>] [--keep-names] [--plugin <dir>]...
+ *   bun scripts/build-web.ts [--out <dir>] [--keep-names] [--audit] [--plugin <dir>]...
  *
  * The flags are for the UI audit (`scripts/pane-chrome/ui-audit.ts`), which
  * builds its own copy: `--keep-names` keeps component names through
- * minification, and each `--plugin` compiles one more plugin checkout (the
+ * minification, `--audit` exposes research tab ownership, and each `--plugin` compiles one more plugin checkout (the
  * registry's) into the page. The deployed build takes none of them.
  */
 const args = process.argv.slice(2);
@@ -21,6 +22,7 @@ const root = process.cwd();
 const outdir = resolve(takeOption(args, "--out") ?? join(root, "dist", "web"));
 const keepNames = args.includes("--keep-names");
 const extraPluginDirs = args.flatMap((arg, index) => (arg === "--plugin" && args[index + 1] ? [resolve(args[index + 1]!)] : []));
+const arrayPolyfill = await es2023ArrayMethodsScript();
 await rm(outdir, { recursive: true, force: true });
 await mkdir(outdir, { recursive: true });
 // Tabs get the plain mark, like gloom.sh; the app icon tile is too small to read at 16px.
@@ -81,6 +83,7 @@ async function buildPage(
     outdir: join(outdir, "assets", name),
     sourcemap: "none",
     keepNames,
+    banner: arrayPolyfill,
     define: { __GLOOMBERB_API_URL__: "location.origin", ...extraDefines },
     failureMessage: `Failed to build the ${name} web page`,
     missingEntryMessage: `${name} build did not emit JavaScript`,
@@ -161,7 +164,9 @@ console.log(`Bundled ${bundledPlugins.length} plugins: ${bundledPlugins.map((ent
 
 await buildPage(
   "app",
-  join(root, "src/renderers/browser/main.tsx"),
+  args.includes("--audit")
+    ? fileURLToPath(new URL("./pane-chrome/ui-audit-web-entry.ts", import.meta.url))
+    : join(root, "src/renderers/browser/main.tsx"),
   {
     title: "Gloom",
     // The app keeps its last frame in localStorage, which the page draws

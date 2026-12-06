@@ -3,18 +3,8 @@ import { extname, isAbsolute, relative, resolve } from "path";
 import type { CliCommandContext, GloomPlugin, HeadlessArgumentExpansion } from "../../types/plugin";
 import type { MarketContext } from "../types";
 import { withConfigData, withMarketData } from "../context";
-import { buildForFile, cliStyles, renderForFile, renderStats, type CliStatEntry } from "../../utils/cli-output";
-import {
-  correctCatalogQuery,
-  filterPaneCatalogEntries,
-  findFunctionCode,
-  nearFunctionCodes,
-  renderFunctionHelp,
-  renderPaneCatalogReport,
-  selectPaneCatalogMatches,
-  suggestPaneFunctions,
-  type PaneFunctionCatalog,
-} from "./catalog";
+import { buildForFile, cliPlainEnabled, cliStyles, renderCliText, renderForFile, renderStats, type CliStatEntry } from "../../utils/cli-output";
+import { correctCatalogQuery, filterPaneCatalogEntries, findFunctionCode, nearFunctionCodes, renderFunctionHelp, renderPaneCatalogReport, selectPaneCatalogMatches, suggestPaneFunctions, type PaneFunctionCatalog, buildPaneCatalogEntries, exampleListName, type PaneCatalogEntry } from "./catalog";
 import { createPaneCatalog } from "./discovery";
 import { getHeadlessPaneDefinition } from "./capabilities";
 import { catalogFredSeriesIds, findCatalogSeries, findSeriesFacts, type SeriesMatch } from "../series-search";
@@ -25,8 +15,8 @@ import {
   type ParsedPaneFunctionArgs,
 } from "./options";
 import {
-  applyListingArgument, findPaneFunction, parsePaneFunctionArgsFor, resolvePaneFunction, UnknownPaneFunctionError,
-  type PluginCodeStopFinder, type ResolvedPaneFunction,
+  applyListingArgument, findPaneFunction, parsePaneFunctionArgsFor, resolvePaneFunction, typedFunctionCode, UnknownPaneFunctionError,
+  withRenamedTickers, type PluginCodeStopFinder, type ResolvedPaneFunction,
 } from "./resolver";
 import { idleCliPlugins, installedPluginCount } from "../registry";
 import { pluginSupportsTarget } from "../../plugins/plugin-export";
@@ -36,19 +26,15 @@ import { buildFunctionReport, resolvePaneFunctionReportSource } from "./report";
 import { expandResolvedArgument } from "./headless";
 import { defaultScreenshotPath, shotSizeWarnings } from "./screenshot-payload";
 import { renderDesktopShot } from "./screenshot-render";
+import { shotLeftReadsBehind } from "../desktop-pane-shot";
 import { shotCutColumnsWarning, shotStatusIssues } from "./screenshot-assessment";
 import { PANE_SWEEP_EVIDENCE_PATH } from "./screenshot-types";
-import {
-  buildPaneCatalogEntries,
-  exampleListName,
-  type PaneCatalogEntry,
-} from "./catalog";
 import { readCatalogSnapshot, snapshotEntries } from "./catalog-snapshot";
 import { loadBuiltinPlugin } from "../../plugins/catalog-lazy";
 import { incompleteReportGateMessage } from "./access-gate";
 import { withPersistedCloudSession } from "./cloud-session";
 import {
-  failUnchosenListing, ListingArgError, listingFateLoader, listingReadNotes, loadForListing, loadListingQuoteAnswer, quotedListingChoiceNotes, refuseMovedListing,
+  failUnchosenListing, isMovedSymbolFailure, ListingArgError, listingFateLoader, listingReadNotes, loadForListing, loadListingQuoteAnswer, quotedListingChoiceNotes, refuseMovedListing,
 } from "../listing-arg";
 import { notATickerStop } from "../company-name-hint";
 import { CLI_ERROR_CODE, failUnreachable, failWithError, isCliFailure, isSourceUnavailableAnswer, unreachableError } from "../errors";
@@ -58,12 +44,12 @@ import { isTickerLinkPeer } from "../../layout/ticker-navigation";
 import { appCommandPointer, knownGapMessage, commandPointer, commandPointerLeads, topicPointer } from "../known-gaps";
 import { selectReportTables, splitCsvFooter, withRefusedRows, type CliReportTables } from "../report-tables";
 import { portableCsv } from "../csv-export";
-import { cliOutputWritten, printCliResult, serializeCliResult, type CliErrorObject } from "../result";
+import { cliOutputWritten, exitLeavingReadsBehind, printCliResult, serializeCliResult, type CliErrorObject } from "../result";
 import { checkOutputPath, resolveOutputPath, writeOutputFile } from "../output-file";
 import type { CatalogCommandHit } from "../unknown-command";
 import { CLI_EXIT_CODES } from "../exit-codes";
 import { shotOptionRefusal } from "./shot-options";
-import { listingChangeLine } from "../../tickers/listing-fate";
+import { listingChangeLine, searchRecordedListingEnd } from "../../tickers/listing-fate";
 import {
   GLOSSARY,
   glossaryRecord,
@@ -73,6 +59,7 @@ import {
   renderReportGlossary,
   reportGlossary,
 } from "../glossary";
+import { errorMessage } from "../../utils/errors";
 
 async function withPaneRuntime<T>(
   ctx: CliCommandContext,
@@ -83,7 +70,7 @@ async function withPaneRuntime<T>(
     registry: PaneFunctionCatalog;
     resolved: ResolvedPaneFunction;
   }) => Promise<T>,
-  settings: { strictHeadlessOptions?: boolean; tableSection?: boolean; rowWindow?: boolean; command?: "fn" | "shot" } = {},
+  settings: { strictHeadlessOptions?: boolean; strictRenderedOptions?: boolean; tableSection?: boolean; rowWindow?: boolean; command?: "fn" | "shot" } = {},
 ): Promise<T> {
   return withMarketData(ctx, async (market) => {
     const context: MarketContext = ctx.cliOptions.refresh ? { ...market, refresh: true } : market;
@@ -91,28 +78,43 @@ async function withPaneRuntime<T>(
     const plugins = settings.command === "shot" ? [...ctx.plugins, ...desktopOnlyPlugins(ctx)] : await pluginsOfFunction(ctx, context, args);
     const registry = await createPaneCatalog(context, plugins);
     try {
-      let parsed = await applyListingArgument(registry, context, parsePaneFunctionArgsFor(registry, args, ctx.cliOptions), settings.command);
-      const resolution = { ...settings, seriesSources: () => ctx.plugins, pluginStop: pluginStopFor(ctx, context) };
-      let resolved = await resolvePaneFunction(registry, context, parsed, resolution);
-      // A function that widens its argument (RV's --peers) runs, reports and captures the widened one.
-      const expansion = await withPersistedCloudSession(context, () => expandResolvedArgument(resolved, context, parsed.arg));
-      if (expansion) {
-        parsed = { ...parsed, arg: expansion.argument };
-        resolved = withExpansion(await resolvePaneFunction(registry, context, parsed, resolution), expansion);
-      }
-      return await run({ parsed, context, registry, resolved });
+      return await withPersistedCloudSession(context, async () => {
+        const asked = parsePaneFunctionArgsFor(registry, args, ctx.cliOptions);
+        let parsed = await applyListingArgument(registry, context, settings.command === "fn"
+          ? commoditiesTabReport(registry, asked) : asked, settings.command);
+        const resolution = { ...settings, seriesSources: () => ctx.plugins, pluginStop: pluginStopFor(ctx, context) };
+        let resolved = await resolvePaneFunction(registry, context, parsed, resolution);
+        // A ticker whose company moved (SQ) is read as its new symbol (XYZ) before the function asks for anything.
+        const renamed = await withRenamedTickers(context, parsed, resolved, isTickerLinkPeer(resolved.instance, registry.panes));
+        if (renamed) {
+          parsed = renamed;
+          resolved = await resolvePaneFunction(registry, context, parsed, resolution);
+        }
+        // A function that widens its argument (RV's --peers) runs, reports and captures the widened one.
+        const expansion = await expandResolvedArgument(resolved, context, parsed.arg);
+        if (expansion) {
+          parsed = { ...parsed, arg: expansion.argument };
+          resolved = withExpansion(await resolvePaneFunction(registry, context, parsed, resolution), expansion);
+        }
+        return await run({ parsed, context, registry, resolved });
+      });
     } finally {
       registry.destroy();
     }
   });
 }
 
-/**
- * The plugins `fn` resolves a function among. A coded function that reports data, of a built-in plugin, is
- * opened by that plugin and the one that holds its pane (`catalog-snapshot.json`, where a build wrote it, says
- * which), so the other plugins' code is not loaded to run it. Any other word, a source checkout without that
- * file, and any command line with an installed or switched-off plugin, asks them all.
- */
+function commoditiesTabReport(registry: PaneFunctionCatalog, asked: ParsedPaneFunctionArgs): ParsedPaneFunctionArgs {
+  if (findPaneFunction(registry, asked.target)?.template?.id !== "futures-pane") return asked;
+  const tab = typeof asked.options.tab === "string" ? asked.options.tab.trim().toLowerCase() : null;
+  const target = tab === "crops" ? "PSD" : tab === "positioning" ? "COT" : null;
+  if (!target || !findPaneFunction(registry, target)) return asked;
+  const options = { ...asked.options };
+  delete options.tab;
+  return { ...asked, target, options };
+}
+
+/** The plugins `fn` resolves a function among. */
 async function pluginsOfFunction(ctx: CliCommandContext, context: MarketContext, args: string[]): Promise<GloomPlugin[]> {
   if ((context.config.disabledPlugins ?? []).length > 0 || await installedPluginCount(ctx) > 0) return ctx.plugins;
   let target: string;
@@ -153,9 +155,8 @@ const PLUGIN_REGISTRY_CACHE = { namespace: "plugin-registry", kind: "feed", enti
 const PLUGIN_REGISTRY_CACHE_POLICY = { staleMs: 24 * 60 * 60_000, expireMs: 7 * 24 * 60 * 60_000 };
 
 /**
- * The registry for a code no function answers to: the profile's copy from the
- * last day, else one short request that nothing waits on once it is cut off,
- * else the copy from the last week.
+ * The registry for a code no function answers to: the profile's copy from the last day, else one short
+ * request that nothing waits on once it is cut off, else the copy from the last week.
  */
 async function readCodeRegistry(resources: AppResourceStorePort | undefined): Promise<readonly RegistryPlugin[]> {
   const cached = resources?.get<RegistryPlugin[]>(PLUGIN_REGISTRY_CACHE);
@@ -202,30 +203,39 @@ function commandWord(argument: string): string {
 }
 
 /**
- * What to run when a command name is a function's code (`gloom OVDV KO`,
- * `gloom help OVDV`): `fn` with the reader's own arguments, or the
- * function's argument hint when they gave none. Null when the word is no
- * function code or the catalog cannot be read, and the command stays unknown.
+ * What to run when a command name is a function's code (`gloom OVDV KO`, `gloom help OVDV`): `fn` with
+ * the reader's own arguments, or the function's argument hint when they gave none.
  */
+async function withPaneCatalog<T>(
+  ctx: CliCommandContext,
+  run: (registry: PaneFunctionCatalog, market: MarketContext) => Promise<T> | T,
+): Promise<T> {
+  return withMarketData(ctx, async (market) => {
+    const registry = await createPaneCatalog(market, ctx.plugins);
+    try {
+      return await run(registry, market);
+    } finally {
+      registry.destroy();
+    }
+  });
+}
+
 export async function functionCodeCommand(
   ctx: CliCommandContext,
   token: string,
   args: readonly string[],
-): Promise<{ code: string; command: string } | null> {
+): Promise<{ code: string; command: string; message?: string } | null> {
   const word = token.trim();
   if (!FUNCTION_CODE_WORD.test(word)) return null;
   try {
-    const found = await withMarketData(ctx, async (market) => {
-      const registry = await createPaneCatalog(market, ctx.plugins);
-      try {
-        return findFunctionCode(registry, word);
-      } finally {
-        registry.destroy();
-      }
-    });
+    const found = await withPaneCatalog(ctx, (registry) => findFunctionCode(registry, word));
     if (!found) return null;
     const code = word.replace(/^\$/, "").toUpperCase();
-    return { code, command: ["gloom fn", code, args.length > 0 ? args.map(commandWord).join(" ") : found.argument].filter(Boolean).join(" ") };
+    const argument = args.length > 0 ? args.map(commandWord).join(" ") : found.argument;
+    // A function with no report (CAT) points where `fn` would send the reader, not at a `gloom fn` that fails.
+    const noReport = found.noReport(code, args.join(" "));
+    if (noReport?.command) return { code, command: noReport.command, message: noReport.message };
+    return { code, command: ["gloom fn", code, argument].filter(Boolean).join(" ") };
   } catch (error) {
     logFailure("cli.pane-functions-index", "Resolve function code command failed")(error);
     return null;
@@ -233,11 +243,8 @@ export async function functionCodeCommand(
 }
 
 /**
- * The one function code a command name is a slip from (`gloom RCDF PLTR`
- * for RDCF), with the command that runs it on the reader's arguments, read
- * as a command word is (nearFunctionCodes), so a ticker is not taken for one.
- * Null when no code, or more than one, is that close, or the catalog cannot
- * be read.
+ * The one function code a command name is a slip from (`gloom RCDF PLTR` for RDCF), with the command
+ * that runs it on the reader's arguments, read as a command word is (nearFunctionCodes), so a ticker is not taken for one.
  */
 export async function nearFunctionCodeCommand(
   ctx: CliCommandContext,
@@ -247,14 +254,7 @@ export async function nearFunctionCodeCommand(
   const word = token.trim();
   if (!FUNCTION_CODE_WORD.test(word)) return null;
   try {
-    const near = await withMarketData(ctx, async (market) => {
-      const registry = await createPaneCatalog(market, ctx.plugins);
-      try {
-        return nearFunctionCodes(registry, word, { commandWord: true });
-      } finally {
-        registry.destroy();
-      }
-    });
+    const near = await withPaneCatalog(ctx, (registry) => nearFunctionCodes(registry, word, { commandWord: true }));
     if (near.length !== 1) return null;
     const { code, label } = near[0]!;
     return { code, label, command: ["gloom fn", code, ...args.map(commandWord)].join(" ") };
@@ -268,36 +268,30 @@ export async function nearFunctionCodeCommand(
 const COMMAND_HIT_LIMIT = 3;
 
 /**
- * The functions the catalog finds for a word typed as a command (`gloomberb
- * comps`): what `catalog <word>` would list first, as many as are close.
- * Empty when the word finds none or the catalog cannot be read.
+ * The functions the catalog finds for a word typed as a command (`gloomberb comps`): what `catalog
+ * <word>` would list first, as many as are close.
  */
 export async function catalogCommandHits(ctx: CliCommandContext, token: string): Promise<CatalogCommandHit[]> {
   const word = token.trim();
   if (!/^[a-z][\w-]{1,30}$/i.test(word)) return [];
   try {
-    return await withMarketData(ctx, async (market) => {
-      const registry = await createPaneCatalog(market, ctx.plugins);
-      try {
-        return (await suggestPaneFunctions(registry, market, word)).slice(0, COMMAND_HIT_LIMIT).map((entry) => {
-          const pane = registry.panes.get(entry.paneId);
-          const template = entry.templateId ? registry.paneTemplates.get(entry.templateId) : undefined;
-          const headless = pane ? getHeadlessPaneDefinition(template, pane) : undefined;
-          const refuse = headless?.refuseSymbol;
-          return {
-            code: entry.token,
-            label: entry.label,
-            argKind: entry.argKind ?? null,
-            argPlaceholder: entry.argPlaceholder ?? null,
-            peers: entry.capability.options.some((option) => option.key === "peers" && option.type === "boolean"),
-            ...(refuse ? { refusesSymbol: (key: string) => refuse(key) != null } : {}),
-            ...(headless?.currencyPairs ? { takesFx: true } : {}),
-          };
-        });
-      } finally {
-        registry.destroy();
-      }
-    });
+    return await withPaneCatalog(ctx, async (registry, market) => (
+      (await suggestPaneFunctions(registry, market, word)).slice(0, COMMAND_HIT_LIMIT).map((entry) => {
+        const pane = registry.panes.get(entry.paneId);
+        const template = entry.templateId ? registry.paneTemplates.get(entry.templateId) : undefined;
+        const headless = pane ? getHeadlessPaneDefinition(template, pane) : undefined;
+        const refuse = headless?.refuseSymbol;
+        return {
+          code: entry.token,
+          label: entry.label,
+          argKind: entry.argKind ?? null,
+          argPlaceholder: entry.argPlaceholder ?? null,
+          peers: entry.capability.options.some((option) => option.key === "peers" && option.type === "boolean"),
+          ...(refuse ? { refusesSymbol: (key: string) => refuse(key) != null } : {}),
+          ...(headless?.currencyPairs ? { takesFx: true } : {}),
+        };
+      })
+    ));
   } catch (error) {
     logFailure("cli.pane-functions-index", "Find catalog command suggestions failed")(error);
     return [];
@@ -305,7 +299,7 @@ export async function catalogCommandHits(ctx: CliCommandContext, token: string):
 }
 
 /** A board's rows in a shot: "72" when the image holds them all, "37 of 72 rows" when it was cut. */
-export function shotRowsText(rows: { shown: number; total: number }): string {
+function shotRowsText(rows: { shown: number; total: number }): string {
   return rows.shown >= rows.total ? String(rows.total) : `${rows.shown} of ${rows.total} rows`;
 }
 
@@ -340,21 +334,21 @@ function missingListings(asked: readonly string[], unavailable: readonly string[
   return missing;
 }
 
-/** Whether a table holds a value past its first column (a row's label or date) and its reasons: a figure, a time, any text. */
-function tablesHoldValues(tables: CliReportTables): boolean {
+/** Whether a table holds a matching cell past its first column (a row's label or date) and its status columns. */
+function tablesHold(tables: CliReportTables, match: (cell: unknown) => boolean): boolean {
   return tables.tables.some((table) => {
     const skipped = new Set(table.columns.flatMap((header, index) => index === 0 || header === "status" || header === "value_status" ? [index] : []));
-    return table.rows.some((row) => row.some((cell, index) => !skipped.has(index) && cell !== "" && cell != null));
+    return table.rows.some((row) => row.some((cell, index) => !skipped.has(index) && match(cell)));
   });
 }
-
-/** Whether a report's tables show a figure: a cell outside the label column with a digit in it (not a dash). */
-function tablesHoldFigures(tables: CliReportTables): boolean {
-  return tables.tables.some((table) => {
-    const skipped = new Set(table.columns.flatMap((header, index) => index === 0 || header === "status" || header === "value_status" ? [index] : []));
-    return table.rows.some((row) => row.some((cell, index) => !skipped.has(index) && /\d/.test(String(cell ?? ""))));
-  });
-}
+/**
+ * Whether a table holds a figure: a digit in a cell past its first column,
+ * other than a zero. A name or a dash is no figure, so RRG's rows of names and
+ * dashes for symbols it has nothing for hold none; nor is a count of nothing,
+ * CORR's 0 shared observations for a pair it read no bars of.
+ */
+const tablesHoldFigures = (tables: CliReportTables) =>
+  tablesHold(tables, (cell) => /\d/.test(String(cell ?? "")) && !/^[-+]?0*\.?0*$/.test(String(cell).trim()));
 
 /**
  * Whether a report holds nothing because its reads failed: empty with a
@@ -365,7 +359,7 @@ function tablesHoldFigures(tables: CliReportTables): boolean {
  * with a figure from a read that did answer (VIX's term structure beside
  * quotes it has none of).
  */
-export function reportHasNoData(data: {
+function reportHasNoData(data: {
   empty: boolean; rowCount: number; unavailableSymbols: readonly string[]; errors?: readonly string[]; locked?: unknown;
 }, tables?: CliReportTables): boolean {
   if (data.locked) return false;
@@ -401,7 +395,8 @@ export function reportFailure(
 ): CliErrorObject | null {
   const missing = missingListings(data.symbols, data.unavailableSymbols);
   const noListing = data.symbols.length > 0 && data.symbols.every((symbol) => missing.has(listingKey(symbol)));
-  const noValues = tables ? !tablesHoldValues(tables) : false;
+  // As reportHasNoData reads it: a row of names and dashes is no value (RRG's against a benchmark it cannot read).
+  const noValues = tables ? !tablesHoldFigures(tables) : false;
   const reasons = [...data.errors ?? [], ...typeof data.reason === "string" ? [data.reason] : []];
   const unreached = reasons.filter((reason) => reason.includes(DATA_SERVICE_UNREACHABLE_MESSAGE));
   if (unreached.length > 0 && (data.empty || data.unavailableSymbols.length > 0)) {
@@ -413,6 +408,15 @@ export function reportFailure(
 }
 
 export async function runPaneFunction(args: string[], ctx: CliCommandContext) {
+  try {
+    await reportPaneFunction(args, ctx);
+  } finally {
+    // A report read from a capture that stopped waiting for reads (the quotes a pane streams) is out without them.
+    if (shotLeftReadsBehind()) exitLeavingReadsBehind();
+  }
+}
+
+async function reportPaneFunction(args: string[], ctx: CliCommandContext) {
   await runPaneCliCommand(ctx, async () => {
     await withPaneRuntime(ctx, args, async ({ parsed, context, registry, resolved }) => {
       if (parsed.strict) {
@@ -466,29 +470,41 @@ export async function runPaneFunction(args: string[], ctx: CliCommandContext) {
       const fate = listing && quoteAnswer && isTickerLinkPeer(resolved.instance, registry.panes)
         ? listingFateLoader(listing, context, quoteAnswer().then((answer) => answer.quote), { successor: true })
         : null;
-      const moved = { command: "fn", retry: (key: string) => `gloom fn ${resolved.token} ${key}` };
+      const listingEnd = fate?.().then(async (status) => {
+        if (status.delisted) return status.delisted;
+        const ended = listing?.exchange === "HKEX" && !(await quoteAnswer?.())?.quote
+          ? await searchRecordedListingEnd(listing, context.dataProvider) : null;
+        return ended ? `${listing!.key} (${ended.name}): ${ended.notice}` : undefined;
+      });
+      // The retry starts with the code typed (`fn DES SQ` suggests `gloom fn DES XYZ`, not T).
+      const moved = { command: "fn", retry: (key: string) => `gloom fn ${typedFunctionCode(parsed.target, resolved)} ${key}` };
       // A report that fails or comes back empty for an exchange the symbol is not listed on says so.
       // A report written to a file is drawn for it as it is built: no colour and no terminal width, as a redirect gets it.
       const buildReport = () => buildFunctionReport(resolved, context, parsed.arg, registry);
       // A report still loading after a few seconds (a chain the server reads cold) says so, so it never looks stuck.
       const progress = progressNotice(ctx, [resolved.token, parsed.arg].filter(Boolean).join(" "), FN_PROGRESS_AFTER_MS);
-      const report = await refuseMovedListing(fate, moved, () => withPersistedCloudSession(
+      const report = await refuseMovedListing(fate, moved, () => loadForListing(
+        parsed.listing ?? [],
         context,
-        () => loadForListing(
-          parsed.listing ?? [],
-          context,
-          ctx,
-          outputPath ? () => buildForFile(buildReport) : buildReport,
-          (built) => built.data.empty || !built.data.complete,
-        ),
+        ctx,
+        outputPath ? () => buildForFile(buildReport) : buildReport,
+        (built) => built.data.empty || !built.data.complete,
       )).catch(async (error: unknown) => {
+        if (isMovedSymbolFailure(error)) throw error;
+        const ended = await listingEnd;
+        if (ended) ctx.fail(ended);
         // A bare code several companies list (3988 in Hong Kong and Tokyo) asks which, as `quote` does, rather than "Not a ticker".
         if (listing) await failUnchosenListing(listing, context, ctx, { ...moved, noun: "data" }, error);
         throw error;
       }).finally(progress.stop);
+      const ended = await listingEnd;
+      if (ended && report.data.empty) ctx.fail(ended);
       // A report with nothing in it while the data service went unanswered is no answer, not "No data" dated now:
       // it fails as `search` and `quote` do (G, CMP, WEI and CHOKE printed empty tables and "retrieved" at the run).
-      if (reportFailedUnreached(report.data, report.tables)) failUnreachable();
+      if (reportFailedUnreached(report.data, report.tables)) {
+        if (ended) ctx.fail(ended);
+        failUnreachable();
+      }
       // A company's name typed where its ticker goes (`fn RDCF Palantir`) found nothing: the answer is `quote`'s,
       // "Not a ticker: PALANTIR. Did you mean PLTR (Palantir Technologies Inc.)?", not an empty report. A source that
       // could not answer for the word (a timeout) says nothing of it, but when search finds the company it is that.
@@ -522,14 +538,17 @@ export async function runPaneFunction(args: string[], ctx: CliCommandContext) {
       // What became of the company that had the symbol (GOGL), as `quote` says it, leads.
       const successor = fate ? listingChangeLine(await fate()) : null;
       // A note the listing and the report both make (a coin's code charted as a fund) is said once.
-      const warnings = [...new Set([...successor ? [successor] : [], ...parsed.listingNotes ?? [], ...await choice ?? [], ...report.data.warnings ?? []])];
+      const warnings = [...new Set([...ended ? [ended] : [], ...successor ? [successor] : [], ...parsed.listingNotes ?? [], ...await choice ?? [], ...report.data.warnings ?? []])];
       // A report with no data is printed as it is, and fails: exit 1, and `ok: false` in JSON with the reason.
       const failure = reportFailure(report.data, ["fn", resolved.token, parsed.arg.trim()].filter(Boolean).join(" "), {
         failsWithoutData: resolved.headless?.failsWithoutData, tables: report.tables });
       // The report states its own freshness in its data and text; JSON cites it as `source` too.
       const result = { data, exportFreshness: report.data.freshness, ...(warnings.length > 0 ? { warnings } : {}), ...(failure ? { failure } : {}) };
+      const renderText = () => glossary
+        ? `${report.text}\n\n${renderCliText(() => renderReportGlossary(resolved.token, glossary))}` : report.text;
       const render = {
-        text: () => glossary ? `${report.text}\n\n${renderReportGlossary(resolved.token, glossary)}` : report.text,
+        renderedText: ctx.cliOptions.format === "text" ? (outputPath ? renderForFile(renderText) : renderText()) : undefined,
+        csvTrailingColumns: resolved.headless?.csvTrailingColumns,
         // A symbol of the list left out still has its row, with why.
         ...(tabular ? { tables: selectReportTables(withRefusedRows(report.tables, parsed.refusedListings), resolved.tableSection) } : {}),
       };
@@ -539,7 +558,7 @@ export async function runPaneFunction(args: string[], ctx: CliCommandContext) {
         if (failure) failWithError({ ...failure, details: `Nothing was written to ${outputPath}.` });
         const written = renderForFile(() => serializeCliResult(result, ctx.cliOptions, render));
         const { csv, footer } = ctx.cliOptions.format === "csv" ? splitCsvFooter(written) : { csv: written, footer: [] };
-        await writeOutputFile(outputPath, `${ctx.cliOptions.format === "csv" ? portableCsv(written, warnings) : csv}\n`);
+        await writeOutputFile(outputPath, `${ctx.cliOptions.format === "csv" ? portableCsv(written, warnings, [], render.csvTrailingColumns) : csv}\n`);
         if (!ctx.cliOptions.quiet) for (const line of footer) console.error(line);
         // What was written and where; warnings go to stderr as they would beside printed rows, and JSON keeps its envelope.
         const saved = { output: outputPath, format: ctx.cliOptions.format, rows: report.data.rowCount, replaced: replacing };
@@ -550,7 +569,7 @@ export async function runPaneFunction(args: string[], ctx: CliCommandContext) {
       }
       ctx.printResult(result, render);
       if (failure) process.exitCode = CLI_EXIT_CODES.error;
-    }, { strictHeadlessOptions: true, tableSection: true, rowWindow: true });
+    }, { command: "fn", strictHeadlessOptions: true, strictRenderedOptions: true, tableSection: true, rowWindow: true });
   });
 }
 
@@ -559,7 +578,7 @@ export async function runPaneFunction(args: string[], ctx: CliCommandContext) {
  * when the report knows, and what to run instead. A FRED series ID given where
  * a ticker goes (`fn G DEXSFUS`) is charted with the `fred:` prefix.
  */
-export function emptySeriesExport(
+function emptySeriesExport(
   token: string,
   arg: string,
   data: { unavailableSymbols: readonly string[]; errors?: readonly string[] },
@@ -604,15 +623,17 @@ const FN_PROGRESS_AFTER_MS = 5_000;
  * part of the answer: the line is cleared once the work ends, so a finished
  * report never starts with it, and standard error that is not a terminal (a
  * file, a pipe, a script reading it) never gets it. Nothing for a quick one,
- * or with --quiet.
+ * with --quiet, or in plain output (`--plain`, NO_COLOR, a piped answer): a
+ * screen reader would read the line out, and its clearing is a control
+ * sequence plain output never writes.
  */
-export function progressNotice(
+function progressNotice(
   ctx: Pick<CliCommandContext, "cliOptions">,
   label: string,
   afterMs = SHOT_PROGRESS_AFTER_MS,
   stream: Pick<NodeJS.WriteStream, "isTTY" | "write"> = process.stderr,
 ): { drawing(): void; stop(): void } {
-  if (ctx.cliOptions.quiet || !stream.isTTY) return { drawing: () => {}, stop: () => {} };
+  if (ctx.cliOptions.quiet || !stream.isTTY || cliPlainEnabled()) return { drawing: () => {}, stop: () => {} };
   let drawing = false;
   let shown = false;
   const timer = setTimeout(() => {
@@ -636,10 +657,11 @@ export async function runPaneScreenshot(args: string[], ctx: CliCommandContext) 
   try {
     await capturePaneScreenshot(args, ctx, () => { stalledReport = true; });
   } finally {
-    // The capture is written and dated without the report it stopped waiting
-    // for; a loader that ignores its abort must not hold the process open
-    // until it settles. Unref'd, so a process with nothing left exits first.
-    if (stalledReport) setTimeout(() => void cliOutputWritten().then(() => process.exit()), STALLED_REPORT_EXIT_MS).unref();
+    // The capture is written and dated without the report or the reads it
+    // stopped waiting for; a loader that ignores its abort must not hold the
+    // process open until it settles. Unref'd, so a process with nothing left
+    // exits first.
+    if (stalledReport || shotLeftReadsBehind()) setTimeout(() => void cliOutputWritten().then(() => process.exit()), STALLED_REPORT_EXIT_MS).unref();
   }
 }
 
@@ -692,7 +714,7 @@ async function capturePaneScreenshot(args: string[], ctx: CliCommandContext, onS
         // A bare code several companies list asks which, as `fn` does.
         if (parsed.listing && !quote) {
           await failUnchosenListing(parsed.listing, context, ctx,
-            { command: "shot", noun: "data", retry: (key) => `gloom shot ${resolved.token} ${key}` }, quoteError);
+            { command: "shot", noun: "data", retry: (key) => `gloom shot ${typedFunctionCode(parsed.target, resolved)} ${key}` }, quoteError);
         }
         const stop = parsed.listing && !quote ? await notATickerStop(quoteError, parsed.listing, context) : null;
         throw stop ? new Error(stop) : error;
@@ -768,20 +790,15 @@ export async function runPaneFunctionHelp(command: string, args: string[], ctx: 
   }
   if (!target) return false;
   try {
-    const entry = await withMarketData(ctx, async (context) => {
-      const registry = await createPaneCatalog(context, ctx.plugins);
-      try {
-        const found = findPaneFunction(registry, target);
-        if (!found?.pane) return undefined;
-        const { template, pane } = found;
-        // A function typed by its code is helped even while it is unlisted.
-        const entries = await buildPaneCatalogEntries(registry, context, { unlisted: true });
-        // A pane named directly, where functions open it, is helped by the first of them.
-        return (template ? entries.find((candidate) => candidate.templateId === template.id) : undefined)
-          ?? entries.find((candidate) => candidate.paneId === pane.id);
-      } finally {
-        registry.destroy();
-      }
+    const entry = await withPaneCatalog(ctx, async (registry, context) => {
+      const found = findPaneFunction(registry, target);
+      if (!found?.pane) return undefined;
+      const { template, pane } = found;
+      // A function typed by its code is helped even while it is unlisted.
+      const entries = await buildPaneCatalogEntries(registry, context, { unlisted: true });
+      // A pane named directly, where functions open it, is helped by the first of them.
+      return (template ? entries.find((candidate) => candidate.templateId === template.id) : undefined)
+        ?? entries.find((candidate) => candidate.paneId === pane.id);
     });
     if (!entry) return false;
     ctx.printResult({ data: entry }, { text: () => renderFunctionHelp(entry, command) });
@@ -808,15 +825,10 @@ export async function runPaneCatalog(args: string[], ctx: CliCommandContext) {
       limit: ctx.cliOptions.limit ?? parsed.limit,
     };
     if (await listFromSnapshot(ctx, parsed, effectiveParsed)) return;
-    await withMarketData(ctx, async (context) => {
-      const registry = await createPaneCatalog(context, ctx.plugins);
-      try {
-        // The UI audits picture every pane the app opens, those the command line has nothing to show for too.
-        const entries = await buildPaneCatalogEntries(registry, context, { appPanes: process.env[CATALOG_APP_PANES_ENV] === "1" });
-        printCatalog(ctx, parsed, effectiveParsed, entries, findCatalogSeries(ctx.plugins, parsed.query));
-      } finally {
-        registry.destroy();
-      }
+    await withPaneCatalog(ctx, async (registry, context) => {
+      // The UI audits picture every pane the app opens, those the command line has nothing to show for too.
+      const entries = await buildPaneCatalogEntries(registry, context, { appPanes: process.env[CATALOG_APP_PANES_ENV] === "1" });
+      printCatalog(ctx, parsed, effectiveParsed, entries, findCatalogSeries(ctx.plugins, parsed.query));
     });
   });
 }
@@ -901,7 +913,7 @@ async function runPaneCliCommand(ctx: CliCommandContext, run: () => Promise<void
     // Whatever a pane made of a request that never reached the data service ("News sources unavailable.", "No ticker
     // match found", a bare ECONNREFUSED), nothing answered since: said as every command says it, with what to check.
     if (dataServiceUnreachable()) failUnreachable();
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     // Nothing answered: said as every command says it, with what to check.
     if (message.includes(DATA_SERVICE_UNREACHABLE_MESSAGE)) failUnreachable(message);
     if (isNetworkFailure(error)) failUnreachable();

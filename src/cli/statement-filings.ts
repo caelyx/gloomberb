@@ -8,16 +8,10 @@ import { EXCHANGE_RESULTS_BUDGET_MS, loadExchangeResults, RESULTS_ANNOUNCEMENT_L
 import { logFailure } from "../utils/log-failure";
 import { nonUsSecListingVenue } from "../utils/sec";
 
-/**
- * Which filing a report's statements come from, and whether a newer quarter's
- * results are out before its statements are. A company releases a quarter's
- * results in an 8-K (Item 2.02, results of operations) weeks before the 10-Q
- * or 10-K that carries its statements, so for those weeks the latest
- * statements are a quarter behind what the company has published.
- */
+/** Which filing a report's statements come from, and whether a newer quarter's results are out before its statements are. */
 
 /** A filing as these reports read it: the form, the day SEC dated it, its accession and its 8-K items. */
-export interface PeriodicFiling {
+interface PeriodicFiling {
   form: string;
   /** YYYY-MM-DD */
   filed: string;
@@ -37,17 +31,15 @@ const STATEMENT_FILING_FORMS = ["10-K", "10-Q", "8-K", "20-F", "40-F"] as const;
 const STATEMENT_FILING_LIMIT = 60;
 
 /**
- * The Gloom Cloud reads the statement and fundamentals reports add to the
- * data service's: a listing's periodic filings and a bank's figures. Kept
- * apart from the data service, so a report run on a stand-in for it reads
- * neither.
+ * The Gloom Cloud reads the statement and fundamentals reports add to the data service's: a listing's
+ * periodic filings and a bank's figures.
  */
 export interface StatementReportSources {
   /** The company's 10-K, 10-Q, 8-K, 20-F and 40-F filings, newest first. */
   statementFilings(symbol: string): Promise<PeriodicFiling[]>;
   bankFigures(symbol: string): Promise<BankFiguresPayload>;
   /** The company's latest offering prospectuses (424B5, 424B4), newest first. */
-  offeringFilings?(symbol: string): Promise<OfferingFiling[]>;
+  offeringFilings?(symbol: string, proceedsSince?: string): Promise<OfferingFiling[]>;
   /** An HKEX company's results announcements and business updates on HKEXnews, newest first. */
   exchangeAnnouncements?(listing: { symbol: string; exchange: string }): Promise<ExchangeAnnouncementsPayload>;
 }
@@ -70,22 +62,18 @@ export const cloudStatementReportSources: StatementReportSources = {
     });
   },
   bankFigures: (symbol) => apiClient.getCloudBankFigures(symbol),
-  offeringFilings: (symbol) => fetchOfferingFilings(apiClient, symbol),
+  offeringFilings: (symbol, since) => fetchOfferingFilings(apiClient, symbol, undefined, since),
   exchangeAnnouncements: (listing) => apiClient.getCloudExchangeAnnouncements({ ...listing, limit: RESULTS_ANNOUNCEMENT_LIMIT, kind: "results" }),
 };
 
-/**
- * A US listing's latest offering prospectuses, for the note that its cash
- * predates one; nothing (and no request) for any other listing, or when
- * `wanted` is false. A failed read, or one past 4 s, leaves the note out.
- */
+/** A US listing's latest offering prospectuses, for the note that its cash predates one. */
 export async function loadOfferingFilings(
   sources: StatementReportSources | undefined,
   listing: { symbol: string; exchange?: string },
-  wanted: boolean,
+  wanted: boolean | string,
 ): Promise<OfferingFiling[]> {
   if (!wanted || !sources?.offeringFilings || nonUsSecListingVenue(listing.symbol, listing.exchange)) return [];
-  return await settleWithin(sources.offeringFilings(listing.symbol)
+  return await settleWithin(sources.offeringFilings(listing.symbol, typeof wanted === "string" ? wanted : undefined)
     .catch(logFailure("cli.statement-filings", "Reading the offering filings failed", [] as OfferingFiling[])), EXCHANGE_RESULTS_BUDGET_MS) ?? [];
 }
 
@@ -97,13 +85,8 @@ export interface StatementFiling {
   accessionNumber: string;
 }
 
-/**
- * The report a statement period comes from. A period SEC dated names its
- * filing. Any other is the first of `forms` (not an amendment) whose period
- * of report is the period's date: the report its figures first appeared in.
- * A fiscal fourth quarter's is the 10-K.
- */
-export function statementFiling(
+/** The report a statement period comes from. */
+function statementFiling(
   row: FinancialStatement | null | undefined,
   filings: readonly PeriodicFiling[],
   forms: readonly PeriodicForm[],
@@ -186,7 +169,7 @@ function monthText(index: number): string {
  * quarter. Of several such releases, the newest quarter's first one. The
  * fiscal quarter is read on the grid of the latest annual period's year end.
  */
-export function detectResultsRelease({ latestQuarter, latestAnnual, filings }: {
+function detectResultsRelease({ latestQuarter, latestAnnual, filings }: {
   /** Period end dates, YYYY-MM-DD. */
   latestQuarter: string | null | undefined;
   latestAnnual: string | null | undefined;

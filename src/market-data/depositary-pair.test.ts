@@ -1,8 +1,22 @@
 import { expect, test } from "bun:test";
 import type { Quote } from "../types/financials";
-import { cedearRatioText, compareDepositaryPair, depositaryPairText, listingCedearRatio, listingDepositaryPair, pairPriceInput, pesoImpliedRates, premiumText, type PairPriceInput } from "./depositary-pair";
+import { cedearRatioText, compareDepositaryPair, depositaryPairText, issuerDepositaryPair, listingCedearRatio, listingDepositaryPair, pairPriceInput, pesoImpliedRates, premiumText, type PairPriceInput } from "./depositary-pair";
+import { ahPairOf, ahPairSide, ahSpotFromUsdValues, compareAhPair, compareDSharePair } from "./ah-pair";
 
 const FRI_CLOSE = Date.UTC(2026, 9, 23, 20, 0);
+
+test("an OTC receipt pairs with its Japanese primary, not the OTC ordinary or a different share class", () => {
+  const issuer = { issuer: "example", country: "JP", name: "Example", listings: [
+    { name: "Example", symbol: "9999", exchange: "JPX", primary: true, isin: "JP0000000001" },
+    { name: "Example", symbol: "EXAMF", exchange: "OTC", primary: false },
+    { name: "Example", symbol: "EXMBY", exchange: "OTC", primary: false, depositary: true, sharesPerReceipt: 5, underlyingIsin: "JP0000000002" },
+    { name: "Example", symbol: "EXAMY", exchange: "OTC", primary: false, depositary: true, sharesPerReceipt: 20, underlyingIsin: "JP0000000001" },
+  ] };
+  const pair = { receipt: "EXAMY:OTC", ordinary: ["9999:JPX"], ratio: 20 };
+  expect(issuerDepositaryPair({ ...issuer, requestedSymbol: "9999:JPX" })).toEqual({ pair, receiptSide: false });
+  expect(issuerDepositaryPair({ ...issuer, requestedSymbol: "EXAMY:OTC" })).toEqual({ pair, receiptSide: true });
+  expect(issuerDepositaryPair({ ...issuer, requestedSymbol: "EXAMF:OTC" })).toBeNull();
+});
 
 function quote(fields: Partial<Quote>): Quote {
   return { symbol: "X", price: 1, currency: "USD", change: 0, changePercent: 0, lastUpdated: FRI_CLOSE, ...fields } as Quote;
@@ -82,14 +96,56 @@ test("the peso's CCL comes from the receipt and the C line, its MEP from the D l
 test("a home line names its receipt's ratio in shares, one share included", () => {
   expect(depositaryPairText({ receipt: "RWEOY", ratio: 1, ordinary: ["RWE.DE"] }, false)).toBe("1 RWEOY ADR = 1 of these shares");
   expect(depositaryPairText({ receipt: "GGAL", ratio: 10, ordinary: ["GGAL.BA"] }, false)).toBe("1 GGAL ADR = 10 of these shares");
-  expect(depositaryPairText({ receipt: "RIO", ratio: 1, ordinary: ["RIO.L"] }, true)).toBe("1 ADR = 1 share of RIO.L");
+  // Each line by its venue, as every other listing is named: the receipt too where its venue is known.
+  expect(depositaryPairText({ receipt: "SHEL", ratio: 2, ordinary: ["SHEL.L"] }, false, "NYSE")).toBe("1 SHEL:NYSE ADR = 2 of these shares");
+  expect(depositaryPairText({ receipt: "SHEL", ratio: 2, ordinary: ["SHEL.L"] }, true)).toBe("1 ADR = 2 shares of SHEL:LSE");
+  expect(depositaryPairText({ receipt: "RIO", ratio: 1, ordinary: ["RIO.L"] }, true)).toBe("1 ADR = 1 share of RIO:LSE");
 });
 
 test("a receipt names its home line's class: preferred on B3, units and CPOs on the BMV", () => {
-  expect(depositaryPairText({ receipt: "PBR.A", ratio: 2, ordinary: ["PETR4.SA"] }, true)).toBe("1 ADR = 2 preferred shares of PETR4.SA");
-  expect(depositaryPairText({ receipt: "ITUB", ratio: 1, ordinary: ["ITUB4.SA"] }, true)).toBe("1 ADR = 1 preferred share of ITUB4.SA");
-  expect(depositaryPairText({ receipt: "PBR", ratio: 2, ordinary: ["PETR3.SA"] }, true)).toBe("1 ADR = 2 ordinary shares of PETR3.SA");
-  expect(depositaryPairText({ receipt: "FMX", ratio: 10, ordinary: ["FEMSAUBD.MX"] }, true)).toBe("1 ADR = 10 units of FEMSAUBD.MX");
-  expect(depositaryPairText({ receipt: "TV", ratio: 5, ordinary: ["TLEVISACPO.MX"] }, true)).toBe("1 ADR = 5 CPOs of TLEVISACPO.MX");
-  expect(depositaryPairText({ receipt: "WMMVY", ratio: 10, ordinary: ["WALMEX.MX"] }, true)).toBe("1 ADR = 10 ordinary shares of WALMEX.MX");
+  expect(depositaryPairText({ receipt: "PBR.A", ratio: 2, ordinary: ["PETR4.SA"] }, true)).toBe("1 ADR = 2 preferred shares of PETR4:B3");
+  expect(depositaryPairText({ receipt: "ITUB", ratio: 1, ordinary: ["ITUB4.SA"] }, true)).toBe("1 ADR = 1 preferred share of ITUB4:B3");
+  expect(depositaryPairText({ receipt: "PBR", ratio: 2, ordinary: ["PETR3.SA"] }, true)).toBe("1 ADR = 2 ordinary shares of PETR3:B3");
+  expect(depositaryPairText({ receipt: "FMX", ratio: 10, ordinary: ["FEMSAUBD.MX"] }, true)).toBe("1 ADR = 10 units of FEMSAUBD:BMV");
+  expect(depositaryPairText({ receipt: "TV", ratio: 5, ordinary: ["TLEVISACPO.MX"] }, true)).toBe("1 ADR = 5 CPOs of TLEVISACPO:BMV");
+  expect(depositaryPairText({ receipt: "WMMVY", ratio: 10, ordinary: ["WALMEX.MX"] }, true)).toBe("1 ADR = 10 ordinary shares of WALMEX:BMV");
+});
+
+test("China A/H/D multi-class listings resolve sides and compute D-share discounts vs A and H at spot", () => {
+  const haier = ahPairOf({
+    listings: [
+      { symbol: "600690:SSE", exchange: "SSE", name: "HAIER SMART HOME", primary: true },
+      { symbol: "6690:HKEX", exchange: "HKEX", name: "HAIER SMARTHOME", primary: false },
+      { symbol: "690D:XETRA", exchange: "XETRA", name: "HAIER SMART HOME CO.D YC1", primary: false },
+    ],
+  })!;
+  expect(haier).toEqual({ a: "600690:SSE", h: "6690:HKEX", d: "690D:XETRA" });
+  expect(ahPairSide(haier, "690D:XETRA")).toBe("d");
+  expect(ahPairSide(haier, "6690", "HKEX")).toBe("h");
+  expect(ahPairSide(haier, "600690.SS")).toBe("a");
+  // Non-China Xetra issuer without an A-share does not form a China share-class pair.
+  expect(ahPairOf({ listings: [{ symbol: "SAP:XETRA", exchange: "XETRA", name: "SAP", primary: true }] })).toBeNull();
+
+  // USD per currency unit: EUR=1.05, CNY=0.14, HKD=0.128 -> EUR/CNY=7.5, EUR/HKD=8.203125, CNY/HKD=1.09375
+  const eurCny = ahSpotFromUsdValues({ rate: 1.05, asOf: FRI_CLOSE }, { rate: 0.14, asOf: FRI_CLOSE })!;
+  const eurHkd = ahSpotFromUsdValues({ rate: 1.05, asOf: FRI_CLOSE }, { rate: 0.128, asOf: FRI_CLOSE })!;
+  const cnyHkd = ahSpotFromUsdValues({ rate: 0.14, asOf: FRI_CLOSE }, { rate: 0.128, asOf: FRI_CLOSE })!;
+  expect(eurCny.rate).toBeCloseTo(7.5, 4);
+  expect(eurHkd.rate).toBeCloseTo(8.203125, 4);
+
+  const dComp = compareDSharePair(
+    input("690D:XETRA", 1.8, "EUR", FRI_CLOSE),
+    input("600690:SSE", 21.6, "CNY", FRI_CLOSE),
+    input("6690:HKEX", 21.0, "HKD", FRI_CLOSE),
+    { eurCny, eurHkd },
+    FRI_CLOSE,
+  )!;
+  expect(dComp.dInCny).toBeCloseTo(13.5, 4);
+  expect(dComp.vsAPercent).toBeCloseTo(-37.5, 2);
+  expect(dComp.dInHkd).toBeCloseTo(14.7656, 3);
+  expect(dComp.vsHPercent).toBeCloseTo(-29.69, 2);
+
+  const ahComp = compareAhPair(input("6690:HKEX", 21.0, "HKD", FRI_CLOSE), input("600690:SSE", 21.6, "CNY", FRI_CLOSE), cnyHkd, FRI_CLOSE)!;
+  expect(ahComp.aInHkd).toBeCloseTo(23.625, 3);
+  expect(ahComp.premiumPercent).toBeCloseTo(-11.11, 2);
 });

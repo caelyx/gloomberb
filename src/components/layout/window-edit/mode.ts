@@ -1,3 +1,4 @@
+import { getDefaultKeybindings, matchKeybinding, matchesNavigationKey, type KeyChordEventLike, type ResolvedKeybindings } from "../../../app/keybindings";
 import {
   applyDrop,
   bringToFront,
@@ -113,12 +114,22 @@ export function snapWindowEditPane(
   };
 }
 
-export function directionFromWindowEditKey(event: { name?: string; key?: string }): WindowEditDirection | null {
-  const name = (event.name ?? event.key ?? "").toLowerCase();
-  if (name === "left" || name === "h") return "left";
-  if (name === "right" || name === "l") return "right";
-  if (name === "up" || name === "k") return "up";
-  if (name === "down" || name === "j") return "down";
+export function directionFromWindowEditKey(
+  event: KeyChordEventLike & { targetEditable?: boolean },
+  bindings: ResolvedKeybindings = getDefaultKeybindings(),
+): WindowEditDirection | null {
+  // Shift accelerates movement in window mode; it is not a different direction.
+  const options = { allowEditable: true };
+  const directions = ["left", "right", "up", "down"] as const;
+  for (const direction of directions) {
+    if (matchesNavigationKey(bindings, direction, event, options)) return direction;
+  }
+  if (event.shift && !matchKeybinding(bindings, event)) {
+    const accelerated = { ...event, name: (event.name ?? event.key ?? "").toLowerCase(), shift: false };
+    for (const direction of directions) {
+      if (matchesNavigationKey(bindings, direction, accelerated, options)) return direction;
+    }
+  }
   return null;
 }
 
@@ -137,19 +148,6 @@ function positionFromDirection(direction: WindowEditDirection): WindowEditDockMo
 
 function dropPositionFromDockMovePosition(position: WindowEditDockMovePosition): Extract<DropTarget, { kind: "leaf" }>["position"] {
   return position === "above" ? "top" : position === "below" ? "bottom" : position;
-}
-
-function dockMovePositionLabel(position: WindowEditDockMovePosition): string {
-  switch (position) {
-    case "left":
-      return "left";
-    case "right":
-      return "right";
-    case "above":
-      return "above";
-    case "below":
-      return "below";
-  }
 }
 
 function dockResizeAxisLabel(axis: DockResizeTarget["axis"]): string {
@@ -228,7 +226,7 @@ function resolveDockMoveFocus(
   return { kind: "dock-move", targetId: target.instanceId, position };
 }
 
-function leafDropTarget(targetId: string, position: WindowEditDockMovePosition): DropTarget {
+export function leafDropTarget(targetId: string, position: WindowEditDockMovePosition): DropTarget {
   return {
     kind: "leaf",
     targetId,
@@ -488,7 +486,7 @@ export function applyWindowEditDirection(
         return {
           ...state,
           focus,
-          notice: `No pane ${dockMovePositionLabel(positionFromDirection(direction))}`,
+          notice: `No pane ${positionFromDirection(direction)}`,
         };
       }
       return {

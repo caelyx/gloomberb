@@ -2,6 +2,7 @@ import type { Dispatch } from "react";
 import type { AppAction, AppState } from "../core/state/app/state";
 import type { AppTickerRepositoryPort } from "../core/app-service-ports";
 import { stableStringify } from "../utils/hash";
+import { createListenerSet } from "../utils/listeners";
 import { VERSION } from "../version";
 import {
   SYNC_SNAPSHOT_SCHEMA_VERSION,
@@ -12,10 +13,12 @@ import {
   type SyncBaselineStore,
   type SyncContributor,
   type SyncSnapshot,
+  type SyncSnapshotResponse,
   type SyncTransport,
 } from "./types";
 import type { LocalMarketDataLookup } from "./local-only";
 import { logFailure } from "../utils/log-failure";
+import { errorMessage } from "../utils/errors";
 
 type CloudSyncPhase = "idle" | "disabled" | "syncing" | "synced" | "error";
 
@@ -50,6 +53,8 @@ const PUSH_DEBOUNCE_MS = 2500;
 const OBSERVE_DEBOUNCE_MS = 250;
 /** Pushes refused because another device wrote first, each followed by a fresh pull, before giving up until the next sync. */
 const MAX_CONFLICT_RETRIES = 3;
+/** How long a read started ahead of the launch's first sync stays its pull; an older one is read again. */
+const EARLY_PULL_MAX_AGE_MS = 15_000;
 const SYNC_HISTORY_UNREADABLE = "This device's sync history could not be read, so sync is paused and local data is kept.";
 const SYNC_HISTORY_UNSAVED = "This device's sync history could not be saved, so sync is paused until it can be.";
 const SYNC_COLLECT_FAILED = "This device's changes could not be gathered, so they were not synced.";
@@ -59,6 +64,18 @@ interface UnsavedHistory {
   baseline?: Record<string, unknown>;
   memos?: Record<string, unknown>;
   accountId?: string;
+}
+
+/** The launch's read of the cloud's copy, started before the app had the state to merge it with. */
+interface EarlyPull {
+  runtime: SyncRuntime;
+  transport: SyncTransport;
+  generation: number;
+  sessionIdentity: object | null | undefined;
+  startedAt: number;
+  response: Promise<SyncSnapshotResponse>;
+  /** The answer is in: the sync that takes it applies it without waiting on the network. */
+  arrived: boolean;
 }
 
 /** What one pull left behind: the stored revision it merged with (0 for none) and that copy's content. */
@@ -97,7 +114,7 @@ export class CloudSyncController {
   private runtime: SyncRuntime | null = null;
   private contributors = new Map<string, RegisteredSyncContributor>();
   private transports = new Map<string, RegisteredSyncTransport>();
-  private listeners = new Set<() => void>();
+  private listeners = createListenerSet();
   private pushTimer: ReturnType<typeof setTimeout> | null = null;
   private observeTimer: ReturnType<typeof setTimeout> | null = null;
   private observedSinceStart = false;
@@ -105,6 +122,7 @@ export class CloudSyncController {
   private memosLoaded = false;
   private inFlight: Promise<void> | null = null;
   private syncQueued = false;
+  private earlyPull: EarlyPull | null = null;
   private generation = 0;
   private clientId: string | null = null;
   private accountId: string | null = null;
@@ -200,6 +218,7 @@ export class CloudSyncController {
     this.pushTimer = null;
     this.inFlight = null;
     this.syncQueued = false;
+    this.dropEarlyPull();
     this.updateAvailability();
   }
 
@@ -221,8 +240,7 @@ export class CloudSyncController {
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    return this.listeners.subscribe(listener);
   }
 
   getStatus(): CloudSyncStatus {
@@ -247,6 +265,46 @@ export class CloudSyncController {
       this.pushTimer = null;
       this.startSync({ reason });
     }, PUSH_DEBOUNCE_MS);
+  }
+
+  /**
+   * Starts reading the cloud's copy while the app is still loading the state
+   * the first sync merges it with, so the read overlaps the launch instead of
+   * following it. Nothing is applied here: the first sync takes the answer as
+   * its pull. Does nothing signed out, or while a sync runs.
+   */
+  prefetchPull(): void {
+    const runtime = this.runtime;
+    if (!runtime || this.earlyPull || this.inFlight) return;
+    const transport = runtime.getTransport()?.transport;
+    if (!transport?.isAvailable()) return;
+    const early: EarlyPull = {
+      runtime,
+      transport,
+      generation: this.generation,
+      sessionIdentity: runtime.getSessionIdentity?.(),
+      startedAt: Date.now(),
+      response: transport.pullSnapshot(),
+      arrived: false,
+    };
+    this.earlyPull = early;
+    early.response.then(() => {
+      if (this.earlyPull !== early) return;
+      early.arrived = true;
+      this.emit();
+    }, () => {
+      // The first sync reads for itself, and reports what it finds.
+      if (this.earlyPull === early) this.earlyPull = null;
+    });
+  }
+
+  /**
+   * True from the moment the early read's answer is in until the first sync
+   * has applied it. A launch that finds it true can draw the synced workspace
+   * first: what is left is this device's own work, not the network's.
+   */
+  hasEarlyPullInHand(): boolean {
+    return this.earlyPull?.arrived === true;
   }
 
   /** A sync nobody waits on. Its failures end in the status; anything that escapes is logged. */
@@ -294,6 +352,7 @@ export class CloudSyncController {
     this.observe(runtime);
     const registration = runtime.getTransport();
     if (!registration?.transport.isAvailable()) {
+      this.dropEarlyPull();
       this.setStatus({
         phase: "disabled",
         transportId: registration?.transport.id ?? null,
@@ -303,6 +362,7 @@ export class CloudSyncController {
     }
     const transport = registration.transport;
     if (historyProblem) {
+      this.dropEarlyPull();
       this.setStatus({ phase: "error", transportId: transport.id, error: historyProblem });
       return;
     }
@@ -371,7 +431,7 @@ export class CloudSyncController {
         this.setStatus({
           phase: "error",
           transportId: transport.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage(error),
         });
         return;
       }
@@ -381,8 +441,10 @@ export class CloudSyncController {
   private async runPull(runtime: SyncRuntime, transport: SyncTransport, generation: number, sessionIdentity: object | null | undefined): Promise<PullResult | null> {
     const baselineState = runtime.getState();
     this.setStatus({ phase: "syncing", transportId: transport.id, error: null });
+    const early = this.takeEarlyPull(runtime, transport, generation, sessionIdentity);
     try {
-      const response = await transport.pullSnapshot();
+      // An early read that failed is read again, and that answer is the one reported.
+      const response = await (early ? early.catch(() => transport.pullSnapshot()) : transport.pullSnapshot());
       if (!this.isCurrent(runtime, transport, generation, sessionIdentity)) return null;
 
       if (response.snapshot && this.shouldApplyPulledRevision(response.revision)) {
@@ -426,10 +488,35 @@ export class CloudSyncController {
       this.setStatus({
         phase: "error",
         transportId: transport.id,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       return null;
+    } finally {
+      if (early && this.earlyPull?.response === early) this.dropEarlyPull();
     }
+  }
+
+  /** The early read as this sync's pull when it was made for it, or null to read now. */
+  private takeEarlyPull(
+    runtime: SyncRuntime,
+    transport: SyncTransport,
+    generation: number,
+    sessionIdentity: object | null | undefined,
+  ): Promise<SyncSnapshotResponse> | null {
+    const early = this.earlyPull;
+    if (!early) return null;
+    if (early.runtime !== runtime || early.transport !== transport || early.generation !== generation
+      || early.sessionIdentity !== sessionIdentity || Date.now() - early.startedAt > EARLY_PULL_MAX_AGE_MS) {
+      this.dropEarlyPull();
+      return null;
+    }
+    return early.response;
+  }
+
+  private dropEarlyPull(): void {
+    if (!this.earlyPull) return;
+    this.earlyPull = null;
+    this.emit();
   }
 
   private assertSnapshotCompatible(
@@ -656,6 +743,7 @@ export class CloudSyncController {
     this.memosLoaded = false;
     this.inFlight = null;
     this.syncQueued = false;
+    this.dropEarlyPull();
     this.lastSignature = null;
     this.cloudSignature = null;
     this.appliedRevision = null;
@@ -694,7 +782,7 @@ export class CloudSyncController {
   }
 
   private emit(): void {
-    for (const listener of this.listeners) listener();
+    this.listeners.notify();
   }
 }
 

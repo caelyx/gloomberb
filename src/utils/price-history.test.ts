@@ -1,6 +1,26 @@
 import { describe, expect, test } from "bun:test";
 import type { PricePoint } from "../types/financials";
 import { calendarHistoryFetchState, calendarHistoryLastBarDate, dropLeadingPlaceholderBars, isPriceHistoryStaleForCurrentWindow, normalizePriceHistory, priceHistoryIntervalMs, reachesLatestSettledSession } from "./price-history";
+import { backAdjustedDrawdown, backAdjustHistory } from "../cli/history-back-adjust";
+
+test("back adjustment rounds to the tick and measures drawdown across only stitched rolls", () => {
+  const bar = (day: number, close: number, contract?: string, roll?: true) => ({ date: `2026-12-0${day}`, close, open: close, high: close, low: close, contract, roll });
+  const rows = [bar(1, 5000), bar(2, 4100, "GCZ26"), bar(3, 4258.5, "GCF27", true),
+    bar(4, 4200, "GCF27"), bar(5, 4190, "GCG27", true), bar(6, 4120, "GCG27")];
+  const closes = (contract: string) => contract === "GCF27" ? new Map([["2026-12-05", 4161.10009766]]) : undefined;
+  const adjusted = backAdjustHistory(rows, "difference", closes, 0.1);
+  expect(adjusted.from).toBe("2026-12-03");
+  expect(adjusted.unstitched.map((roll) => roll.date)).toEqual(["2026-12-03"]);
+  expect(adjusted.rolls.map((roll) => roll.adjustment)).toEqual([28.9]);
+  expect(adjusted.rows.map((row) => row.close)).toEqual([5000, 4100, 4287.4, 4228.9, 4190, 4120]);
+  expect(backAdjustedDrawdown(adjusted.rows, adjusted.from)).toMatchObject({
+    peak: { date: "2026-12-03", close: 4287.4 }, trough: { date: "2026-12-06", close: 4120 },
+  });
+  const ratio = backAdjustHistory(rows, "ratio", closes, 0.1);
+  expect(ratio.rows[2]!.close).toBe(4288.1);
+  expect(ratio.rows[1]).toBe(rows[1]);
+  expect(backAdjustHistory(rows.slice(0, 2), "difference", closes, 0.1).rows).toEqual(rows.slice(0, 2));
+});
 
 describe("history freshness follows bar cadence", () => {
   const now = Date.parse("2026-09-10T19:39:09Z");
@@ -63,6 +83,18 @@ describe("history freshness across a midday break", () => {
 });
 
 describe("normalizePriceHistory", () => {
+  test.each([["2001-07-02", "2001-07-09", "2001-07-16"], ["2001-06-01", "2001-07-01", "2001-08-01"]])(
+    "drops a duplicate opening bucket %s only when OHLC and volume corroborate the old basis", (first, next, third) => {
+      const points: PricePoint[] = [
+        { date: new Date(first), open: 72.30, high: 73.59, low: 70.58, close: 72.65, volume: 201100 },
+        { date: new Date(next), open: 8.0333, high: 8.1767, low: 7.8422, close: 8.0722, volume: 1809900 },
+        { date: new Date(third), open: 7.9278, high: 8.0778, low: 7.5444, close: 7.8722, volume: 4601700 },
+      ];
+      expect(normalizePriceHistory(points)).toEqual(points.slice(1));
+      const distinct = [{ ...points[0]!, volume: 290000 }, ...points.slice(1)];
+      expect(normalizePriceHistory(distinct)).toEqual(distinct);
+    },
+  );
   test("drops poisoned cached history when every timestamp collapses to the same value", () => {
     const history = normalizePriceHistory([
       { date: null as any, close: 101 },
@@ -169,8 +201,11 @@ describe("US history between sessions", () => {
   const stale = (last: string, at: string, interval: keyof typeof CLOSE_BARS, options: { exchange?: string; symbol?: string } = {}) =>
     isPriceHistoryStaleForCurrentWindow([{ date: new Date(last), close: 100 }], Date.parse(at),
       { ...options, intervalMs: priceHistoryIntervalMs(interval) });
-  // A venue spelled out, a bare symbol, and the index and fund the CLI reports.
-  const LISTINGS = [{ exchange: "NASDAQ" }, { exchange: "NYSE" }, {}, { symbol: "SPY" }, { symbol: "^GSPC" }];
+  // A venue spelled out, a bare symbol, and the index and fund the CLI reports. An index or future under
+  // its publisher or exchange, which has no calendar of its own, counted Friday's bars as behind all weekend.
+  const LISTINGS = [{ exchange: "NASDAQ" }, { exchange: "NYSE" }, {}, { symbol: "SPY" }, { symbol: "^GSPC" },
+    { symbol: "^GSPC", exchange: "SNP" }, { symbol: "^VIX", exchange: "CXI" }, { symbol: "^VIX", exchange: "CBOE INDICES" },
+    { symbol: "DX-Y.NYB", exchange: "NYB" }, { symbol: "GC=F", exchange: "CMX" }];
 
   test("the last session answers through the pre-market, weekends and holidays, whatever the bar size or venue spelling", () => {
     for (const listing of LISTINGS) {

@@ -26,7 +26,9 @@ import type {
   SyncTransport,
 } from "../../sync/types";
 import type { BrokerAdapter } from "../../types/broker";
-import { resolvePaneInstance } from "../../types/config";
+import { resolvePaneInstance, type AppConfig } from "../../types/config";
+import { readNewsPaneSnapshot, seedLegacyNewsSnapshots, writeNewsPaneSnapshot } from "../../data/news-pane-snapshots";
+import { cloudNewsSnapshotScope } from "../../news/cloud-session";
 import type { ContextMenuContext, ContextMenuItem } from "../../types/context-menu";
 import type { DataProvider } from "../../types/data-provider";
 import type {
@@ -49,9 +51,10 @@ import { externalPluginIcon } from "../external-runtime";
 import { isReservedBuiltinPluginId } from "../ownership";
 import { createPluginPersistence } from "../plugin-persistence";
 import { createPluginTeamState } from "../team-state";
+import { assertPluginStateId } from "../../team/state-keys";
 import { withPluginRender, type PluginRuntimeAccess } from "../runtime";
 import { resolveRegistryContextMenuItems } from "./context-menu";
-import { RegistryContributions, type PluginItems } from "./contributions";
+import { RegistryContributions, requireContributionId, type PluginItems } from "./contributions";
 import {
   createDefaultHostActions,
   HOST_ACTION_NAMES,
@@ -78,6 +81,7 @@ import {
   releaseSharedRegistry,
 } from "./shared";
 import { RegistrySlots } from "./slots";
+import { errorMessage } from "../../utils/errors";
 
 interface PluginRegistryOptions {
   enableCapabilityHandlers?: boolean;
@@ -107,8 +111,7 @@ export interface DisabledPluginOwner {
 export {
   getSharedMarketData,
   getSharedRegistry,
-  setSharedMarketDataForTests,
-  setSharedRegistryForTests
+  setSharedRegistryForTests,
 } from "./shared";
 
 /**
@@ -234,7 +237,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
       const name = this.plugins.get(found.series.pluginId)?.name ?? found.series.pluginId;
       return Promise.reject(new Error(`Turn on ${name} to chart ${found.series.definition.name}.`));
     }
-    return resolveRegisteredSeries(this.series, namespace, request.seriesId, request.viewport, signal)
+    return resolveRegisteredSeries(this.series, namespace, request, signal)
       .then((resolved) => {
         if (!resolved) throw new Error(`No series ${namespace}:${request.seriesId} is registered.`);
         return resolved;
@@ -256,7 +259,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
       this.registryLog.warn("Series namespace has no capability", {
         namespace,
         pluginId,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
     }
   }
@@ -284,6 +287,19 @@ export class PluginRegistry implements PluginRuntimeAccess {
   }
 
   get panes(): ReadonlyMap<string, PaneDef> { return this.contributions.panesMap; }
+
+  seedLegacyNewsSnapshots(config: AppConfig): void {
+    seedLegacyNewsSnapshots(this.persistence.resources, config.layouts, config.activeLayoutIndex);
+  }
+
+  readonly newsPaneSnapshots: NonNullable<PluginRuntimeAccess["newsPaneSnapshots"]> = {
+    read: (pane, owner, key, scope) => scope === cloudNewsSnapshotScope()
+      ? readNewsPaneSnapshot(this.persistence.resources, { pane, owner, key }, scope)
+      : null,
+    write: (pane, owner, key, scope, articles) => {
+      if (scope === cloudNewsSnapshotScope()) writeNewsPaneSnapshot(this.persistence.resources, { pane, owner, key }, scope, articles);
+    },
+  };
   get paneTemplates(): ReadonlyMap<string, PaneTemplateDef> { return this.contributions.paneTemplatesMap; }
   get commands(): ReadonlyMap<string, CommandDef> { return this.contributions.commandsMap; }
   get commandBarSearchProviders(): ReadonlyMap<string, CommandBarSearchProvider> {
@@ -328,7 +344,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
           pluginId: entry.pluginId,
           providerId: entry.provider.id,
           context: context.kind,
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage(error),
         });
       },
     });
@@ -366,6 +382,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
   }
 
   private registerCapabilityForPlugin(pluginId: string, capability: PluginCapability, items: PluginItems): void {
+    requireContributionId(pluginId, "capability", capability);
     const ownedCapability: PluginCapability = {
       ...capability,
       isEnabled: () => {
@@ -674,6 +691,8 @@ export class PluginRegistry implements PluginRuntimeAccess {
   private registryLog = debugLog.createLogger("registry");
 
   async register(plugin: GloomPlugin): Promise<void> {
+    assertPluginStateId(plugin.id);
+    if (plugin.stateId !== undefined) assertPluginStateId(plugin.stateId);
     this.registryLog.info(`Registering plugin: ${plugin.id} v${plugin.version ?? "?"}`);
     if (isReservedBuiltinPluginId(plugin.id)) {
       throw new Error(`Plugin id is reserved by a built-in module: ${plugin.id}`);
@@ -711,7 +730,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
           // One bad entry in a long list leaves the plugin's other series and panes working.
           this.registryLog.error("Series skipped", {
             pluginId: plugin.id,
-            error: error instanceof Error ? error.message : String(error),
+            error: errorMessage(error),
           });
         }
       }
@@ -734,7 +753,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
       } catch (cleanupError) {
         this.registryLog.error("Failed to clean up rejected plugin registration", {
           pluginId: plugin.id,
-          error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+          error: errorMessage(cleanupError),
         });
       }
       throw error;
@@ -770,7 +789,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
       } catch (error) {
         this.registryLog.error("Failed to unregister plugin during registry destroy", {
           pluginId,
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage(error),
         });
       }
     }

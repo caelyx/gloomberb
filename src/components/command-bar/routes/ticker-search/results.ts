@@ -5,7 +5,7 @@ import {
   findExactTickerSearchMatch,
   type TickerSearchCandidate,
 } from "../../../../tickers/search";
-import { MAJOR_COIN_NAMES } from "../../../../utils/crypto-pair";
+import { exactCoinNameListing, MAJOR_COIN_NAMES } from "../../../../utils/crypto-pair";
 import {
   assetClassMarketSymbol,
   instrumentClassCode,
@@ -19,6 +19,8 @@ import { endsInLegalForm, readNearMissListing, readTerminalListingCode, unknownB
 import { listingSuffixExchange, tickerHasListingSuffix } from "../../../../sources/listing-symbols";
 import { answersToFutureName, answersToIndexCode, compactSearchText, getIssuerGroupKey, isExplicitMarketSymbol } from "../../../../tickers/search/ranking";
 import { isProviderBusy } from "../../../../sources/provider-errors";
+import { indexRootFor } from "../../../../tickers/index-roots";
+import { withIndexRootCandidate } from "../../../../tickers/search/index-root-lead";
 
 export const QUICK_LOOK_TICKER_SEARCH_OPTIONS = { includeOptionContracts: false } as const;
 
@@ -42,12 +44,7 @@ function rawInstrumentType(candidate: Pick<TickerSearchCandidate, "result" | "ti
     || "";
 }
 
-/**
- * Class tag for the badge column. A query can end with the same code: EQ,
- * CUR, CRYP, OPT, FUT, IDX, ETF, FUND. A fund or derivative whose type string
- * did not classify still badges FUND or DERIV. Anything else gets none, and
- * its venue stays on the right.
- */
+/** Class tag for the badge column. */
 export function formatInstrumentBadge(
   candidate: Pick<TickerSearchCandidate, "instrumentClass" | "result" | "ticker">
     & Partial<Pick<TickerSearchCandidate, "symbol" | "exchangeLabel">>,
@@ -74,6 +71,14 @@ export function normalizeCommandTickerSearchText(value: string): string {
   return isExplicitMarketSymbol(normalized) ? normalized : normalized.replace(/[^A-Z0-9]+/g, "");
 }
 
+export function isThreeLetterTickerQuery(query: string): boolean {
+  return /^[A-Z]{3}$/.test(query.trim());
+}
+
+export function isLiteralTickerResult(item: ResultItem, query: string): boolean {
+  return isInstrumentItem(item) && !item.disabled && parsePublicTickerKey(item.label).symbol === query.trim();
+}
+
 export function isExactTickerResultMatch(item: ResultItem, rawQuery: string): boolean {
   if (item.kind !== "ticker" && item.kind !== "search") return false;
   // "ES FUT" names ES, and the future's own spelling ES=F.
@@ -88,6 +93,9 @@ export function isExactTickerResultMatch(item: ResultItem, rawQuery: string): bo
     || answersToFutureName(item, query)
     // BTC is how bitcoin is typed; its own symbol is BTC-USD.
     || majorCoinPairSymbol(query) === parsePublicTickerKey(item.label.trim().toUpperCase()).symbol
+    || exactCoinNameListing(query)?.symbol === parsePublicTickerKey(item.label.trim().toUpperCase()).symbol
+    // SPX is how the S&P 500 is typed; its own symbol is ^SPX.
+    || indexRootFor(query)?.symbol === parsePublicTickerKey(item.label.trim().toUpperCase()).symbol
   ));
 }
 
@@ -136,6 +144,21 @@ export function withMajorCoinCandidate(
   const cannotBeIt = !!listing.result?.delisting || new RegExp(`\\b${coin}\\b`, "i").test(listingName);
   const index = cannotBeIt ? at : at + 1;
   return [...rest.slice(0, index), pair, ...rest.slice(index)];
+}
+
+/**
+ * Search's candidates with the instrument a typed word names and search does
+ * not lead with: a major coin's dollar pair (`withMajorCoinCandidate`: BTC is
+ * BTC-USD) and an index root's index (`withIndexRootCandidate`: SPX is ^SPX).
+ * Every ticker list the bar shows reads its candidates through this, so the
+ * root bar, DES and a function's ticker search (SEAS) rank a word alike.
+ */
+export function withTypedInstrumentCandidates(
+  query: string,
+  candidates: TickerSearchCandidate[],
+  tickers: ReadonlyMap<string, TickerRecord>,
+): TickerSearchCandidate[] {
+  return withIndexRootCandidate(query, withMajorCoinCandidate(query, candidates, tickers), tickers);
 }
 
 export function mergeTickerSearchResultItems(
@@ -261,6 +284,10 @@ export function mergePlainRootTickerResults(
     candidates.push(item);
   }
   const namedForWord = (item: ResultItem) => !reading && isExact(item) && underAnotherSymbol(item, query);
+  if (isThreeLetterTickerQuery(query)) {
+    const literal = (item: ResultItem) => isLiteralTickerResult(item, query);
+    candidates.sort((left, right) => Number(literal(right)) - Number(literal(left)));
+  }
   const instruments = pickRootInstruments(candidates, isExact, new Set(shown), namedForWord);
   const commandNamed = wordNamesCommand(query, rootItems);
   rootItems = leadWithNamedCommands(query, rootItems);
@@ -274,7 +301,10 @@ export function mergePlainRootTickerResults(
   const live = instruments.filter((item) => isExact(item) && !item.stoppedTrading);
   const exact = live.length > 0 || commandNamed ? live : instruments.filter(isExact);
   // `AAPL GY` names a listing search does not have, `700.HK` nearly names one: the row it was read from is offered.
-  const meant = reading && exact.length === 0 ? instruments.find((item) => reading.meant(item) && !item.stoppedTrading) : undefined;
+  const meant = reading && exact.length === 0
+    ? instruments.find((item) => reading.meant(item) && !item.stoppedTrading)
+      ?? candidates.find((item) => reading.meant(item) && !item.stoppedTrading)
+    : undefined;
   const rest = instruments.filter((item) => !exact.includes(item) && item !== meant);
   return [
     ...exact.map((item) => ({ ...item, category: "Exact Match" })),
@@ -283,6 +313,14 @@ export function mergePlainRootTickerResults(
     ...[...rest.filter((item) => !item.stoppedTrading), ...rest.filter((item) => item.stoppedTrading)]
       .map((item) => ({ ...item, category: ROOT_INSTRUMENTS_CATEGORY })),
   ];
+}
+
+export function mergeShortcutTickerResults(query: string, tickerItems: ResultItem[], shortcutItems: ResultItem[]): ResultItem[] {
+  const exact = tickerItems.filter((item) => isLiteralTickerResult(item, query));
+  const merged = mergePlainRootTickerResults(query, exact, shortcutItems);
+  const shortcut = shortcutItems.find((item) => exactFunctionShortcut(query, item));
+  if (!shortcut) return merged;
+  return [shortcut, ...merged.filter((item) => item.id !== shortcut.id)];
 }
 
 /**
@@ -316,8 +354,9 @@ function commandWords(item: ResultItem): readonly string[] {
  * Whether a word typed in small letters begins a word that names one of the
  * bar's own commands or actions (`commandWords`): "full" and "maxim" name
  * Fullscreen Pane. Such a word is the command, and a listing the same
- * letters make (EQ FULL) follows it. Capitals keep the symbol first, as a
- * ticker is written, and so does a word under four letters.
+ * letters make (EQ FULL) follows it. Explicit shortcut queries are ranked by
+ * `mergeShortcutTickerResults`. Three letters name one only as its whole word: "ask"
+ * is Ask Gloom, ahead of EQ ASK, but "ful" begins too much to name anything.
  */
 export function wordNamesCommand(query: string, items: readonly ResultItem[]): boolean {
   return items.some((item) => commandNamedBy(query, item));
@@ -325,8 +364,16 @@ export function wordNamesCommand(query: string, items: readonly ResultItem[]): b
 
 function commandNamedBy(query: string, item: ResultItem): boolean {
   const word = query.trim();
-  return /^[a-z]{4,}$/.test(word) && (item.kind === "command" || item.kind === "action") && !item.disabled
-    && commandWords(item).some((part) => part.startsWith(word));
+  if (exactFunctionShortcut(word, item)) return word !== word.toUpperCase();
+  if (item.exactViewMatch) return true;
+  return /^[a-z]{3,}$/.test(word) && (item.kind === "command" || item.kind === "action") && !item.disabled
+    && commandWords(item).some((part) => word.length >= 4 ? part.startsWith(word) : part === word);
+}
+
+export function exactFunctionShortcut(query: string, item: ResultItem): boolean {
+  return !item.disabled && item.defaultSelectable !== false
+    && (item.kind === "command" || item.kind === "action")
+    && !!item.shortcutQuery && item.shortcutQuery.toUpperCase() === query.trim().toUpperCase();
 }
 
 /** The bar's own rows with the commands the word names first ("full": Fullscreen Pane before Research Search's "full text"). */

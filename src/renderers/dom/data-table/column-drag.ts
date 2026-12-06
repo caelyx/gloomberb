@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { COLUMN_DRAG_THRESHOLD_PX, columnDropBoundary, columnDropIndex } from "../../../components/ui/data-table/column-order";
 import { hideDragShield, showDragShield } from "../host/drag-shield";
+import { isImeComposing } from "../key-event";
 
 /** A header being dragged: the column's index, and where the drop line stands in the table's content (null where it would stay). */
 export interface WebColumnDrag {
@@ -28,13 +29,7 @@ function dropLineX(spans: readonly Span[], boundary: number): number | null {
   return null;
 }
 
-/**
- * A press on a movable header: released where it was, it sorts as a click
- * does; moved past a few pixels, it drags the column, an accent line marks
- * the gap it would drop into, and the release moves it there. A table wider
- * than its body scrolls while the pointer holds at its side edge. Escape, or
- * the window losing focus, puts the column back.
- */
+/** A press on a movable header: released where it was, it sorts as a click does. */
 export function useWebColumnDrag({
   contentRef,
   bodyRef,
@@ -131,7 +126,7 @@ export function useWebColumnDrag({
       if (to !== null) move?.(columnId, to);
     };
     const handleKey = (keyEvent: KeyboardEvent) => {
-      if (keyEvent.key !== "Escape" || !dragging) return;
+      if (keyEvent.key !== "Escape" || !dragging || isImeComposing(keyEvent)) return;
       keyEvent.preventDefault();
       keyEvent.stopPropagation();
       cleanup();

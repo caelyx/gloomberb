@@ -1,12 +1,12 @@
 import Electrobun from "electrobun/bun";
 import {
+  claimReleaseNotes,
   exportConfig,
   importConfig,
   resetAllData,
   saveConfig,
 } from "../../../../data/config/store";
 import type { UpdateProgress } from "../../../../updater";
-import { deleteBrokerAccountRecord, saveBrokerAccountRecord } from "../../../../brokers/account-cache";
 import type {
   DesktopBackendRequestResponse,
   DesktopCoreRequest,
@@ -30,11 +30,7 @@ function sendUpdateProgress(rpc: DesktopRpc, progress: UpdateProgress): void {
   }
 }
 
-/**
- * Every window but the main one closes, and the workspace and services go,
- * before the data they read is replaced. Extra windows open again with the
- * next session where their tabs are still there.
- */
+/** Every window but the main one closes, and the workspace and services go, before the data they read is replaced. */
 function closeDesktopSession(backend: DesktopBackend): void {
   backend.closeAllWindows();
   backend.workspace = null;
@@ -95,6 +91,8 @@ export async function handleDesktopBackendRequest(
       await saveConfig(backend.requireConfig());
       return null;
     }
+    case "config.claimReleaseNotes":
+      return claimReleaseNotes(backend.requireConfig().dataDir, request.payload.version);
     case "config.resetAllData":
       closeDesktopSession(backend);
       // No config, no session: a frame the closing window still sends is dropped.
@@ -125,12 +123,6 @@ export async function handleDesktopBackendRequest(
       return null;
     case "session.delete":
       backend.requireServices().persistence.sessions.delete(request.payload.sessionId);
-      return null;
-    case "resources.set":
-      saveBrokerAccountRecord(backend.requireServices().persistence.resources, request.payload.record);
-      return null;
-    case "resources.delete":
-      deleteBrokerAccountRecord(backend.requireServices().persistence.resources, request.payload.key);
       return null;
     default: {
       const exhaustive: never = request;

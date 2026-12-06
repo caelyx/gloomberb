@@ -94,7 +94,7 @@ function textRole(run: AuditTextRun): string {
   if (/(Badge|Chip|Pill)\b/.test(chain.split("<").slice(0, 4).join("<")) || /badge|chip/.test(roles)) return "chip";
   if (/\ba\b|role=link/.test(tags) || /ExternalLink/.test(component)) return "link";
   if (component === "FieldLabel") return "form-label";
-  if (/empty-state|notice|pane-status|sign-in|pro-lock|wall-teaser|trial-offer/.test(roles)) return "state";
+  if (/empty-state|notice|pane-status|sign-in|pro-lock/.test(roles)) return "state";
   if (/page-stack-header/.test(roles)) return "back-row";
   if (/axis|legend|composite-chart|chart|surface|heat|geo|treemap/.test(roles) || /Chart|Axis|Legend|Treemap|Heat/.test(component)) return "chart";
   if (/key-value-row|field-grid|stat-grid|pane-setting-row/.test(roles)) return /label/.test(roles) ? "label" : "label-value";
@@ -160,7 +160,17 @@ export async function derivedColours(themeId: string): Promise<Record<string, st
 async function componentIndex(root: string, extraDirs: readonly string[]): Promise<Map<string, string>> {
   const index = new Map<string, string>();
   const glob = new Bun.Glob("**/*.tsx");
-  const dirs = [join(root, "src"), join(root, "node_modules/gloom-polls"), join(root, "node_modules/gloom-prediction-markets"), ...extraDirs];
+  const dirs = [
+    join(root, "src"),
+    join(root, "node_modules/gloom-alt-data"),
+    join(root, "node_modules/gloom-bio"),
+    join(root, "node_modules/gloom-gov"),
+    join(root, "node_modules/gloom-map"),
+    join(root, "node_modules/gloom-polls"),
+    join(root, "node_modules/gloom-power"),
+    join(root, "node_modules/gloom-prediction-markets"),
+    ...extraDirs,
+  ];
   for (const dir of dirs) {
     if (!existsSync(dir)) continue;
     for await (const file of glob.scan({ cwd: dir })) {

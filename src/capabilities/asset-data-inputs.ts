@@ -23,10 +23,8 @@ const LISTING = [required("ticker", "string"), optional("exchange", "string"), o
 const RANGE_WORDS = TIME_RANGES.join("|");
 
 /**
- * Each built-in asset-data operation's summary and input, as `gloom api get`
- * lists them and `api invoke` checks a payload against: a missing or
- * mistyped field is named with the fields the operation takes, never a
- * TypeError from inside the source.
+ * Each built-in asset-data operation's summary and input, as `gloom api get` lists them and `api
+ * invoke` checks a payload against: a missing or mistyped field is named with the fields the operation takes, never a TypeError from inside the source.
  */
 const ASSET_DATA_OPERATION_SPECS: Readonly<Record<string, AssetDataOperationSpec>> = {
   canProvide: { summary: "Whether the source answers for a listing", fields: LISTING },
@@ -58,9 +56,22 @@ const ASSET_DATA_OPERATION_SPECS: Readonly<Record<string, AssetDataOperationSpec
     summary: "Recent SEC filings",
     fields: [required("ticker", "string"), optional("count", "number"), optional("exchange", "string"), optional("context", "object")],
   },
+  getSecFilingsPage: {
+    summary: "A page of SEC filings of some forms",
+    fields: [required("ticker", "string"), required("query", "object"), optional("exchange", "string"), optional("context", "object")],
+    examples: ['api invoke asset-data.asset-data-router.getSecFilingsPage \'{"ticker":"PG","query":{"forms":["4"],"limit":20}}\''],
+  },
   getHolders: { summary: "Institutional and fund holders", fields: LISTING },
   getAnalystResearch: { summary: "Analyst ratings and price targets", fields: LISTING },
   getCorporateActions: { summary: "Dividends, splits and reported earnings", fields: LISTING },
+  getSplitHistoryBatch: {
+    summary: "Share splits of several bare symbols, without the rest of their corporate actions",
+    fields: [required("symbols", "array")],
+  },
+  getIssuerListings: {
+    summary: "Every listing of the company a listing belongs to",
+    fields: [required("symbol", "string"), optional("exchange", "string"), optional("related", "boolean")],
+  },
   getTickerChanges: { summary: "Symbol changes a listing went through", fields: [required("symbol", "string")] },
   getEarningsCalendar: { summary: "Upcoming and recent earnings dates", fields: [required("symbols", "array"), optional("context", "object")] },
   getSecFilingDocuments: { summary: "Documents of one SEC filing", fields: [required("filing", "object")] },
@@ -134,11 +145,7 @@ function describeValue(value: unknown): string {
   return typeof value === "object" ? "an object" : String(value);
 }
 
-/**
- * The schema of one operation's input: the payload must be an object with
- * every required field, each field of its type. A date field is read into a
- * Date. Fields it does not name pass through untouched.
- */
+/** The schema of one operation's input: the payload must be an object with every required field, each field of its type. */
 function inputSchema(operationId: string, fields: readonly InputField[]): CapabilitySchema<Record<string, unknown>> {
   const shape = inputShape(fields);
   const refuse = (problem: string): never => {

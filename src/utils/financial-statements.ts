@@ -1,26 +1,35 @@
 import type { FinancialStatement, ResultsFillField, StatementFill, StatementFillField, TickerFinancials } from "../types/financials";
-import { settleWithin } from "./async-deadline";
 import { fiscalYearEndMonth } from "./fiscal-period";
-import { logFailure } from "./log-failure";
 import { copyIncomeField, incomeFieldOwner, INCOME_STATEMENT_FIELDS, isIncomeStatementField } from "./income-statement";
 import { mergeStatementGaps } from "./statement-gaps";
+import { carryPerShareEstimate } from "./estimated-per-share";
 
 export const FINANCIAL_VINTAGE_NOTICE = "Latest available statements may include restatements. Historical as-of values are not reconstructed.";
 
+/**
+ * The key of a statement or ratio table's first row in the pane, the day each period ends: part of the
+ * heading, not a line of figures, so a capture's checks on a table's values leave it out.
+ */
+export const PERIOD_END_ROW_ID = "period-end";
+
+export function financialStatementBasisNote(
+  financials: Pick<TickerFinancials, "statementScope" | "statementReview"> | null | undefined,
+): string | null {
+  const scope = financials?.statementScope;
+  if (!scope) return null;
+  return `Statement basis: ${scope.label}.${financials.statementReview?.status === "pending" ? " New filing under review." : ""}`;
+}
+
 /** The oldest dated period of a report's columns (a TTM column has no date), or null when none has one. */
-function oldestPeriod(dates: readonly string[]): string | null {
+export function oldestPeriod(dates: readonly string[]): string | null {
   return dates.filter((date) => /^\d{4}-\d{2}-\d{2}/.test(date)).map((date) => date.slice(0, 10)).sort()[0] ?? null;
 }
 
 /**
  * The closing lines of a statements report that say how far back it goes, from
  * the oldest period it served: the report holds no older ones. `older` says
- * whether `GF`, which reads one metric from the listing's extended history
- * (`hasOlderStatements`), goes further back: it is pointed to only then, and
- * when it does not, the listing has no older ones at all (IAG on LSE: its
- * statements start in 2022, in GF too). Null when that could not be told in
- * time: the report then says nothing of older periods. Empty too when no
- * period has a date, so a report with nothing in it says nothing.
+ * whether the linked GF revenue series goes further back. Null when that
+ * could not be checked, or when no period has a date.
  */
 export function statementHistoryNotes(
   period: "annual" | "quarterly",
@@ -31,44 +40,14 @@ export function statementHistoryNotes(
   const oldest = oldestPeriod(dates);
   if (!oldest || older === null) return [];
   const [from, unit] = period === "annual" ? [oldest.slice(0, 4), "years"] : [oldest, "quarters"];
-  if (older === false) return [`${period} history from ${from}; older ${unit} not available for this listing`];
+  if (older === false) return [`${period} history from ${from}; no earlier revenue in GF's latest ${HISTORY_LINK_PERIODS} periods`];
   return [
     `${period} history from ${from}; older ${unit} not served`,
-    ...older ? [`earlier ${unit}, one metric at a time: gloom fn GF ${symbol} --period ${period} --periods 40`] : [],
+    `earlier revenue: gloom fn GF ${symbol} --period ${period} --periods ${HISTORY_LINK_PERIODS}`,
   ];
 }
 
-/**
- * How long a statements report waits on the extended history for its
- * older-periods note, as a lock note waits on its routes' checks: a read still
- * out then leaves the report on time, without the note. The read goes on and
- * warms the cache for the next report.
- */
-const OLDER_STATEMENTS_WAIT_MS = 3_000;
-
-/**
- * Whether the listing's extended statement history, which `GF` reads, has a
- * period older than the oldest of `dates`, a report's columns: a US filer's
- * filings reach years back; a listing abroad has nothing past what the report
- * served. Null when the history could not be read within `waitMs`.
- */
-export async function hasOlderStatements(
-  loadExtended: () => Promise<Pick<TickerFinancials, "annualStatements" | "quarterlyStatements">>,
-  period: "annual" | "quarterly",
-  dates: readonly string[],
-  waitMs = OLDER_STATEMENTS_WAIT_MS,
-): Promise<boolean | null> {
-  const oldest = oldestPeriod(dates);
-  if (!oldest) return null;
-  const read = Promise.resolve().then(loadExtended).catch((error: unknown) => {
-    logFailure("utils.financial-statements", "Reading the extended statement history failed")(error);
-    throw error;
-  });
-  const extended = await settleWithin(read, waitMs);
-  if (!extended) return null;
-  const rows = period === "annual" ? extended.annualStatements : extended.quarterlyStatements;
-  return rows.some((row) => /^\d{4}-\d{2}-\d{2}/.test(row.date) && row.date.slice(0, 10) < oldest);
-}
+export const HISTORY_LINK_PERIODS = 40;
 
 /** Venues whose companies report half-yearly and yearly, with no quarterly statements: Australia's (ASX, and Cboe Australia, which trades ASX companies) and New Zealand's. */
 const HALF_YEARLY_VENUES = new Set(["ASX", "CXA", "NZX"]);
@@ -141,10 +120,12 @@ function halfYearLabel(date: string, yearEndMonth: number | null): string | null
  */
 export function halfYearGrowthPeriod(
   financials: Pick<TickerFinancials, "annualStatements" | "quarterlyStatements">,
+  /** The half the growth is of, when it is not the latest period on file. */
+  period?: string,
 ): string | null {
   // From the periods, never the venue: a quarterly reporter on ASX (ResMed, James Hardie) keeps its quarter.
   if (!periodsAreHalves(financials.quarterlyStatements, financials.annualStatements)) return null;
-  const latest = financials.quarterlyStatements.map(({ date }) => date.slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort().at(-1);
+  const latest = period?.slice(0, 10) ?? financials.quarterlyStatements.map(({ date }) => date.slice(0, 10)).filter((date) => /^\d{4}-\d{2}-\d{2}$/.test(date)).sort().at(-1);
   if (!latest) return null;
   const yearEnd = fiscalYearEndMonth(financials.annualStatements);
   const label = halfYearLabel(latest, yearEnd);
@@ -190,7 +171,8 @@ export function stalePeriodNote(
 }
 
 const FILL_SOURCES: Record<StatementFill["source"], string> = { asx: "ASX key statistics", results: "the company's results announcements" };
-const FILL_FIELDS: Record<StatementFillField | ResultsFillField, string> = {
+/** The words a filled line is named by in a note or its source ("operating cash flow"). */
+export const FILL_FIELDS: Record<StatementFillField | ResultsFillField, string> = {
   totalRevenue: "revenue", netIncome: "net income", totalAssets: "total assets", totalLiabilities: "total liabilities",
   grossProfit: "gross profit", operatingIncome: "operating income", basicEps: "EPS", eps: "diluted EPS",
   operatingCashFlow: "operating cash flow", capitalExpenditure: "capex", freeCashFlow: "free cash flow",
@@ -202,9 +184,10 @@ type FilledRow = Pick<FinancialStatement, "date" | "filledFrom"> & { aggregation
 
 /** How a filled row is dated: ASX's read, its own results' first publication, or the later period's whose comparative it is. */
 export interface FillDate {
-  label: "read" | "published" | "comparative";
+  label: "read" | "published" | "catalogue" | "comparative" | "first observed";
   /** YYYY-MM-DD; null for a comparative whose later period's first announcement is not known. */
   date: string | null;
+  catalogueSource?: "issuer";
 }
 
 /** The same day a year on. */
@@ -231,7 +214,20 @@ export function fillDate(row: FilledRow, rows: readonly FilledRow[] = []): FillD
   if (fill.source === "asx") return { label: "read", date: fill.retrievedAt.slice(0, 10) };
   if (fill.fields.length === 0) return null;
   const periodEnd = (row.aggregation?.periodEnd ?? row.date).slice(0, 10);
-  const dates = fill.documents.map((document) => document.publishedAt.slice(0, 10)).sort();
+  const observed = fill.documents.filter((document) => document.firstObserved);
+  if (observed.length) {
+    return { label: "first observed", date: observed.map((document) => document.publishedAt.slice(0, 10)).sort().at(-1) ?? null };
+  }
+  const idx = fill.documents.some((document) => document.source === "idx");
+  // An IDX quarter can cite the YTD figure subtracted from its own report.
+  // Only the reports supplying the current lines can date the result.
+  const contributors = idx
+    ? Object.values(fill.lines).flatMap((line) => fill.documents[line.document] ?? [])
+    : fill.documents;
+  const docs = (contributors.length ? contributors : fill.documents)
+    .map((document) => ({ date: document.publishedAt.slice(0, 10), catalogue: document.dateBasis === "catalogue" }))
+    .sort((a, b) => a.date.localeCompare(b.date) || Number(a.catalogue) - Number(b.catalogue));
+  const dates = docs.map(({ date }) => date);
   // A quarter's announcement also gives the quarter before: the next period is the list's next row where it
   // has one before the same period a year on. A quarter derived from two years to date ends with the later
   // one, which its own announcement gives, however late it came out.
@@ -240,6 +236,9 @@ export function fillDate(row: FilledRow, rows: readonly FilledRow[] = []): FillD
     .filter((end) => /^\d{4}-\d{2}-\d{2}$/.test(end) && end > periodEnd && !areNearbyFinancialPeriodEnds(end, periodEnd))
     .sort()[0];
   const later = next && next < yearOn && !(fill.source === "results" && fill.derived) ? next : yearOn;
+  const currentDoc = docs.find(({ date }) => date >= periodEnd && date <= later)
+    ?? docs.find(({ date }) => date >= periodEnd);
+  if (currentDoc?.catalogue) return { label: "catalogue", date: currentDoc.date, ...(!idx ? { catalogueSource: "issuer" } : {}) };
   const own = dates.find((date) => date >= periodEnd && date <= later);
   if (own || row.aggregation || dates.length === 0 || !dates.every((date) => date > later)) {
     return { label: "published", date: own ?? dates.find((date) => date >= periodEnd) ?? dates[0] ?? null };
@@ -260,7 +259,9 @@ export function fillDate(row: FilledRow, rows: readonly FilledRow[] = []): FillD
 
 /** How a filled column's date reads: "announced 2026-08-20", "comparative in the 2026-08-20 announcement". */
 export function fillDateText(date: FillDate): string {
+  if (date.label === "first observed") return `first observed ${date.date}`;
   if (date.label === "read") return `read ${date.date}`;
+  if (date.label === "catalogue") return `${date.catalogueSource === "issuer" ? "Issuer" : "IDX"} catalogue date ${date.date}`;
   if (date.label === "published") return `announced ${date.date}`;
   return date.date ? `comparative in the ${date.date} announcement` : "comparative in a later announcement";
 }
@@ -268,7 +269,11 @@ export function fillDateText(date: FillDate): string {
 /** A table's filled periods with the lines it shows, newest first; a TTM row's end is that of the period it runs to. */
 function filledPeriods(statements: readonly FilledRow[], shown?: ReadonlySet<string>) {
   return statements.flatMap(({ date, filledFrom, aggregation }) => {
-    const source = filledFrom && FILL_SOURCES[filledFrom.source];
+    const source = filledFrom?.source === "results" && filledFrom.documents.some((document) => document.source === "idx")
+      ? "Indonesia Stock Exchange filings"
+      : filledFrom?.source === "results" && filledFrom.documents.some((document) => document.source === "ir" && document.dateBasis === "catalogue")
+        ? "issuer financial statements"
+        : filledFrom && FILL_SOURCES[filledFrom.source];
     const fields = [...new Set((filledFrom?.fields ?? [])
       .filter((field) => FILL_FIELDS[field] && (!shown || shown.has(field)))
       .map((field) => FILL_FIELDS[field]))];
@@ -320,7 +325,7 @@ export function filledPeriodsNote(
   // Each announcement dates its own periods: "TTM revenue; 2025-12-31 revenue (published 2026-03-25)", and
   // a comparative column the later period's: "2025-06-30 revenue (comparative in the 2026-08-20 announcement)".
   if (filled.every(({ stamp }) => stamp.label !== "read")) {
-    const stampText = ({ label, date }: FillDate) => (label === "published" ? `published ${date}` : fillDateText({ label, date }));
+    const stampText = (stamp: FillDate) => (stamp.label === "published" ? `published ${stamp.date}` : fillDateText(stamp));
     const stamps = [...new Set(filled.map(({ stamp }) => stampText(stamp)))];
     const lines = (text: string) => filled.filter(({ stamp }) => stampText(stamp) === text).map(({ period, fields }) => `${period} ${fields.join(", ")}`).join("; ");
     note = `From ${sources.join(" and ")}: ${stamps.map((text) => `${lines(text)} (${text})`).join("; ")}.`;
@@ -362,9 +367,8 @@ const WITHHELD_LINES: Record<string, string> = {
 };
 
 /**
- * "SG&A blank for 2026-06-30, 2025-12-31, 2025-06-30: source value below zero.": lines Gloom Cloud left blank
- * rather than serve an impossible figure (CATL's SG&A, read by the source as a difference of years to date it
- * counts otherwise). `shown` keeps the lines the table has a row for. Null when none is.
+ * "SG&A blank for 2026-06-30, 2025-12-31, 2025-06-30: source value below zero.": lines Gloom Cloud
+ * left blank rather than serve an impossible figure (CATL's SG&A, read by the source as a difference of years to date it counts otherwise).
  */
 function withheldLinesNote(statements: readonly Pick<FinancialStatement, "date">[], shown?: ReadonlySet<string>): string | null {
   const ends = new Map<string, string[]>();
@@ -399,10 +403,7 @@ function omittedLinesNote(statements: readonly FilledRow[], shown?: ReadonlySet<
   return `${lines} left blank: the company's results announcements count ${ends.size > 1 ? "them" : "it"} otherwise than the statements source.`;
 }
 
-/**
- * A merged row's fill, for the filled lines it still holds as the filled row
- * gave them; a line another source's row supplied is that source's.
- */
+/** A merged row's fill, for the filled lines it still holds as the filled row gave them. */
 function retainedFill(merged: FinancialStatement, rows: Array<FinancialStatement | undefined>): StatementFill | undefined {
   for (const row of rows) {
     const fill = row?.filledFrom;
@@ -416,9 +417,8 @@ function retainedFill(merged: FinancialStatement, rows: Array<FinancialStatement
 }
 
 /**
- * The months a row's flows cover where its list's usual is another: 6 for a
- * half Gloom Cloud filled into the quarterly list from a results announcement.
- * Undefined for a row of its list's usual length.
+ * The months a row's flows cover where its list's usual is another: 6 for a half Gloom Cloud filled
+ * into the quarterly list from a results announcement.
  */
 export function statementPeriodMonths(row: Pick<FinancialStatement, "filledFrom">): number | undefined {
   return row.filledFrom?.source === "results" ? row.filledFrom.periodMonths : undefined;
@@ -431,7 +431,7 @@ export function quarterRows<T extends Pick<FinancialStatement, "filledFrom">>(ro
 
 export const SEC_EPS_BASIS_NOTICE = "SEC EPS uses corroborated split-adjusted share bases. Unverified bases are unavailable.";
 
-const STATEMENT_METADATA_KEYS = new Set(["date", "dateSource", "accountingStandard", "providerDate", "dateEvidence", "currency", "availableAt", "fieldAvailability", "epsBasis", "fieldSources", "unavailableFields", "withdrawnObservations", "operatingResult", "operatingResultAggregation", "earningsResult", "unavailableEarnings", "filledFrom", "withheld"]);
+const STATEMENT_METADATA_KEYS = new Set(["date", "dateSource", "accountingStandard", "providerDate", "dateEvidence", "currency", "availableAt", "fieldAvailability", "epsBasis", "fieldSources", "unavailableFields", "withdrawnObservations", "operatingResult", "operatingResultAggregation", "earningsResult", "unavailableEarnings", "filledFrom", "withheld", "tradingBasis", "perShareDerived"]);
 const NEARBY_PERIOD_END_MS = 7 * 24 * 60 * 60 * 1_000;
 
 /** An explicit field map is authoritative: omitted fields have unknown availability. */
@@ -650,6 +650,9 @@ export function mergeFinancialStatementRows(
     const fill = retainedFill(merged, [row, fallback]);
     if (fill) merged.filledFrom = fill;
     else delete merged.filledFrom;
+    // A line is an estimate when the figure kept is the estimated one, never beside the other copy's reported figure.
+    carryPerShareEstimate(merged, (field) => [[row, fallback].find((source) => (
+      hasMetricValue(source, field) && Object.is(metricValue(source, field), metricValue(merged, field))))]);
     // A fallback row-level date cannot safely date a different primary value.
     // Retained fallback fields still carry their own per-field provenance.
     for (const key of keys) if (!hasMetricValue(merged, key)) delete fieldAvailability[key];

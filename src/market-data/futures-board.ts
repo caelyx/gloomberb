@@ -16,46 +16,24 @@ export interface FuturesContract {
   code: string;
   name: string;
   sector: FuturesSector;
-  /**
-   * Minimum price increment of the outright contract. It is the display
-   * precision: silver ticks at $0.005, so rendering it with two decimals
-   * collapses every tick. Rates contracts leave this unset because their
-   * 32nd-based ticks (down to 1/256) do not map to a readable decimal count.
-   */
+  /** Minimum price increment of the outright contract. */
   tick?: number;
   /** Exchange suffix of the root's listed contracts: CLZ26.NYM. */
   venue: "CME" | "CBT" | "NYM" | "CMX" | "NYB" | "CFE";
   /** Lists a contract for every calendar month. */
   everyMonth?: true;
   /**
-   * What a price counts when the server's contract terms are not at hand: a
-   * terms read that failed, or a root the server sends none for. Dutch TTF gas
-   * quotes in euros per MWh, which a bare "EUR" does not say, live cattle in US
-   * cents per pound, where the server's "USX" does not, and copper in USD / lb,
-   * not a bare USD. Worded as the server's terms word it (checked 2026-11-17),
-   * which win when they come.
+   * What a price counts when the server's contract terms are not at hand: a terms read that failed, or a
+   * root the server sends none for.
    */
   unit?: string;
-  /**
-   * No listed security answers to the code typed alone, so a bare TTF, ZN or 6E
-   * is this future wherever a symbol is typed. Codes a security also uses (NG
-   * is NovaGold, CL Colgate, ZM Zoom, GC several venues' listings) leave it
-   * unset: the security keeps the code and the future is its `=F` symbol.
-   * Checked with `gloom quote <code>` signed out on 2026-10-11: each of
-   * these was "Not a ticker", or for ZT and ZF a quote last updated in 2023 and
-   * 2021 that search no longer lists. The sector, index and energy rows were
-   * checked the same way on 2026-10-14: XAR is an ETF, XAU Goldmoney, SXI
-   * Standex, SXT Sensient, RX BioSyent, EMD a closed-end fund, SOX the PHLX
-   * index, and RS1, MES, MYM, M2K, MCL, MNG and HH are listed abroad.
-   */
+  /** No listed security answers to the code typed alone, so a bare TTF, ZN or 6E is this future wherever a symbol is typed. */
   bareCode?: true;
   /** Everyday names the board's own does not hold: oil is WTI crude, not heating or soybean oil. */
   aliases?: readonly string[];
   /**
-   * A generic's row (VX1, VX2): it shows its symbol where the others show
-   * their code, two rows of one root told apart, and its place on the curve
-   * names it ("VIX Futures front month") until its quote or terms name the
-   * month it prices.
+   * A generic's row (VX1, VX2): it shows its symbol where the others show their code, two rows of one
+   * root told apart, and its place on the curve names it ("VIX Futures front month") until its quote or terms name the month it prices.
    */
   generic?: { place: string };
 }
@@ -65,11 +43,13 @@ export function tickDecimals(tick: number): number {
   return tick.toFixed(10).replace(/0+$/, "").split(".")[1]?.length ?? 0;
 }
 
-/**
- * Front-month continuous contracts, every one confirmed to resolve through the
- * market backend. `DX=F` is unavailable, and the dollar
- * index is already on the world indices board as `DX-Y.NYB`.
- */
+const TREASURY_TICKS: Readonly<Record<string, number>> = { ZT: 1 / 256, ZF: 1 / 128, ZN: 1 / 64, ZB: 1 / 32, UB: 1 / 32 };
+
+export function treasuryFuturesTick(root: string): number | undefined {
+  return TREASURY_TICKS[root];
+}
+
+/** Front-month continuous contracts, every one confirmed to resolve through the market backend. */
 export const FUTURES_CONTRACTS: FuturesContract[] = [
   { symbol: "ES=F", code: "ES", name: "E-Mini S&P 500", sector: "equity-index", venue: "CME", tick: 0.25 },
   { symbol: "NQ=F", code: "NQ", name: "E-Mini Nasdaq 100", sector: "equity-index", venue: "CME", tick: 0.25, bareCode: true },
@@ -107,11 +87,11 @@ export const FUTURES_CONTRACTS: FuturesContract[] = [
   { symbol: "XAR=F", code: "XAR", name: "S&P Real Estate", sector: "equity-sectors", venue: "CME", tick: 0.05 },
   { symbol: "RX=F", code: "RX", name: "Dow Jones U.S. Real Estate", sector: "equity-sectors", venue: "CBT", tick: 0.1 },
 
-  { symbol: "ZT=F", code: "ZT", name: "2-Year T-Note", sector: "rates", venue: "CBT", bareCode: true },
-  { symbol: "ZF=F", code: "ZF", name: "5-Year T-Note", sector: "rates", venue: "CBT", bareCode: true },
-  { symbol: "ZN=F", code: "ZN", name: "10-Year T-Note", sector: "rates", venue: "CBT", bareCode: true },
-  { symbol: "ZB=F", code: "ZB", name: "30-Year T-Bond", sector: "rates", venue: "CBT", bareCode: true },
-  { symbol: "UB=F", code: "UB", name: "Ultra T-Bond", sector: "rates", venue: "CBT", bareCode: true },
+  { symbol: "ZT=F", code: "ZT", name: "2-Year T-Note", sector: "rates", venue: "CBT", unit: "% of par", bareCode: true },
+  { symbol: "ZF=F", code: "ZF", name: "5-Year T-Note", sector: "rates", venue: "CBT", unit: "% of par", bareCode: true },
+  { symbol: "ZN=F", code: "ZN", name: "10-Year T-Note", sector: "rates", venue: "CBT", unit: "% of par", bareCode: true },
+  { symbol: "ZB=F", code: "ZB", name: "30-Year T-Bond", sector: "rates", venue: "CBT", unit: "% of par", bareCode: true },
+  { symbol: "UB=F", code: "UB", name: "Ultra T-Bond", sector: "rates", venue: "CBT", unit: "% of par", bareCode: true },
 
   { symbol: "CL=F", code: "CL", name: "WTI Crude Oil", sector: "energy", venue: "NYM", everyMonth: true, tick: 0.01, unit: "USD / barrel", aliases: ["oil"] },
   // NYMEX's Brent, cash-settled to the ICE Brent futures settlement; ICE's own contract (B) is not carried.
@@ -168,13 +148,8 @@ export const FUTURES_CONTRACTS: FuturesContract[] = [
 ];
 
 /**
- * The board's Volatility group: Cboe's VIX futures, the first two months, as
- * their generics VX1 and VX2, which Gloom Cloud quotes at Cboe's daily
- * settlement, the prices `CTM VX` draws. Kept out of FUTURES_CONTRACTS: VX has
- * no continuous `=F` symbol and lists its contracts as VX/X6, which the
- * catalogue's code and listed-contract lookups do not read. A settlement
- * carries four decimals (23.6945), so the display tick does too; the contract
- * trades in 0.05.
+ * The board's Volatility group: Cboe's VIX futures, the first two months, as their generics VX1 and
+ * VX2, which Gloom Cloud quotes at Cboe's daily settlement, the prices `CTM VX` draws.
  */
 const VOLATILITY_FUTURES: readonly FuturesContract[] = [
   { symbol: "VX1", code: "VX", name: "VIX Futures", sector: "volatility", venue: "CFE", tick: 0.0001, generic: { place: "front month" } },
@@ -214,10 +189,8 @@ export const FUTURES_SECTOR_ORDER: FuturesSector[] = [
 ];
 
 /**
- * The board's groups a reader names by a word: its sectors in any of their
- * forms, and the two the Agriculture sector holds that traders name apart,
- * the softs (grown, not mined, and traded in New York) and the grains with
- * their soybean products.
+ * The board's groups a reader names by a word: its sectors in any of their forms, and the two the
+ * Agriculture sector holds that traders name apart, the softs (grown, not mined, and traded in New York) and the grains with their soybean products.
  */
 const FUTURES_GROUP_WORDS: ReadonlyArray<{ words: readonly string[]; label: string; matches: (contract: FuturesContract) => boolean }> = [
   { words: ["softs", "soft", "soft commodities"], label: "softs", matches: (contract) => ["KC", "SB", "CC", "CT", "OJ"].includes(contract.code) },
@@ -234,11 +207,7 @@ const FUTURES_GROUP_WORDS: ReadonlyArray<{ words: readonly string[]; label: stri
   { words: ["volatility", "vol", "vix futures"], label: "volatility", matches: (contract) => contract.sector === "volatility" },
 ];
 
-/**
- * The rows a group word stands for (`FUT softs`, `FUT agriculture`), or null
- * for any other search. A sector's word lists that sector alone: "energy"
- * is the energy futures, not the S&P Energy sector future beside them.
- */
+/** The rows a group word stands for (`FUT softs`, `FUT agriculture`), or null for any other search. */
 export function futuresGroupFilter(query: string): ((contract: FuturesContract) => boolean) | null {
   const typed = query.trim().toLowerCase().replace(/\s+/g, " ");
   return FUTURES_GROUP_WORDS.find((group) => group.words.includes(typed))?.matches ?? null;
@@ -262,38 +231,35 @@ const BY_SYMBOL: ReadonlyMap<string, FuturesContract> = new Map(FUTURES_CONTRACT
 
 const typed = (value: unknown) => typeof value === "string" ? value.trim().toUpperCase() : "";
 
-/**
- * CME's crypto futures, which have a curve (CTM) but no board row, so their
- * name and tick live here. Outright ticks: BTC $5, ETH $0.50, SOL $0.05, XRP
- * $0.0005 (each $25 a contract). Their contracts are listed as ETHX26.CME.
- */
+/** CME's crypto futures, which have a curve (CTM) but no board row, so their name and tick live here. */
 export const CME_CRYPTO_FUTURES: readonly { code: string; name: string; tick: number }[] = [
   { code: "BTC", name: "Bitcoin", tick: 5 }, { code: "ETH", name: "Ether", tick: 0.5 },
   { code: "SOL", name: "Solana", tick: 0.05 }, { code: "XRP", name: "XRP", tick: 0.0005 },
 ];
 
 /**
- * CME's micro crypto futures (Micro Bitcoin, Micro Ether, Micro SOL, Micro
- * XRP): listed as MBTX26.CME, with no curve or board row, so only their codes
- * live here.
+ * CME's micro crypto futures (Micro Bitcoin, Micro Ether, Micro SOL, Micro XRP): listed as MBTX26.CME,
+ * with no curve or board row, so only their codes live here.
  */
 const CME_MICRO_CRYPTO_ROOTS: ReadonlySet<string> = new Set(["MBT", "MET", "MSL", "MXP"]);
 
 /** A root, a month letter and a two-digit year: CLZ26, ETHX26, 6EH27. */
 const LISTED_CONTRACT_CODE = /^([A-Z0-9]{1,4})([FGHJKMNQUVXZ])(\d{2})$/;
 
+/** The venue a root's contracts list on (CME, NYM): the board's, or CME for its crypto roots, micros included. Null for another root. */
+export function futuresRootVenue(root: string): string | null {
+  return BY_CODE.get(root)?.venue
+    ?? (CME_CRYPTO_FUTURES.some((row) => row.code === root) || CME_MICRO_CRYPTO_ROOTS.has(root) ? "CME" : null);
+}
+
 /**
- * A listed contract's code as CTM prints it (ETHX26, CLZ26), as the symbol
- * its quote has (ETHX26.CME, CLZ26.NYM): the code with its root's venue.
- * Null for any other text, and for a root neither the board nor CME crypto,
- * micros included, has.
+ * A listed contract's code as CTM prints it (ETHX26, CLZ26), as the symbol its quote has (ETHX26.CME,
+ * CLZ26.NYM): the code with its root's venue.
  */
 export function listedFuturesSymbol(code: unknown): string | null {
   const match = LISTED_CONTRACT_CODE.exec(typed(code));
   if (!match) return null;
-  const root = match[1]!;
-  const venue = BY_CODE.get(root)?.venue
-    ?? (CME_CRYPTO_FUTURES.some((row) => row.code === root) || CME_MICRO_CRYPTO_ROOTS.has(root) ? "CME" : null);
+  const venue = futuresRootVenue(match[1]!);
   return venue ? `${match[0]}.${venue}` : null;
 }
 

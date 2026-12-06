@@ -29,11 +29,12 @@ import {
 } from "../../layout/pane-manager";
 import { PluginSlot } from "../../react/plugins/plugin-slot";
 import type { ContextMenuItem } from "../../types/context-menu";
-import { displayWidth } from "../../utils/format";
+import { clipToDisplayWidth, displayWidth } from "../../utils/format";
 import { Button } from "../ui/button";
 import { confirmDialog } from "../ui/confirm-dialog";
 import { Tabs } from "../ui/tabs";
 import { useTransientLayout } from "./transient-layout";
+import { useFullViews } from "../../full-views/use-full-views";
 import { linkedLayoutMarker, linkedLayoutStatus, linkedLayoutUpdates } from "../../layout-marketplace/linked";
 import { teamAccentHex } from "../../team/model";
 import { teamStore } from "../../team/store";
@@ -42,6 +43,7 @@ import { requestFeedbackDialog } from "../feedback-dialog";
 import { openFormModal } from "../form-modal";
 import { getDesktopWindows, layoutMoveTargets } from "../../state/desktop-windows";
 import { fireAndForget } from "../../utils/fire-and-forget";
+import { logFailure } from "../../utils/log-failure";
 import { recordFunctionOpen } from "../../telemetry/usage-counts";
 import {
   NARROW_STATUS_BAR_COLUMNS,
@@ -57,11 +59,7 @@ type StatusBarEvent = { stopPropagation?: () => void; preventDefault?: () => voi
 type HoveredControl = string | null;
 type SetHoveredControl = (updater: (current: HoveredControl) => HoveredControl) => void;
 
-/**
- * The note while the data service gives no answer at all, and its short form
- * for a narrow terminal. Every pane's own failure says why; this says once,
- * for the whole app, that it is the connection, and goes when it answers.
- */
+/** The note while the data service gives no answer at all, and its short form for a narrow terminal. */
 const CONNECTION_NOTE = "Can't reach the data service";
 const CONNECTION_NOTE_SHORT = "Offline";
 
@@ -92,20 +90,15 @@ type StatusBarViewProps = {
   showTidyWindows: boolean;
 };
 
-/**
- * A chord as short as a tab label allows: `^2`, `^⇧F`, and on a Mac `⌘2` or
- * `⇧⌘F`. A digit chord names the one digit given.
- */
+/** A chord as short as a tab label allows: `^2`, `^⇧F`, and on a Mac `⌘2` or `⇧⌘F`. */
 function compactChordLabel(chord: KeyChord, mode: ShortcutDisplayMode, digit?: number): string {
   const named = chord.key === "digit" && digit !== undefined ? { ...chord, key: String(digit) } : chord;
   return formatChordForHost(named, mode, undefined, { compact: true });
 }
 
-/** A name cut to `width` keeps its start and ends in an ellipsis: `FX Desk - …`. */
+/** A name cut to `width` cells keeps its start and ends in an ellipsis: `FX Desk - …`; a wide character counts two. */
 function truncate(text: string, width: number): string {
-  if (width <= 0) return "";
-  if (text.length <= width) return text;
-  return `${text.slice(0, width - 1).trimEnd()}…`;
+  return clipToDisplayWidth(text, width);
 }
 
 /** The longest a layout tab's name runs, and the shortest a narrow bar cuts every name to before its tabs scroll. */
@@ -124,6 +117,11 @@ const openNewLayout = (event?: StatusBarEvent) => {
 
 const TERMINAL_NEW_LAYOUT_LABEL = " + ";
 
+/** A full view's tab among the layouts', whose values are their indexes. */
+const FULL_VIEW_TAB_PREFIX = "view:";
+const fullViewTabValue = (id: string) => `${FULL_VIEW_TAB_PREFIX}${id}`;
+const fullViewIdFromTabValue = (value: string) => (value.startsWith(FULL_VIEW_TAB_PREFIX) ? value.slice(FULL_VIEW_TAB_PREFIX.length) : null);
+
 export function StatusBar() {
   const { nativePaneChrome, nativeContextMenu } = useUiCapabilities();
   const { showContextMenu } = useContextMenu();
@@ -132,10 +130,13 @@ export function StatusBar() {
   const dispatch = useAppDispatch();
   const { width: termWidth } = useViewport();
   const layouts = useAppSelector((state) => state.config.layouts);
+  const pluginConfig = useAppSelector((state) => state.config.pluginConfig);
   const activeLayoutIdx = useAppSelector((state) => state.config.activeLayoutIndex);
   const statusBarVisible = useAppChromeShown().statusBar;
   const layout = useAppSelector((state) => state.config.layout);
   const { transientLayout } = useTransientLayout();
+  // Full views (Ask) have their tabs before the layouts'.
+  const { views: fullViews, active: activeFullView } = useFullViews();
   const [hoveredControl, setHoveredControl] = useState<string | null>(null);
   const keybindings = useKeybindings();
   const shortcutMode = getShortcutDisplayMode(useUiHost().kind);
@@ -143,18 +144,20 @@ export function StatusBar() {
     const chord = advertisedChord(keybindings, actionId, shortcutMode);
     return chord ? compactChordLabel(chord, shortcutMode) : "";
   };
-  // Tabs name the digit that switches to them, as bound on this host. Past
-  // nine there is no digit, and a rebinding off the digits has none either.
-  // A terminal that cannot send Control with a digit names Alt+1 instead.
+  // Tabs name the digit that switches to them, as bound on this host.
   const legacyTerminal = useTerminalReportsControlKeys() === false;
   const switchChord = advertisedChord(keybindings, "switch-layout", shortcutMode, { legacyTerminal });
-  const tabKey = (index: number): string => (
-    switchChord?.key === "digit" && index < 9 ? `${compactChordLabel(switchChord, shortcutMode, index + 1)} ` : ""
-  );
+  const tabKey = (index: number): string => {
+    if (index >= 9) return "";
+    const direct = advertisedChord(keybindings, `switch-layout-${index + 1}`, shortcutMode, { legacyTerminal });
+    if (direct) return `${compactChordLabel(direct, shortcutMode)} `;
+    return switchChord?.key === "digit" ? `${compactChordLabel(switchChord, shortcutMode, index + 1)} ` : "";
+  };
 
-  const hasMultipleLayouts = layouts.length > 1 || !!transientLayout;
-  const showTidyWindows = useMemo(() => shouldShowTidyWindows(layout), [layout])
+  const hasMultipleLayouts = layouts.length > 1 || !!transientLayout || fullViews.length > 0;
+  const tidyWindowsWanted = useMemo(() => shouldShowTidyWindows(layout), [layout])
     && !transientLayout?.active
+    && !activeFullView
     && !!registry;
   const remoteRevisions = useSyncExternalStore(
     (onChange) => linkedLayoutUpdates.subscribe(onChange),
@@ -173,7 +176,7 @@ export function StatusBar() {
   // Linked tabs show `*` when edited locally and `↓` when the team is ahead: read once a render, whatever the
   // passes below try.
   const layoutMarkers = layouts.map((layout) => (layout.origin && registry
-    ? linkedLayoutMarker(linkedLayoutStatus(layout, registry.panes, remoteRevisions.get(layout.origin.layoutId)))
+    ? linkedLayoutMarker(linkedLayoutStatus(layout, registry.panes, remoteRevisions.get(layout.origin.layoutId), { pluginConfig }))
     : ""));
   const layoutTab = (index: number, nameWidth: number, activeCut?: ActiveTabCut) => {
     const layout = layouts[index]!;
@@ -207,21 +210,30 @@ export function StatusBar() {
         ...(group.collapsed ? [] : group.indexes.map((index) => layoutTab(index, nameWidth, activeCut))),
       ];
     });
-  const tidyWindowsKey = actionKey("tidy-windows");
-  const controlsWidth = (TERMINAL_NEW_LAYOUT_LABEL.length + 1)
-    + (showTidyWindows ? terminalTidyWindowsLabel(tidyWindowsKey).length + 1 : 0);
+  const boundTidyWindowsKey = actionKey("tidy-windows");
   const feedbackWidth = displayWidth(t("Feedback")) + 1;
+  // A narrow terminal (45 columns) keeps the widgets' room (the account's Log in, the delay clock) and the tab in
+  // front, its name to a length that still reads: Tidy Windows drops its key first, then leaves the bar, still on
+  // its key and in the command bar, rather than crush either.
+  const activeName = layouts[activeLayoutIdx]?.name ?? "";
+  // Counted in cells, as the tabs are: a name in wide characters (`日本株`) takes two a character.
+  const activeTabFloor = hasMultipleLayouts ? Math.min(displayWidth(activeName), LAYOUT_NAME_MIN) + 2 : 0;
+  const tidyRoom = termWidth - 1 - (displayWidth(TERMINAL_NEW_LAYOUT_LABEL) + 1) - feedbackWidth - STATUS_WIDGET_COLUMNS - activeTabFloor;
+  const tidyWindowsKey = nativePaneChrome || displayWidth(terminalTidyWindowsLabel(boundTidyWindowsKey)) + 1 <= tidyRoom ? boundTidyWindowsKey : "";
+  const showTidyWindows = tidyWindowsWanted && (nativePaneChrome || displayWidth(terminalTidyWindowsLabel(tidyWindowsKey)) + 1 <= tidyRoom);
+  const controlsWidth = (displayWidth(TERMINAL_NEW_LAYOUT_LABEL) + 1)
+    + (showTidyWindows ? displayWidth(terminalTidyWindowsLabel(tidyWindowsKey)) + 1 : 0);
   // In the terminal the tabs get what the row has left once New Layout, Tidy
   // Windows, Feedback and the widgets' columns are counted, and scroll past
   // that, so a long list of layouts never pushes those controls off screen.
   const tabsRoom = Math.max(0, termWidth - 1 - controlsWidth - feedbackWidth - STATUS_WIDGET_COLUMNS);
-  const tabsWidthOf = (tabs: readonly { label: string }[]) => tabs.reduce((sum, tab) => sum + tab.label.length + 2, 0);
+  const tabsWidthOf = (tabs: readonly { label: string }[]) => tabs.reduce((sum, tab) => sum + displayWidth(tab.label) + 2, 0);
   // On a narrow terminal the names are cut to fit the strip, each keeping
   // its start, down to a length that still reads; a strip that holds them at
   // none of those scrolls with the names whole, as every strip on a wider
-  // terminal does. Only the one in front is cut to the strip's width: its
-  // name to a few letters, then without its key. A scrolled strip showed the
-  // end of a name (`CIO` of `FX Desk - CIO`).
+  // terminal does. Only the one in front is cut to the strip's width: without
+  // its key first, a hint the name outranks, then its name to a few letters.
+  // A scrolled strip showed the end of a name (`CIO` of `FX Desk - CIO`).
   const overflowsAt = (width: number) => !nativePaneChrome && tabsWidthOf(savedLayoutTabsAt(width)) > tabsRoom;
   let nameWidth = LAYOUT_NAME_MAX;
   if (termWidth < NARROW_STATUS_BAR_COLUMNS) {
@@ -230,35 +242,57 @@ export function StatusBar() {
   }
   const activeCut: ActiveTabCut = { nameWidth, key: true };
   const activeTooWide = () => !nativePaneChrome && !!layouts[activeLayoutIdx]
-    && layoutTab(activeLayoutIdx, nameWidth, activeCut).label.length + 2 > tabsRoom;
-  while (activeTooWide() && activeCut.nameWidth > 3) activeCut.nameWidth -= 1;
-  if (activeTooWide()) Object.assign(activeCut, { key: false, nameWidth });
+    && displayWidth(layoutTab(activeLayoutIdx, nameWidth, activeCut).label) + 2 > tabsRoom;
+  if (activeTooWide()) activeCut.key = false;
   while (activeTooWide() && activeCut.nameWidth > 1) activeCut.nameWidth -= 1;
   const savedLayoutTabs = savedLayoutTabsAt(nameWidth, activeCut);
   const transientKey = transientLayout?.shortcutActionId ? actionKey(transientLayout.shortcutActionId) : "";
-  const layoutTabs = transientLayout
-    ? [
-      ...savedLayoutTabs,
-      {
+  // The key opens the first full view, so only its tab names it. A view with
+  // something new in it is marked until it is opened.
+  const fullViewKey = actionKey("full-view");
+  const fullViewTabs = fullViews.map((view, index) => {
+    const key = index === 0 && fullViewKey ? `${fullViewKey} ` : "";
+    const marker = view !== activeFullView && view.needsAttention?.() ? " \u2022" : "";
+    return {
+      label: `${key}${view.label}${marker}`,
+      ...(key ? { keyPrefix: key } : {}),
+      value: fullViewTabValue(view.id),
+      reorderable: false,
+    };
+  });
+  const layoutTabs = [
+    ...fullViewTabs,
+    ...savedLayoutTabs,
+    ...(transientLayout
+      ? [{
         label: [transientKey, transientLayout.label].filter(Boolean).join(" "),
         ...(transientKey ? { keyPrefix: `${transientKey} ` } : {}),
         value: transientLayout.id,
         reorderable: false,
-      },
-    ]
-    : savedLayoutTabs;
+      }]
+      : []),
+  ];
   const layoutTabsWidth = tabsWidthOf(layoutTabs);
-  const activeLayoutValue = transientLayout?.active ? transientLayout.id : String(activeLayoutIdx);
+  const activeLayoutValue = activeFullView
+    ? fullViewTabValue(activeFullView.id)
+    : transientLayout?.active ? transientLayout.id : String(activeLayoutIdx);
   const handleLayoutSelect = (value: string) => {
     const groupId = groupIdFromMarkerValue(value);
     if (groupId) {
       teamStore.toggleGroup(groupId);
       return;
     }
+    const fullViewId = fullViewIdFromTabValue(value);
+    if (fullViewId) {
+      dispatch({ type: "OPEN_FULL_VIEW", id: fullViewId });
+      return;
+    }
     if (value === transientLayout?.id) {
-      if (transientLayout.active) {
+      // The pane in focus is a layout's: it takes the window back from a full view.
+      if (activeFullView) dispatch({ type: "CLOSE_FULL_VIEW" });
+      if (transientLayout.active && !activeFullView) {
         transientLayout.onExit?.();
-      } else {
+      } else if (!transientLayout.active) {
         transientLayout.onActivate?.();
       }
       return;
@@ -268,6 +302,7 @@ export function StatusBar() {
     if (transientLayout?.active) {
       transientLayout.onDeactivate?.();
     }
+    // A full view gives the window back to the layout chosen, the one behind it included.
     dispatch({ type: "SWITCH_LAYOUT", index });
   };
   const handleLayoutReorder = (fromValue: string, toValue: string) => {
@@ -421,11 +456,28 @@ export function StatusBar() {
   }, [activeLayoutIdx, layoutContextMenuItems, layouts, showContextMenu]);
   const handleLayoutTabContextMenu = useCallback((value: string, event: any) => {
     if (value === transientLayout?.id) return;
+    const fullViewId = fullViewIdFromTabValue(value);
+    if (fullViewId) {
+      // A full view's tab is not a layout's: its menu only takes the tab away.
+      event?.stopPropagation?.();
+      const view = fullViews.find((entry) => entry.id === fullViewId);
+      if (!view?.hide) {
+        event?.preventDefault?.();
+        return;
+      }
+      if (event?.type !== "contextmenu" && event?.button === 2 && nativeContextMenu === true) return;
+      showContextMenu({ kind: "app" }, [{
+        id: `full-view:hide:${view.id}`,
+        label: tf("Hide {name} Tab", { name: view.label }),
+        onSelect: () => view.hide?.(),
+      }], event).catch(logFailure("status-bar", "Open a full view tab's menu failed"));
+      return;
+    }
     const index = Number(value);
     if (!Number.isInteger(index) || index < 0 || index >= layouts.length) return;
     if (event?.type !== "contextmenu" && event?.button === 2 && nativeContextMenu === true) return;
     void openLayoutContextMenu(index, event);
-  }, [layouts.length, nativeContextMenu, openLayoutContextMenu, transientLayout?.id]);
+  }, [fullViews, layouts.length, nativeContextMenu, openLayoutContextMenu, showContextMenu, transientLayout?.id]);
   const layoutTabItems = layoutTabs.map((tab) => ({
     ...tab,
     onContextMenu: handleLayoutTabContextMenu,
@@ -475,19 +527,16 @@ export function StatusBar() {
     tidyWindowsKey,
   };
 
-  if (nativePaneChrome) {
-    return <NativeStatusBar {...viewProps} />;
-  }
-
-  return <TerminalStatusBar {...viewProps} />;
+  return <StatusBarView {...viewProps} nativePaneChrome={!!nativePaneChrome} />;
 }
 
-function NativeStatusBar({
+function StatusBarView({
   activeLayoutIdx,
   openLayoutContextMenu,
   showTidyWindows,
+  nativePaneChrome,
   ...props
-}: StatusBarViewProps) {
+}: StatusBarViewProps & { nativePaneChrome: boolean }) {
   const colors = useThemeColors();
   return (
     <Box
@@ -500,48 +549,25 @@ function NativeStatusBar({
         void openLayoutContextMenu(activeLayoutIdx, event);
       }}
       // The hairline above it and the type are styles.css's, as the pane footer's are.
-      style={{ paddingInline: "var(--gloom-inset)" }}
+      style={nativePaneChrome ? { paddingInline: "var(--gloom-inset)" } : undefined}
     >
-      <StatusBarLayoutControl nativePaneChrome {...props} />
-      <NativeNewLayout />
-      {showTidyWindows && <NativeTidyWindows {...props} />}
+      <StatusBarLayoutControl nativePaneChrome={nativePaneChrome} {...props} />
+      {nativePaneChrome ? <NativeNewLayout /> : <TerminalNewLayout {...props} />}
+      {showTidyWindows && (nativePaneChrome ? <NativeTidyWindows {...props} /> : <TerminalTidyWindows {...props} />)}
       <Box flexGrow={1} minWidth={0} />
-      <StatusBarConnectionNote nativePaneChrome {...props} />
-      {/* Widgets keep their width; the layout tabs give way instead. */}
-      <Box flexShrink={0} flexDirection="row" alignItems="center" data-gloom-role="status-widgets">
-        <PluginSlot name="status:widget" />
-      </Box>
-      <StatusBarFeedback nativePaneChrome {...props} />
-    </Box>
-  );
-}
-
-function TerminalStatusBar({
-  activeLayoutIdx,
-  openLayoutContextMenu,
-  showTidyWindows,
-  ...props
-}: StatusBarViewProps) {
-  const colors = useThemeColors();
-  return (
-    <Box
-      flexDirection="row"
-      height={1}
-      alignItems="center"
-      backgroundColor={colors.panel}
-      data-gloom-role="status-bar"
-      onContextMenu={(event: any) => {
-        void openLayoutContextMenu(activeLayoutIdx, event);
-      }}
-    >
-      <StatusBarLayoutControl nativePaneChrome={false} {...props} />
-      <TerminalNewLayout {...props} />
-      {showTidyWindows && <TerminalTidyWindows {...props} />}
-      <Box flexGrow={1} minWidth={0} />
-      <StatusBarConnectionNote nativePaneChrome={false} {...props} />
-      <StarPromptStatusLine />
-      <PluginSlot name="status:widget" />
-      <StatusBarFeedback nativePaneChrome={false} {...props} />
+      <StatusBarConnectionNote nativePaneChrome={nativePaneChrome} {...props} />
+      {nativePaneChrome ? (
+        /* Widgets keep their width; the layout tabs give way instead. */
+        <Box flexShrink={0} flexDirection="row" alignItems="center" data-gloom-role="status-widgets">
+          <PluginSlot name="status:widget" />
+        </Box>
+      ) : (
+        <>
+          <StarPromptStatusLine />
+          <PluginSlot name="status:widget" />
+        </>
+      )}
+      <StatusBarFeedback nativePaneChrome={nativePaneChrome} {...props} />
     </Box>
   );
 }

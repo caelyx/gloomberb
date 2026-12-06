@@ -1,4 +1,6 @@
 import { logFailure } from "../../utils/log-failure";
+import { cloudDisplayScope } from "../../api-client/plan-access";
+import { GLOOMBERB_CLOUD_PROVIDER_ID } from "../gloomberb-cloud/normalizers";
 import { exchangeRateMetadata, isUsableCachedExchangeRate } from "../../utils/exchange-rate-snapshot";
 import { CachedQuery, type CachedValue } from "../../data/cached-query";
 import type { CachedAssetArgs, CachedAssetMethod, CachedAssetValue, DataProvider, MarketDataRequestContext, SecFilingItem } from "../../types/data-provider";
@@ -32,13 +34,14 @@ interface Route {
   brokerRequest?: { ticker: string; exchange?: string; expiration?: number; context?: MarketDataRequestContext };
 }
 
-/**
- * Queries nothing listens to or loads that stay in memory. Each holds its last
- * value, and one exists per ticker, chain and filing ever asked for, so an
- * unbounded map kept everything a session browsed. A dropped query reads its
- * value back from the persisted cache when asked again.
- */
+/** Queries nothing listens to or loads that stay in memory. */
 const IDLE_QUERY_LIMIT = 64;
+
+/**
+ * Datasets with no observation time of their own, dated by when they were read: a copy served again is
+ * stamped with that time, and a command that shows it says it was retrieved then (data/saved-copies.ts).
+ */
+const DATED_BY_RETRIEVAL: ReadonlySet<ProviderRouterCachePolicyKey> = new Set(["holders", "analystResearch", "corporateActions", "secFilings"]);
 
 /** One query owns both persisted source selection and live refreshes for a resource. */
 export class ProviderRouterCachedRoutes {
@@ -54,7 +57,13 @@ export class ProviderRouterCachedRoutes {
     const brokers = route.brokerRequest
       ? this.deps.getBrokerCandidatesForContext(route.brokerRequest.context, false)
       : [];
-    const sourceKeys = [...brokers.map(this.deps.brokerSourceKey), ...providers.map(this.deps.providerSourceKey)];
+    const scoped = method === "getHolders" || method === "getAnalystResearch"
+      || method === "getCorporateActions" || method === "getOptionsChain";
+    const scope = scoped && providers.some((provider) => provider.id === GLOOMBERB_CLOUD_PROVIDER_ID) ? cloudDisplayScope() : undefined;
+    const providerKey = (provider: DataProvider) => provider.id === GLOOMBERB_CLOUD_PROVIDER_ID && scope !== undefined
+      ? scope === null ? null : `${this.deps.providerSourceKey(provider)}:${scope}` : this.deps.providerSourceKey(provider);
+    const scopeChanged = (provider: DataProvider) => scope !== undefined && provider.id === GLOOMBERB_CLOUD_PROVIDER_ID && cloudDisplayScope() !== scope;
+    const sourceKeys = [...brokers.map(this.deps.brokerSourceKey), ...providers.map(providerKey).filter((key) => key !== null)];
     // Source order and broker instance are part of query identity: disabling a source
     // or changing accounts must never reuse the previous route's memory result.
     const objectId = (value: object) => {
@@ -76,23 +85,27 @@ export class ProviderRouterCachedRoutes {
       const records = listCachedResources<unknown>(this.deps.resources, route.kind, route.entityKey, route.variants, sourceKeys, allowExpired)
         .filter((record) => (route.rank?.(record.value, record.fetchedAt) ?? 0) >= 0)
         .map((record) => ({ ...record, value: route.decode ? route.decode(record.value) : record.value, metadata: route.metadata?.(record.value, record.fetchedAt) }));
-      const record = (route.acceptCached ? records.find((entry) => route.acceptCached!(entry.value)) : null) ?? records[0];
+      const preferred = records[0];
+      const accept = route.acceptCached;
+      const record = (accept ? records.find((entry) => entry.expired === preferred?.expired && accept(entry.value)) : null) ?? preferred;
       if (!record) return null;
       return {
         value: record.value,
         fetchedAt: record.fetchedAt, staleAt: record.staleAt, expiresAt: record.expiresAt,
-        source: record.sourceKey.replace(/^provider:/, ""),
+        source: scope && record.sourceKey === `provider:${GLOOMBERB_CLOUD_PROVIDER_ID}:${scope}`
+          ? GLOOMBERB_CLOUD_PROVIDER_ID : record.sourceKey.replace(/^provider:/, ""),
         ...record.metadata,
       };
     };
-    const store = (value: unknown, sourceKey: string, policy: ReturnType<ProviderRouterCoreDeps["resolveProviderPolicy"]>): CachedValue<unknown> => {
-      this.deps.cacheResource(route.kind, route.entityKey, route.variants[0] ?? "", sourceKey, route.encode ? route.encode(value) : value, policy);
+    const store = (value: unknown, sourceKey: string | null, policy: ReturnType<ProviderRouterCoreDeps["resolveProviderPolicy"]>, source = sourceKey?.replace(/^provider:/, "") ?? ""): CachedValue<unknown> => {
+      if (sourceKey !== null) this.deps.cacheResource(route.kind, route.entityKey, route.variants[0] ?? "", sourceKey, route.encode ? route.encode(value) : value, policy);
       const fetchedAt = Date.now();
       return { value: route.decode ? route.decode(value) : value, fetchedAt, staleAt: fetchedAt + policy.staleMs,
-        expiresAt: fetchedAt + policy.expireMs, source: sourceKey.replace(/^provider:/, ""), ...route.metadata?.(value, fetchedAt) };
+        expiresAt: fetchedAt + policy.expireMs, source, ...route.metadata?.(value, fetchedAt) };
     };
     const query = new CachedQuery({
       read,
+      datedByRetrieval: DATED_BY_RETRIEVAL.has(route.policy),
       acceptResult: method === "getExchangeRate" ? (result) => isUsableCachedExchangeRate(
         result.value as number, String(args[0]).trim().toUpperCase(), result,
       ) : undefined,
@@ -120,12 +133,14 @@ export class ProviderRouterCachedRoutes {
         const misses: ProviderMissNote = {};
         for (const provider of providers) {
           try {
+            if (scopeChanged(provider)) continue;
             const request = route.request(provider, force);
             if (!request) continue;
             const value = await request;
+            if (scopeChanged(provider)) continue;
             const rank = route.rank?.(value) ?? 2;
             if (rank < 0) continue;
-            const result = store(value, this.deps.providerSourceKey(provider), this.deps.resolveProviderPolicy(route.policy, provider));
+            const result = store(value, providerKey(provider), this.deps.resolveProviderPolicy(route.policy, provider), provider.id);
             if (rank === 2) return result;
             if (rank > bestRank) { best = result; bestRank = rank; }
           } catch (error) {
@@ -249,6 +264,21 @@ export class ProviderRouterCachedRoutes {
           // A non-US listing never reads the bare symbol's filings: SAN in Paris is Sanofi, SAN at the SEC is Santander.
           variants: nonUsSecListingVenue(symbol, listingExchange) ? [exact] : [...new Set([exact, buildVariantKey([["count", count]]), ""])],
           request: (provider, force) => provider.getSecFilings?.(symbol, count, listingExchange, force ? { ...requestContext, cacheMode: "refresh" } : requestContext),
+          throwLastError: true, error: `No SEC filings provider available for ${symbol}`,
+        };
+      }
+      case "getSecFilingsPage": {
+        const [symbol, query, listingExchange, requestContext] = args as CachedAssetArgs<"getSecFilingsPage">;
+        const page: Array<[string, string | number]> = [
+          ["forms", [...new Set(query.forms.map((form) => form.trim().toUpperCase()))].sort().join(",")],
+          ["limit", query.limit], ["offset", query.offset ?? 0],
+        ];
+        const exact = buildVariantKey([["exchange", canonicalExchange(listingExchange)], ...page]);
+        return {
+          kind: "sec-filings-page", policy: "secFilings", entityKey: this.deps.getEntityKey(symbol, requestContext?.instrument),
+          // As getSecFilings: a non-US listing never reads the bare symbol's pages.
+          variants: nonUsSecListingVenue(symbol, listingExchange) ? [exact] : [...new Set([exact, buildVariantKey(page)])],
+          request: (provider, force) => provider.getSecFilingsPage?.(symbol, query, listingExchange, force ? { ...requestContext, cacheMode: "refresh" } : requestContext),
           throwLastError: true, error: `No SEC filings provider available for ${symbol}`,
         };
       }

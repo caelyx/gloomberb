@@ -1,14 +1,16 @@
 import { useLayoutEffect, useState } from "react";
 import { t, tf } from "../../../i18n";
 import { useThemeColors } from "../../../theme/theme-context";
-import { Box, Text, TextAttributes } from "../../../ui";
+import { Box, TextAttributes } from "../../../ui";
 import { displayWidth, truncateToDisplayWidth } from "../../../utils/format";
 import { Button, terminalButtonColumns } from "../../ui";
+import { ClippedText } from "../../ui/display";
 import type { ListScreenState } from "../list/model";
 import { CommandBarListBody } from "../list/view";
 import { ThemePicker } from "../theme-picker";
 import type { CommandBarRoute } from "../workflow/types";
 import { HEADER_MARKET_TITLE, isHeaderMarketRoute } from "../routes/header-market";
+import { SECURITY_DESCRIPTION_TITLE } from "../routes/ticker-search/title";
 import { NATIVE_COMMAND_SURFACE, nativeCommandSurfaceBorder } from "./native-surface";
 import { useCommandBarPalette } from "./palette";
 import { publishCommandBarPrompt } from "./prompt-binding";
@@ -21,25 +23,17 @@ const COMMAND_BAR_OVERLAY_Z_INDEX = 2_147_483_646;
 const COMMAND_BAR_PANEL_Z_INDEX = 2_147_483_647;
 const NEW_PANE_LABEL = "New pane";
 
-/** Ticker search's title when Enter changes a pane: the pane's name gives way first. */
-function changeTickerTitle(pane: string, width: number): string {
-  const full = tf("Change ticker · {pane}", { pane });
+/** Ticker search's title when Enter changes a pane, as the terminal cuts it: the pane's name gives way first. */
+function terminalChangeTickerTitle(full: string, width: number): string {
   return displayWidth(full) <= width ? full : truncateToDisplayWidth(t("Change ticker"), width);
 }
 
-/**
- * The root screen keeps the closed prompt's own words. Opening the bar puts the
- * caret in the same input the header was already showing, so changing the
- * placeholder underneath it read as the control being swapped out. The first
- * opens are the exception: they show plain words to type instead, picked once
- * when the bar opens and kept until it closes. Nested screens are a different
- * screen and say so.
- */
+/** The root screen keeps the closed prompt's own words. */
 function resolvePromptPlaceholder(listState: ListScreenState, example: string | null): string {
   if (listState.kind === "root") {
     return example ? tf("Try: {example}", { example }) : t("Search or run a command");
   }
-  if (listState.title === "Security Description" || listState.title === HEADER_MARKET_TITLE) return t("Search tickers");
+  if (listState.searchesTickers) return t("Search tickers");
   return t("Filter");
 }
 
@@ -205,11 +199,17 @@ export function CommandBarPanel({
                       onPress={onBack}
                     />
                     <Box width={2} />
-                    <Text fg={palette.text} attributes={TextAttributes.BOLD}>
-                      {tickerSearchTarget
-                        ? changeTickerTitle(tickerSearchTarget, Math.max(1, queryDisplayWidth - 8 - newPaneColumns - 2))
-                        : truncateToDisplayWidth(t(getCommandBarPanelTitle(currentRoute)), Math.max(1, queryDisplayWidth - 8))}
-                    </Text>
+                    {tickerSearchTarget ? (
+                      <ClippedText
+                        fg={palette.text}
+                        attributes={TextAttributes.BOLD}
+                        text={tf("Change ticker · {pane}", { pane: tickerSearchTarget })}
+                        width={Math.max(1, queryDisplayWidth - 8 - newPaneColumns - 2)}
+                        cut={terminalChangeTickerTitle}
+                      />
+                    ) : (
+                      <ClippedText fg={palette.text} attributes={TextAttributes.BOLD} text={t(getCommandBarPanelTitle(currentRoute, visibleListState))} width={Math.max(1, queryDisplayWidth - 8)} />
+                    )}
                     {tickerSearchTarget && (
                       <>
                         <Box flexGrow={1} />
@@ -230,7 +230,7 @@ export function CommandBarPanel({
                   // Says what Enter runs, and a click on it runs the same.
                   <Button
                     label={rootShortcutFeedback}
-                    displayLabel={truncateToDisplayWidth(rootShortcutFeedback, queryDisplayWidth)}
+                    displayLabel={nativePaneChrome ? rootShortcutFeedback : truncateToDisplayWidth(rootShortcutFeedback, queryDisplayWidth)}
                     variant="plain"
                     compact
                     flush
@@ -283,10 +283,12 @@ export function CommandBarPanel({
   );
 }
 
-function getCommandBarPanelTitle(route: CommandBarRoute): string {
+/** A mode screen is titled as its list is (a ticker search by the function it opens); any other route by its own title. */
+function getCommandBarPanelTitle(route: CommandBarRoute, listState: ListScreenState | null): string {
   if (route.kind === "mode") {
+    if (listState?.kind === "mode") return listState.title;
     if (route.screen === "layout") return "Layout Actions";
-    return isHeaderMarketRoute(route.payload) ? HEADER_MARKET_TITLE : "Security Description";
+    return isHeaderMarketRoute(route.payload) ? HEADER_MARKET_TITLE : SECURITY_DESCRIPTION_TITLE;
   }
   return route.title;
 }

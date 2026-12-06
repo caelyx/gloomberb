@@ -4,15 +4,15 @@
  * that sets text or scrolls content (the stack detail reader, the article
  * reader, markdown, prose paragraphs, a table, and a page with a table as tall
  * as its rows and label and value rows, a series list beside its detail
- * under a query bar), plus the real Trials and
- * Changelog panes, whose open items read through the detail reader, and the
- * Calls pane on an invented earnings call with its recording. Every study,
- * release, article and call is invented, and nothing is fetched: the Trials
- * registry, the release feed and Gloom Cloud's call reads are answered in the
- * page, signed in on a Pro plan.
+ * under a query bar), plus the real Changelog pane, whose open items read
+ * through the detail reader, the Calls pane on an invented earnings call with
+ * its recording, and Ask Gloom, RISK and EK on an invented answer and invented
+ * filings, and Hiring on an invented company's roles. Every release, article,
+ * call, answer and filing is invented, and nothing is fetched: the release feed
+ * and Gloom Cloud's reads are answered in the page, signed in on a Pro plan.
  *
  * Scenario options (query string, after `scenario=layout`): `pane=<id>`
- * (trials, changelog, calls, reader, markdown, prose, inline, list, or a pane of the main
+ * (changelog, calls, askg, risk, ek, jobs, reader, markdown, prose, inline, list, or a pane of the main
  * fixture such as table or chart-bar), `audio=<url>` (the recording the call
  * plays, `none` for a call without one), `calls=calendar` or `calls=META`
  * (the Calls pane alone or on one company, over a production-like day of
@@ -20,7 +20,8 @@
  * `mode=float`; a floating pane takes most of the window at a size that is not
  * a whole number of cells.
  */
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { useAppDispatch, useAppStateRef } from "../../src/state/app/context";
 import { SeriesListDetail, useSeriesList } from "../../src/plugins/builtin/shared/series-list-detail";
 import { DetailScrollBody } from "../../src/components/ui/detail-scroll-body";
 import { BulletList, Prose } from "../../src/components/ui/prose";
@@ -30,10 +31,16 @@ import { buildSectionedRows, isSectionedItemRow, renderSectionedRowHeader, secti
 import { MarkdownText } from "../../src/components/markdown-text";
 import { ArticleReader } from "../../src/components/reader/article-reader";
 import { parseArticle } from "../../src/components/reader/article-text";
-import { TrialsPane } from "../../src/plugins/builtin/clinical-trials/pane";
-import { changelogModule } from "../../src/plugins/builtin/changelog";
-import { EarningsCallsPane } from "../../src/plugins/builtin/earnings-calls/pane";
+import { changelogModule } from "../../src/plugins/builtin/app/changelog";
+import { EarningsCallsPane } from "../../src/plugins/builtin/equities/earnings-calls/pane";
+import { ASKGPane } from "../../src/plugins/builtin/cloud/askg/pane";
+import { askgConversationListStore } from "../../src/plugins/builtin/cloud/askg/conversation-store";
+import { RiskFactorsPane } from "../../src/plugins/builtin/filings/risk-factors/pane";
+import { FilingEventsPane } from "../../src/plugins/builtin/filings/filing-events/pane";
+import { JobsPane } from "../../src/plugins/builtin/alt-data/jobs/pane";
+import { createTestJobsSummary } from "../../src/test-support/jobs";
 import { apiClient, setCloudApiFetchTransport, type CloudEarningsCallPayload, type CloudEarningsTranscriptPayload, type CloudTranscriptTurnPayload } from "../../src/api-client";
+import { setSharedRegistryForTests, type PluginRegistry } from "../../src/plugins/registry";
 import { PluginRenderProvider } from "../../src/plugins/runtime";
 import { createTestPluginRuntime } from "../../src/test-support/plugin-runtime";
 import { WEB_CELL_HEIGHT, WEB_CELL_WIDTH } from "../../src/theme/font-scale";
@@ -42,6 +49,9 @@ import type { PaneProps } from "../../src/types/plugin";
 import type { ScrollBoxRenderable } from "../../src/ui";
 import { Box, useUiCapabilities } from "../../src/ui";
 import { setHttpFetchTransport } from "../../src/utils/http-transport";
+import { registerBuiltinCloudPromptUi } from "../../src/plugins/builtin/cloud/prompt-ui";
+
+registerBuiltinCloudPromptUi();
 
 const SENTENCES = [
   "The registry lists a two-arm study of a home exercise program for adults recovering from a long hospital stay.",
@@ -51,34 +61,6 @@ const SENTENCES = [
   "The sponsor expects to enrol participants at four sites and to report results a year after the last visit.",
   "Visits take place at the start, at six weeks and at twelve weeks, with a phone call between them.",
 ];
-/** One long paragraph, then a list and a short closing paragraph: the shape a registry summary takes. */
-const SUMMARY = [
-  [...SENTENCES, ...SENTENCES].join(" "),
-  "The main questions it aims to answer are:",
-  "* Does the program lengthen the distance walked in six minutes?",
-  "* Does it change how often participants return to hospital?",
-  SENTENCES.slice(0, 3).join(" "),
-].join("\n\n");
-
-function inventedStudy(index: number) {
-  return {
-    protocolSection: {
-      identificationModule: { nctId: `NCT0900${String(index).padStart(4, "0")}`, briefTitle: `Home Exercise After a Long Hospital Stay, Study ${index + 1}`, officialTitle: "An invented study" },
-      statusModule: {
-        overallStatus: index % 2 ? "RECRUITING" : "NOT_YET_RECRUITING",
-        studyFirstPostDateStruct: { date: "2026-10-09" },
-        lastUpdatePostDateStruct: { date: `2026-10-${String(16 - index).padStart(2, "0")}` },
-        startDateStruct: { date: "2026-11-01", type: "ESTIMATED" },
-        primaryCompletionDateStruct: { date: "2027-11", type: "ESTIMATED" },
-        completionDateStruct: { date: "2028-03", type: "ESTIMATED" },
-      },
-      sponsorCollaboratorsModule: { leadSponsor: { name: "Lumen Clinical Workshop", class: "OTHER" } },
-      designModule: { studyType: "INTERVENTIONAL", phases: ["NA"], enrollmentInfo: { count: 120 + index } },
-      conditionsModule: { conditions: ["Deconditioning", "Hospital Readmission", "Frailty"] },
-      descriptionModule: { briefSummary: SUMMARY },
-    },
-  };
-}
 
 const RELEASE_BODY = [
   "## Highlights",
@@ -110,13 +92,15 @@ const RELEASES = Array.from({ length: 6 }, (_, index) => ({
   prerelease: false,
 }));
 
-/** Answers the Trials registry and the release feed in the page; anything else fails. */
+/** Answers the release feed in the page; anything else fails. */
 export function installLayoutFetches(params?: URLSearchParams): void {
   if (params?.get("pane") === "calls") installCallFetches(params);
+  // Ask is also a full view over any of these layouts (`fullView`).
+  if (params?.get("pane") === "askg" || params?.has("fullView")) installAskgFetches(params.has("fullView"));
+  if (params?.get("pane") === "risk") installRiskFetches();
+  if (params?.get("pane") === "ek") installFilingEventFetches();
+  if (params?.get("pane") === "jobs") installJobsFetches();
   const answer = (url: string): Response | null => {
-    if (url.startsWith("https://clinicaltrials.gov/api/v2/studies")) {
-      return Response.json({ studies: Array.from({ length: 12 }, (_, index) => inventedStudy(index)) });
-    }
     if (url.startsWith("https://api.github.com/repos/") && url.includes("/releases")) return Response.json(RELEASES);
     // Gloom Cloud serves the summaries; GitHub's own copy is not asked for then.
     if (url.endsWith("/public/releases/summaries")) return Response.json({ fetchedAt: new Date(0).toISOString(), stale: false, markdown: SUMMARIES });
@@ -382,7 +366,271 @@ function installCallFetches(params: URLSearchParams): void {
   });
 }
 
+/** Signed in on Pro, as the Gloom Cloud panes below need, with `answer` for every Cloud read. */
+function signInOnPro(answer: (path: string, url: URL) => Response): void {
+  apiClient.setSessionToken("fixture-session");
+  apiClient.restoreCachedUser({
+    id: "fixture-user", name: "Fixture", email: "fixture@example.invalid", emailVerified: true, plan: "pro", effectivePlan: "pro",
+  } as never);
+  setCloudApiFetchTransport(async (url) => {
+    const parsed = new URL(String(url));
+    return answer(parsed.pathname, parsed);
+  });
+}
+
+const FIXTURE_AT = "2026-08-07T14:00:00.000Z";
+const ASKG_QUESTION = "How did Lumen Instrument Works' margins move over the last four quarters, and what drove the change?";
+/**
+ * An invented answer in the shapes Ask Gloom writes: a heading, paragraphs, a
+ * table, a list, citations, and the blocks it places where they belong (a
+ * strip of figures, bars by quarter, a line through the quarters, a table).
+ */
+const ASKG_ANSWER = [
+  "## Margins over the last four quarters",
+  "",
+  "[[kpi:kpi_1,kpi_2,kpi_3]]",
+  "",
+  "Gross margin rose from 44.1% to 46.2% over the year [1], mostly from better yields on the new lens line in the river studio. Operating margin moved less, because the company added service staff in two regions and paid for moving its classroom kit assembly [2].",
+  "",
+  "| Quarter | Revenue | Gross margin | Operating margin |",
+  "|---|---:|---:|---:|",
+  "| Q3 2025 | $131.0M | 44.1% | 12.4% |",
+  "| Q4 2025 | $139.5M | 44.8% | 12.9% |",
+  "| Q1 2026 | $142.2M | 45.3% | 13.1% |",
+  "| Q2 2026 | $148.0M | 46.2% | 13.6% |",
+  "",
+  "[[chart:chart_1]]",
+  "[[chart:chart_2]]",
+  "",
+  "What moved it:",
+  "",
+  "- Lens yields above 90% cut the cost of each assembly by about a fifth [2].",
+  "- Classroom kit orders arrived earlier than usual, which added perhaps thirty basis points that will reverse in the fourth quarter.",
+  "- Hiring service staff raised operating expenses 6% from a year ago.",
+  "",
+  "By segment, revenue grew fastest in the field spectrometers [1]:",
+  "",
+  "| Segment | Q3 2025 | Q4 2025 | Q1 2026 | Q2 2026 | Change over the year |",
+  "|---|---:|---:|---:|---:|---:|",
+  "| Field spectrometers | $61.2M | $64.0M | $66.9M | $70.1M | +14.5% |",
+  "| Classroom kits | $38.4M | $41.2M | $40.3M | $42.0M | +9.4% |",
+  "| Observatory work | $31.4M | $34.3M | $35.0M | $35.9M | +14.3% |",
+  "",
+  "The company expects a gross margin of about 46% for the full year [2], so the second half should look like this quarter rather than better.",
+  "",
+  "[[table:table_1]]",
+].join("\n");
+
+const ASKG_QUARTERS = ["Q3 2025", "Q4 2025", "Q1 2026", "Q2 2026"];
+const askgPoints = (values: number[]) => values.map((y, index) => ({ x: ASKG_QUARTERS[index]!, y }));
+/** The blocks the invented answer places, as a transcript keeps them on the reads that produced them. */
+const ASKG_READ_BLOCKS = {
+  kpis: [
+    { id: "kpi_1", label: "Revenue, Q2 2026", value: "$148.0M", delta: "+13.0% on the year", tone: "pos" },
+    { id: "kpi_2", label: "Gross margin", value: "46.2%", delta: "+2.1 pts", tone: "pos" },
+    { id: "kpi_3", label: "Operating margin", value: "13.6%", delta: "+1.2 pts", tone: "neutral" },
+  ],
+};
+const ASKG_DRAWN_BLOCKS = {
+  charts: [
+    { id: "chart_1", title: "Revenue by quarter", unit: "$M", chartType: "bar", series: [{ label: "Revenue", points: askgPoints([131.0, 139.5, 142.2, 148.0]) }] },
+    {
+      id: "chart_2", title: "Margins by quarter", unit: "%", chartType: "multi_line",
+      series: [{ label: "Gross margin", points: askgPoints([44.1, 44.8, 45.3, 46.2]) }, { label: "Operating margin", points: askgPoints([12.4, 12.9, 13.1, 13.6]) }],
+    },
+  ],
+  tables: [{
+    id: "table_1",
+    title: "Service staff by region",
+    columns: [{ key: "region", label: "Region" }, { key: "staff", label: "Staff", align: "right" }, { key: "added", label: "Added this year", align: "right" }],
+    rows: [{ region: "River valley", staff: 212, added: 31 }, { region: "North coast", staff: 148, added: 22 }, { region: "Highlands", staff: 96, added: 0 }],
+  }],
+};
+
+/** Two functions a cited read opens, so the answer's citations are chips that open them. */
+function askgSourceRegistry(): PluginRegistry {
+  const pane = (id: string, name: string, icon: string) => [id, { id, name, icon, component: () => null, defaultPosition: "right" }] as const;
+  const template = (id: string, paneId: string, label: string, prefix: string) => [id, { id, paneId, label, description: label, shortcut: { prefix, argKind: "ticker" } }] as const;
+  return {
+    panes: new Map([pane("financials", "Financials", "F"), pane("ticker-detail", "Ticker", "T")]),
+    paneTemplates: new Map([template("financials-pane", "financials", "Financials", "FA"), template("ticker-detail-pane", "ticker-detail", "Ticker", "T")]),
+    // The status bar under Ask's full view asks for its widgets.
+    renderSlot: () => null,
+  } as unknown as PluginRegistry;
+}
+
+/**
+ * Gloom Cloud for Ask Gloom: signed in on Pro, with one invented conversation
+ * the pane reopens as the one it last showed, its answer citing two reads.
+ * `earlier` lists more of them from the days before, as a full view's rail shows them.
+ */
+function installAskgFetches(earlier = false): void {
+  const at = earlier ? new Date(Date.now() - 3_600_000).toISOString() : FIXTURE_AT;
+  const summary = { id: "conv-fixture", title: "Lumen margins", messageCount: 2, lastMessageAt: at, createdAt: at, updatedAt: at };
+  const before = (hours: number, title: string) => {
+    const then = new Date(Date.now() - hours * 3_600_000).toISOString();
+    return { id: `conv-${hours}`, title, messageCount: 2, lastMessageAt: then, createdAt: then, updatedAt: then };
+  };
+  const items = earlier ? [
+    summary,
+    before(30, "Holdings reporting this week"),
+    before(34, "Classroom kit orders by season"),
+    before(80, "Observatory backlog against last year"),
+    before(130, "Which suppliers make the rare-earth glass the lenses need?"),
+    before(500, "River studio output since June"),
+  ] : [summary];
+  const tool = (ref: number, name: string, args: Record<string, string>) => ({ toolCallId: `call-${ref}`, name, origin: "server", status: "ok", args, rowCount: 8, ref });
+  signInOnPro((path) => {
+    if (path.endsWith("/askg/conversations")) return Response.json({ count: items.length, items });
+    if (path.endsWith("/askg/conversations/conv-fixture")) {
+      return Response.json({
+        ...summary,
+        capabilities: { feedback: 1 },
+        messages: [
+          { seq: 1, role: "user", text: ASKG_QUESTION, tools: [], turnId: "turn-fixture", createdAt: FIXTURE_AT },
+          {
+            seq: 2, role: "assistant", text: ASKG_ANSWER, turnId: "turn-fixture", createdAt: FIXTURE_AT, feedback: null,
+            tools: [
+              { ...tool(1, "company.financials", { symbol: "LUMN" }), blocks: ASKG_READ_BLOCKS },
+              tool(2, "company.profile", { symbol: "LUMN" }),
+              { toolCallId: "call-script", name: "run_script", origin: "server", status: "ok", rowCount: 2, blocks: ASKG_DRAWN_BLOCKS },
+            ],
+          },
+        ],
+      });
+    }
+    return Response.json({});
+  });
+  askgConversationListStore.rememberOpen("conv-fixture");
+  setSharedRegistryForTests(askgSourceRegistry());
+}
+
+const RISK_COMPANY = { ticker: "LUMN", cik: "0000000009", name: "Lumen Instrument Works", shortName: "Lumen" };
+const RISK_HEADINGS: Array<[group: string, heading: string]> = [
+  ["Operations", "We rely on a single studio on the river for the lenses in every field spectrometer, and a flood, fire or long outage there would stop most of our shipments for months."],
+  ["Operations", "Yields on the new lens line could fall back below the levels we reached this year, which would raise the cost of each assembly and lower our gross margin."],
+  ["Customers", "Observatory customers accept our instruments on their own testing schedules, so revenue from our backlog can arrive later than we expect and vary widely from quarter to quarter."],
+  ["Customers", "School districts buy classroom kits from annual budgets that depend on public funding, and a cut to those budgets would reduce our orders in the autumn season."],
+  ["Supply", "A few suppliers make the rare-earth glass our lenses need, and a shortage, a tariff or an export rule could raise its price or delay our production."],
+  ["People", "We depend on a small number of optical engineers whose knowledge of our grinding process is hard to replace, and losing them could slow new products."],
+  ["Technology", "Competitors may bring cheaper sensors to market that make our spectrometers less attractive to field researchers who are sensitive to price."],
+  ["Financial", "Our results depend on a few large observatory contracts each year, and the loss or delay of one of them would affect our revenue for the whole year."],
+];
+
+function riskReport(year: number) {
+  const latest = year === 2026;
+  return {
+    id: `lumen-risk-${year}`, ticker: "LUMN", company: RISK_COMPANY, reportYear: year,
+    filedAt: `${year}-02-26T21:05:00Z`, filingDate: `${year}-02-26`, updatedAt: `${year}-02-27T09:00:00Z`,
+    riskCount: RISK_HEADINGS.length, groupCount: 6, wordCount: 9200, addedCount: latest ? 1 : null, removedCount: latest ? 1 : null, rewordedCount: latest ? 1 : null,
+    overview: [
+      "Risk now centres on the single lens studio: the company names a flood or long outage there first, ahead of every customer risk.",
+      "A new risk on rare-earth glass suppliers reflects the tariff and export rules that came in during the year, which the prior filing did not mention.",
+      "The observatory backlog is described as converting on customers' testing schedules, a softer promise than last year's two-quarter estimate.",
+    ].join("\n"),
+    docUrl: `https://example.invalid/lumen/10-k-${year}`,
+    groups: ["Operations", "Customers", "Supply", "People", "Technology", "Financial"],
+    risks: RISK_HEADINGS.map(([group, heading]) => ({ heading, group, excerpt: heading, words: 900 })),
+    diff: latest ? {
+      added: [4],
+      removed: [{ heading: "We may not complete the move of classroom kit assembly to the new building on time, which would delay autumn shipments to schools.", group: "Operations", excerpt: "" }],
+      reworded: [{ index: 2, similarity: 0.58, headingChanged: true, priorHeading: "Most of our backlog ships within two quarters." }],
+      matched: 7, priorRiskCount: 8,
+    } : null,
+    notes: {
+      added: [{ index: 4, text: "First named this year: the filing ties the risk to new export rules on rare-earth glass and names two suppliers by region, not by name." }],
+      removed: [{ index: 0, text: "The move finished in the spring, so the filing no longer lists it as a risk to autumn shipments." }],
+      reworded: [{ index: 2, text: "The two-quarter estimate is gone; revenue from the backlog now arrives on the customer's own testing schedule, with no estimate given." }],
+      top: [],
+    },
+    otherYears: [],
+  };
+}
+
+/** Gloom Cloud for RISK: two years of an invented company's 10-K risk factors, the newest compared with the one before. */
+function installRiskFetches(): void {
+  signInOnPro((path) => {
+    const year = /\/cloud\/risks\/[^/]+\/(\d{4})$/.exec(path)?.[1];
+    if (year) return Response.json(riskReport(Number(year)));
+    if (path.includes("/cloud/risks/")) {
+      return Response.json({ company: RISK_COMPANY, reports: [2026, 2025].map((entry) => { const { docUrl: _d, groups: _g, risks: _r, diff: _f, notes: _n, otherYears: _o, ...summary } = riskReport(entry); return summary; }) });
+    }
+    return Response.json({ message: "Not in the fixture" }, { status: 404 });
+  });
+}
+
+/** Gloom Cloud for EK: an invented company's 8-Ks, four read and two listed under them. */
+function installFilingEventFetches(): void {
+  const event = (index: number, date: string, labels: string[], read: { headline: string; summary: string[]; people?: Array<{ name: string; role: string; action: string; effective: string | null }> } | null) => ({
+    id: `lumen-8k-${index}`, ticker: "LUMN", company: RISK_COMPANY, filedAt: `${date}T20:30:00Z`, filingDate: date, form: "8-K",
+    docUrl: `https://example.invalid/lumen/8-k-${index}`, items: labels.map((_, item) => `${item + 1}.01`), labels, kinds: [], material: index < 2,
+    headline: read?.headline ?? null, summary: read ? read.summary.join("\n") : null, people: read?.people ?? [], read: read !== null,
+  });
+  const events = [
+    event(0, "2026-10-14", ["Executive change", "Exhibits"], {
+      headline: "Chief financial officer Ines Kovac to step down at the end of the year; the controller takes over while the board searches.",
+      summary: [
+        "Ines Kovac leaves on December 31 after six years in the role and stays as an adviser until the end of March to hand over the annual audit.",
+        "The board named the controller, Arjun Mehta, interim chief financial officer and said it will consider candidates from inside and outside the company.",
+      ],
+      people: [
+        { name: "Ines Kovac", role: "Chief Financial Officer", action: "resigned", effective: "2026-12-31" },
+        { name: "Arjun Mehta", role: "Interim Chief Financial Officer", action: "appointed", effective: "2027-01-01" },
+      ],
+    }),
+    event(1, "2026-09-02", ["Material agreement", "Exhibits"], {
+      headline: "A five-year supply agreement for rare-earth glass with a second supplier, at prices fixed for the first two years.",
+      summary: [
+        "The agreement covers about 40% of the glass the lens studio expects to use and lets the company buy more at the same price if orders grow.",
+        "Either side can end it after three years with twelve months' notice; the company pays a fee if it buys less than the agreed minimum in any year.",
+      ],
+    }),
+    event(2, "2026-08-06", ["Results of operations", "Exhibits"], {
+      headline: "Second quarter revenue of $148 million, up 11%, and a full-year outlook raised to $590 million to $605 million.",
+      summary: [
+        "Gross margin was 46.2%, a point and a half better than a year ago, from higher yields on the new lens line.",
+        "Free cash flow was $19 million, and the company ended the quarter with $96 million in cash and no debt.",
+      ],
+    }),
+    event(3, "2026-06-18", ["Shareholder vote"], {
+      headline: "Shareholders elected all seven directors and approved the auditor at the annual meeting.",
+      summary: ["The advisory vote on executive pay passed with 91% of the votes cast."],
+    }),
+    event(4, "2026-05-07", ["Results of operations", "Regulation FD disclosure", "Exhibits"], null),
+    event(5, "2026-03-12", ["Other events"], null),
+  ];
+  signInOnPro((path) => (path.includes("/cloud/events/")
+    ? Response.json({ ticker: "LUMN", events })
+    : Response.json({ message: "Not in the fixture" }, { status: 404 })));
+}
+
+/** Hiring's coverage table holds one invented company, whose summary fills every section past a short pane. */
+const JOBS_SUMMARY = createTestJobsSummary();
+
+function installJobsFetches(): void {
+  signInOnPro((path) => {
+    if (path.endsWith("/cloud/jobs")) {
+      const { ticker, companyName, openCount, coverage, change30d, posted30d, new7d } = JOBS_SUMMARY;
+      return Response.json({
+        asOf: FIXTURE_AT, covered: 1, total: 1,
+        movers: [{ ticker, companyName, openCount, employeeCount: coverage.employeeCount, change30d, posted30d, new7d, topFunction: "Engineering", topCountry: { code: "US", share: 0.32 } }],
+      });
+    }
+    if (path.endsWith("/postings")) return Response.json({ postings: [], total: JOBS_SUMMARY.recent.length });
+    if (path.includes("/cloud/jobs/")) return Response.json(JOBS_SUMMARY);
+    return Response.json({ message: "Not in the fixture" }, { status: 404 });
+  });
+}
+
 const RUNTIME = createTestPluginRuntime();
+
+function JobsFixturePane(props: PaneProps) {
+  return (
+    <PluginRenderProvider pluginId="jobs" runtime={RUNTIME}>
+      <JobsPane {...props} />
+    </PluginRenderProvider>
+  );
+}
 
 function CallsFixturePane(props: PaneProps) {
   return (
@@ -392,10 +640,36 @@ function CallsFixturePane(props: PaneProps) {
   );
 }
 
-function TrialsFixturePane(props: PaneProps) {
+function AskgFixturePane(props: PaneProps) {
+  const dispatch = useAppDispatch();
+  const stateRef = useAppStateRef();
+  // A setting the pane saves (what Gloom knows about the person) lands in the app's config, where the app's own runtime puts it.
+  const runtime = useMemo(() => ({
+    ...RUNTIME,
+    setConfigState: async (pluginId: string, key: string, value: unknown) => {
+      const config = stateRef.current.config;
+      dispatch({ type: "SET_CONFIG", config: { ...config, pluginConfig: { ...config.pluginConfig, [pluginId]: { ...config.pluginConfig[pluginId], [key]: value } } } });
+    },
+  }), [dispatch, stateRef]);
   return (
-    <PluginRenderProvider pluginId="clinical-trials" runtime={RUNTIME}>
-      <TrialsPane {...props} />
+    <PluginRenderProvider pluginId="gloomberb-cloud" runtime={runtime}>
+      <ASKGPane {...props} />
+    </PluginRenderProvider>
+  );
+}
+
+function RiskFixturePane(props: PaneProps) {
+  return (
+    <PluginRenderProvider pluginId="ticker-research" runtime={RUNTIME}>
+      <RiskFactorsPane {...props} />
+    </PluginRenderProvider>
+  );
+}
+
+function FilingEventsFixturePane(props: PaneProps) {
+  return (
+    <PluginRenderProvider pluginId="ticker-research" runtime={RUNTIME}>
+      <FilingEventsPane {...props} />
     </PluginRenderProvider>
   );
 }
@@ -560,9 +834,12 @@ function ListDetailFixturePane({ focused, width, height }: PaneProps) {
 export const LAYOUT_PANES = {
   inline: { name: "Inline", component: InlineFixturePane },
   list: { name: "List and detail", component: ListDetailFixturePane },
-  trials: { name: "Trials", component: TrialsFixturePane },
   changelog: { name: "Changelog", component: ChangelogFixturePane },
   calls: { name: "Earnings Calls", component: CallsFixturePane },
+  askg: { name: "Ask Gloom", component: AskgFixturePane },
+  risk: { name: "Risk Factors", component: RiskFixturePane },
+  ek: { name: "8-K Events", component: FilingEventsFixturePane },
+  jobs: { name: "Hiring", component: JobsFixturePane },
   reader: { name: "Reader", component: ReaderFixturePane },
   markdown: { name: "Markdown", component: MarkdownFixturePane },
   prose: { name: "Prose", component: ProseFixturePane },
@@ -570,13 +847,16 @@ export const LAYOUT_PANES = {
 
 /** One pane, docked alone or floating over an empty dock at a size off the cell grid. */
 export function layoutLayout(params: URLSearchParams): LayoutConfig {
-  const paneId = params.get("pane") ?? "trials";
+  const paneId = params.get("pane") ?? "changelog";
   const instanceId = `${paneId}:layout`;
   // The Calls pane opens on the newest call's transcript, as a layout can ask it to;
   // `calls=calendar` opens it alone, and `calls=<ticker>` on that company's calls.
   const production = paneId === "calls" ? params.get("calls") : null;
-  const settings = paneId === "calls" && !production ? { quarter: "latest", reader: params.get("reader") ?? "transcript" } : undefined;
-  const binding = production && production !== "calendar" ? { kind: "fixed" as const, symbol: production } : { kind: "none" as const };
+  // Unbound, CALLS opens on the calendar; the shelf of transcripts is where a `quarter` setting opens its call.
+  const settings = paneId === "calls" && !production ? { view: "transcripts", quarter: "latest", reader: params.get("reader") ?? "transcript" } : undefined;
+  // RISK and EK read the invented company's filings.
+  const fixed = production && production !== "calendar" ? production : paneId === "risk" || paneId === "ek" ? "LUMN" : null;
+  const binding = fixed ? { kind: "fixed" as const, symbol: fixed } : { kind: "none" as const };
   const instance = { instanceId, paneId, binding, ...(settings ? { settings } : {}) };
   if (params.get("mode") !== "float") return { dockRoot: { kind: "pane", instanceId }, instances: [instance], floating: [], detached: [] };
   const columns = window.innerWidth / WEB_CELL_WIDTH;

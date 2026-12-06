@@ -18,7 +18,8 @@ import {
 import { buildDockStack } from "../../layout/pane-manager/dock-stack";
 import { getDockedPaneIds } from "../../layout/pane-manager/dock-tree";
 import { holdsPaneGrid } from "../../layout/pane-manager/gridlock";
-import { researchEntryFromSearch } from "./research-entry";
+import { researchEntryFromSearch } from "../../app/runtime/research-entry";
+import { resetBrowserResources } from "./resource-db";
 import { PRIVATE_DEFAULT_LAYOUTS, PRIVATE_DEFAULT_THEME } from "./private-default-config";
 import { BROWSER_STORAGE_KEYS, SafeJsonStorage, type StorageLike } from "../../data/json-storage";
 import { stopBootFrameRecorders } from "../dom/boot-frame";
@@ -30,8 +31,8 @@ function browserReady(config: AppConfig): AppConfig {
   return { ...config, onboardingComplete: true, onboardingProgress: undefined };
 }
 
-export const BROWSER_RESEARCH_PANE_ID = "ticker-detail:main";
-export const BROWSER_RESEARCH_CHART_ID = "chart-composer:research";
+const BROWSER_RESEARCH_PANE_ID = "ticker-detail:main";
+const BROWSER_RESEARCH_CHART_ID = "chart-composer:research";
 const BROWSER_RESEARCH_NEWS_ID = "ticker-news:research";
 const BROWSER_WORLD_INDICES_ID = "world-indices:main";
 const BROWSER_SECTORS_ID = "sectors:main";
@@ -55,18 +56,8 @@ function holdsGrid(screen: BrowserScreen | undefined): boolean {
   return !screen || holdsPaneGrid(screen);
 }
 
-/**
- * The first-visit workspace: six panes, with one company down the middle.
- * The research pane owns the symbol; the news and chart panes follow it, so
- * typing a new ticker while the research pane is focused swaps all three.
- * The market panes on either side stay put.
- *
- * A screen that holds no grid of panes (a phone, upright or on its side) gets
- * the same panes as one stack of tabs at the full width instead, the
- * company's first and the research pane in front: six panes side by side
- * there were a dozen columns each.
- */
-export function createBrowserResearchLayout(symbol: string, screen?: BrowserScreen): LayoutConfig {
+/** The first-visit workspace: six panes, with one company down the middle. */
+function createBrowserResearchLayout(symbol: string, screen?: BrowserScreen): LayoutConfig {
   const follow = { kind: "follow" as const, sourceInstanceId: BROWSER_RESEARCH_PANE_ID };
   const dockRoot: DockLayoutNode = holdsGrid(screen)
     ? {
@@ -118,9 +109,7 @@ function asOneStack(saved: SavedLayout): SavedLayout {
 function createBrowserDefaultConfig(dataDir: string, search = "", screen?: BrowserScreen): AppConfig {
   const config = createDefaultConfig(dataDir);
   const entry = researchEntryFromSearch(search) ?? { symbol: "NVDA", tab: "overview" };
-  // A first visit starts with a research workspace around one company. Saved
-  // layouts retain their existing panes and bindings when a visitor returns,
-  // on any screen.
+  // A first visit starts with a research workspace around one company.
   const research: SavedLayout = {
     name: "Research",
     layout: createBrowserResearchLayout(entry.symbol, screen),
@@ -146,10 +135,7 @@ function createBrowserDefaultConfig(dataDir: string, search = "", screen?: Brows
   return browserReady(config);
 }
 
-/**
- * `screen` is read when the starter workspace is made (a first visit, or a
- * reset), so it fits the window then; without one it is the grid.
- */
+/** `screen` is read when the starter workspace is made (a first visit, or a reset), so it fits the window then. */
 export function createBrowserConfigStore(storage: StorageLike, search = "", screen?: () => BrowserScreen): ConfigStoreHost {
   const data = new SafeJsonStorage<unknown>(storage, BROWSER_STORAGE_KEYS.config, null);
   return {
@@ -172,6 +158,7 @@ export function createBrowserConfigStore(storage: StorageLike, search = "", scre
     async resetAllData(dataDir) {
       // Before the keys go, or the frame saved as the page closes would bring the old layout back.
       stopBootFrameRecorders();
+      await resetBrowserResources().catch(logFailure("web-config", "Could not remove cached resources on reset"));
       for (const key of Object.values(BROWSER_STORAGE_KEYS)) {
         try { storage.removeItem(key); } catch (error) { logFailure("web-config", "Could not remove saved browser data on reset")(error); }
       }

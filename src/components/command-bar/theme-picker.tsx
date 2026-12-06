@@ -13,18 +13,14 @@ import { getThemeIds, isDarkTheme, themes as themeRegistry } from "../../theme/t
 import { Box, Text, TextAttributes } from "../../ui";
 import { displayWidth, truncateToDisplayWidth } from "../../utils/format";
 import { ListView, type ListViewItem } from "../ui";
+import { ClippedText } from "../ui/display";
 import type { ListRowState } from "../ui/list-view";
 import type { ListJump } from "./list/model";
 import { useCommandBarPalette } from "./panel/palette";
 import { clampIndex } from "../../utils/math";
 
 const THEME_PREVIEW_DEBOUNCE_MS = 120;
-/**
- * Marks the dark half of the list. The registry's own order groups themes by
- * family, which only helps if you already know which family you want; sorted by
- * name you can find one by reading, and the glyph carries the grouping the
- * order used to.
- */
+/** Marks the dark half of the list. */
 const DARK_THEME_GLYPH = "☾";
 /** The glyph plus the space that keeps names on one left edge, dark or light. */
 const GLYPH_GUTTER_WIDTH = 2;
@@ -51,12 +47,7 @@ interface ThemeRowLayout {
   showCurrent: boolean;
 }
 
-/**
- * A row's name, then the id `config set theme` and the docs use, in one
- * column after the longest name. The id is copied, so it never shows cut:
- * the current row gives up its "current" tag first (its name is bold), then
- * the id goes, before any of a name does.
- */
+/** A row's name, then the id `config set theme` and the docs use, in one column after the longest name. */
 function themeRowLayout(width: number, id: string, current: boolean): ThemeRowLayout {
   const name = Math.min(LONGEST_THEME_NAME, width);
   const idWidth = displayWidth(id);
@@ -259,7 +250,6 @@ export const ThemePicker = memo(forwardRef<ThemePickerHandle, ThemePickerProps>(
   const rowWidth = Math.max(1, labelWidth - GLYPH_GUTTER_WIDTH + trailingWidth);
   const renderRow = useCallback((item: ListViewItem, state: ListRowState) => {
     const layout = themeRowLayout(rowWidth, item.id, item.current === true);
-    const label = truncateToDisplayWidth(item.label, layout.name);
     const subtle = state.selected ? palette.selectedText : palette.subtle;
     return (
       <Box
@@ -276,12 +266,12 @@ export const ThemePicker = memo(forwardRef<ThemePickerHandle, ThemePickerProps>(
           </Text>
         </Box>
         <Box width={layout.name}>
-          <Text
+          <ClippedText
             fg={state.selected ? palette.selectedText : palette.text}
             attributes={item.current ? TextAttributes.BOLD : undefined}
-          >
-            {label}
-          </Text>
+            text={item.label}
+            width={layout.name}
+          />
         </Box>
         {layout.id > 0 ? (
           <Box width={ID_GAP + layout.id} paddingLeft={ID_GAP}>
@@ -317,7 +307,7 @@ export const ThemePicker = memo(forwardRef<ThemePickerHandle, ThemePickerProps>(
       // A row of the command bar's list: the chosen one is filled, as the command bar's own rows are.
       selection="fill"
       hoverBgColor={palette.hoverBg}
-      emptyMessage={truncateToDisplayWidth(t("No themes match"), queryDisplayWidth)}
+      emptyMessage={nativePaneChrome ? t("No themes match") : truncateToDisplayWidth(t("No themes match"), queryDisplayWidth)}
       showSelectedDescription={false}
       onSelect={handleSelect}
       onActivate={handleActivate}

@@ -2,8 +2,16 @@ import { describe, expect, test } from "bun:test";
 import type { PaneRuntimeState } from "../core/state/app/types";
 import type { PaneDef } from "../types/plugin";
 import type { DockLayoutNode, LayoutConfig } from "../types/config";
+import { buildAskGloomPaneAttachment } from "../ask-gloom/pane-context";
 import { buildDockStack } from "../layout/pane-manager/dock-stack";
 import { layoutContentFingerprint } from "../layout-marketplace/cloud";
+import { findReusablePaneInstance } from "../components/command-bar/workflow/pane-reuse";
+import { attachPane, attachedPaneContext } from "../plugins/builtin/cloud/askg/pane-attachment";
+import { openPrivateResearchSearch, takePrivateResearchQuery } from "../plugins/builtin/equities/research-search/focus-handoff";
+import { researchSearchPlugin } from "../plugins/builtin/equities/research-search";
+import type { PluginRegistry } from "../plugins/registry";
+import { createInitialState } from "../state/app/context";
+import { createDefaultConfig, type PaneInstanceConfig } from "../types/config";
 import {
   materializeMarketplaceLayout,
   parseMarketplaceLayoutEntry,
@@ -241,6 +249,118 @@ describe("layout marketplace payloads", () => {
       tickers: new Map([["SHEL", { metadata: { ticker: "SHEL", exchange: "LSE" } } as never]]),
     });
     expect(prepared.layout.instances[0]?.settings).toEqual({ symbol: "SHEL", exchange: "LSE" });
+  });
+
+  // Ask Gloom is told a pane's arguments, its state among them; what the pane
+  // keeps on the device when shared stays out of them too.
+  test("a pane attached to Ask Gloom drops from its arguments what its prepare and prepareState drop from a share", () => {
+    const portableShare = {
+      prepare: (pane: PaneInstanceConfig): PaneInstanceConfig => {
+        const { place: _place, ...settings } = pane.settings ?? {};
+        return { ...pane, settings };
+      },
+      prepareState: ({ scope, ...rest }: Readonly<Record<string, unknown>>) => (typeof scope === "string" && scope.startsWith("list:") ? rest : { scope, ...rest }),
+    };
+    const def: PaneDef = { id: "names-board", name: "Names", component, defaultPosition: "right", portableShare };
+    const instance: PaneInstanceConfig = {
+      instanceId: "names-board:1",
+      paneId: "names-board",
+      binding: { kind: "none" },
+      settings: { place: "Lyon", layer: "rail" },
+    };
+    const config = createDefaultConfig("/gloom");
+    config.layout = { ...config.layout, instances: [...config.layout.instances, instance] };
+    const initial = createInitialState(config);
+    const registry = {
+      paneTemplates: new Map(),
+      brokers: new Map(),
+      getPanePluginId: () => "names",
+      getBrokerPluginId: () => null,
+    } as unknown as PluginRegistry;
+    const attach = (paneState: Record<string, unknown>, paneDef = def) => {
+      const state = { ...initial, paneState: { ...initial.paneState, [instance.instanceId]: paneState } };
+      return buildAskGloomPaneAttachment({ registry, pane: { instance, def: paneDef }, state, layout: state.config.layout, title: "Names", visibleText: "Names board" });
+    };
+
+    expect(attach({ scope: "list:family", window: "week" }).args).toEqual({ layer: "rail", window: "week" });
+    expect(attach({ scope: "sector:energy", window: "week" }).args).toEqual({ layer: "rail", scope: "sector:energy", window: "week" });
+    const shared = publishableMarketplacePane(instance, { scope: "list:family", window: "week" }, new Map([[def.id, def]]));
+    expect(shared.layout.instances[0]?.settings).toEqual({ layer: "rail" });
+    expect(shared.paneState.p1).toEqual({ window: "week" });
+
+    // A rewrite that throws leaves out what it rewrites, and the pane still goes.
+    const failing = () => {
+      throw new Error("broken plugin");
+    };
+    const setupFails = attach({ scope: "sector:energy" }, { ...def, portableShare: { ...portableShare, prepare: failing } });
+    expect(setupFails.args).toEqual({ scope: "sector:energy" });
+    expect(setupFails.visibleText).toBe("Names board");
+    const stateFails = attach({ scope: "list:family", window: "week" }, { ...def, portableShare: { ...portableShare, prepareState: failing } });
+    expect(stateFails.args).toEqual({ layer: "rail" });
+    expect(stateFails.title).toBe("Names");
+  });
+
+  test("a map without its plugin keeps its legacy home place out of shares and Ask Gloom", () => {
+    const config = createDefaultConfig("/gloom");
+    config.pluginConfig["market-overview"] = { mapHomeArea: " Hong Kong " };
+    const home: PaneInstanceConfig = {
+      instanceId: "world-venue-map:1", paneId: "world-venue-map", title: "Map · Ships · Hong Kong",
+      settings: { place: "hong kong", layer: "ships" },
+    };
+    const away: PaneInstanceConfig = {
+      ...home, instanceId: "world-venue-map:2", title: "Map · Ships · Singapore",
+      settings: { place: "Singapore", layer: "ships" },
+    };
+    config.layout = {
+      dockRoot: null, instances: [home, away], detached: [],
+      floating: [home, away].map(({ instanceId }) => ({ instanceId, x: 0, y: 0, width: 80, height: 24 })),
+    };
+    const shared = publishableMarketplaceLayout(config.layout, {}, new Map(), { config });
+    expect(shared.layout.instances[0]).toMatchObject({ title: "Map · Ships", settings: { layer: "ships" } });
+    expect(shared.layout.instances[0]?.settings).not.toHaveProperty("place");
+    expect(shared.layout.instances[1]).toMatchObject({ title: away.title, settings: away.settings });
+
+    const def: PaneDef = { id: home.paneId, name: home.paneId, component, defaultPosition: "right", personalData: () => null };
+    const attachment = buildAskGloomPaneAttachment({
+      registry: { paneTemplates: new Map(), brokers: new Map(), getPanePluginId: () => null, getBrokerPluginId: () => null },
+      pane: { instance: home, def }, state: createInitialState(config), layout: config.layout,
+      title: home.title!, visibleText: null,
+    });
+    expect(attachment.args).toEqual({ layer: "ships" });
+    expect(attachment.title).toBe("Map · Ships");
+    expect(attachedPaneContext(attachPane(attachment)).layout).toEqual({
+      attachedPane: { title: "Map · Ships", arguments: { layer: "ships" } },
+    });
+  });
+
+  test("a team search keeps its query out of the pane definition, shares, and default Ask Gloom context", async () => {
+    const def = researchSearchPlugin.panes![0]!;
+    const template = researchSearchPlugin.paneTemplates![0]!;
+    const templates = new Map([[template.id, template]]);
+    const query = "Sample orchard";
+    const calls: Array<Parameters<NonNullable<typeof template.createInstance>>> = [];
+    openPrivateResearchSearch((_id, options) => { calls.push([{} as never, options]); }, query);
+    expect(takePrivateResearchQuery()).toBe(query);
+    expect(takePrivateResearchQuery()).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(JSON.stringify(calls)).not.toContain(query);
+    const spec = (await template.createInstance!(...calls[0]!))!;
+    const ordinary = { ...spec, instanceId: "ordinary-search", settings: { query: "Sample market" } };
+    const binding = { kind: "none" } as const;
+    expect(findReusablePaneInstance([{ ...ordinary, paneId: def.id, binding }], template, templates, spec, { paneDef: def })).toBeNull();
+    const instance = { ...spec, instanceId: spec.instanceId!, paneId: def.id, binding };
+    const config = createDefaultConfig("/gloom");
+    config.layout = { ...config.layout, instances: [instance] };
+    const registry = {
+      paneTemplates: templates, brokers: new Map(), getPanePluginId: () => def.id, getBrokerPluginId: () => null,
+    } as unknown as PluginRegistry;
+    const attached = attachPane(buildAskGloomPaneAttachment({
+      registry, pane: { instance, def }, state: createInitialState(config), layout: config.layout,
+      title: instance.title!, visibleText: `Search: ${query}`,
+    }));
+    expect(attached.consent).toBe("pending");
+    expect(JSON.stringify(attachedPaneContext(attached))).not.toContain(query);
+    expect(JSON.stringify(publishableMarketplacePane(instance, {}, new Map([[def.id, def]])))).not.toContain(query);
   });
 
   test("shares portable pane setup and state while redacting private data", () => {

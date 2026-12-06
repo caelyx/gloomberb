@@ -14,12 +14,9 @@ import { checkPluginCompatibility, readPluginManifest } from "./compat";
 import { installedPeerPlugins } from "./host-link";
 import { getPluginCacheDir, getPluginsDir, pluginsMissingHostExports, readPluginCommit } from "./loader";
 import { bunCommand } from "./dependencies";
+import { errorMessage } from "../utils/errors";
 
-/**
- * Automatic plugin updates for a process that can run git and bun: the
- * terminal, and the desktop's Bun side. The schedule and the rules are in
- * auto-update.ts; this reads the plugins folder and runs the installer.
- */
+/** Automatic plugin updates for a process that can run git and bun: the terminal, and the desktop's Bun side. */
 
 const log = debugLog.createLogger("plugin-updates");
 
@@ -51,7 +48,6 @@ async function readCheckouts(): Promise<PluginCheckout[]> {
       id: readPluginManifest(dir).id,
       repo: existsSync(join(dir, ".git")) ? await readPluginRemoteAsync(dir) : null,
       commit: readPluginCommit(dir),
-      version: typeof pkg?.version === "string" ? pkg.version : null,
       linked: lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true,
       needsGloomberb: checkPluginCompatibility(dir)?.needsGloomberb ?? null,
       peers: installedPeerPlugins(dir, pluginsDir).map((peer) => peer.directory),
@@ -67,9 +63,8 @@ function createNodeAutoUpdateDeps(manager: PluginManager): PluginAutoUpdateDeps 
     registry: async () => {
       const { loadRegistry } = await import("./marketplace/feed");
       const feed = await loadRegistry();
-      return feed.error && feed.plugins.length === 0 ? null : feed.plugins;
+      return feed.error ? null : feed.plugins;
     },
-    remoteHead: async (directory) => (await installer()).readPluginRemoteHead(directory),
     hasLocalChanges: async (directory) => (await installer()).hasLocalChanges(join(getPluginsDir(), directory)),
     hasBun: () => bunCommand() !== null,
     update: (directory, pin) => manager.update(directory, pin),
@@ -91,7 +86,7 @@ function writeState(state: PluginAutoUpdateState): void {
     mkdirSync(getPluginCacheDir(), { recursive: true });
     writeFileSync(stateFile(), JSON.stringify(state));
   } catch (error) {
-    log.warn(`Could not record the plugin update check: ${error instanceof Error ? error.message : String(error)}`);
+    log.warn(`Could not record the plugin update check: ${errorMessage(error)}`);
   }
 }
 

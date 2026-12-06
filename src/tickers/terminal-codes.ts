@@ -1,18 +1,9 @@
 import { futuresContractByCode } from "../market-data/futures-board";
-import { getListingSymbol, hongKongListingCode, tickerHasListingSuffix } from "../sources/listing-symbols";
+import { getListingSymbol, hongKongListingCode, hongKongWorkingCode, listingSuffixCandidate, tickerHasListingSuffix } from "../sources/listing-symbols";
 import { isCurrencyCode } from "../utils/currency-pair";
-import { canonicalExchange, isKnownExchangeCode, isPredictionMarketExchange, isSharedExchangeCode, isUsListingExchange } from "../utils/exchanges";
+import { canonicalExchange, isKnownExchangeCode, isPredictionMarketExchange, isSharedExchangeCode, isUsListingExchange, typedExchangeVenue } from "../utils/exchanges";
 
-/**
- * A listing written the way a market data terminal names it, read as the
- * listing it is. Reuters codes put the venue after a dot (WFC.N for the New
- * York Stock Exchange, AAPL.O or AAPL.OQ for Nasdaq) and a share class in
- * lower case before it (BRKb.N). Bloomberg writes the symbol, the market and
- * the asset class, its yellow key: JPM US Equity (the US composite), VOD LN
- * Equity (London), 7203 JP (Tokyo, the key left off), SPX Index, EURUSD
- * Curncy, CL1 Comdty. The suffixes of listings abroad (VOD.L, 7203.T, RY.TO,
- * 0700.HK) and US share classes (BRK.B) are not codes; they read as before.
- */
+/** A listing written the way a market data terminal names it, read as the listing it is. */
 export interface TerminalListingCode {
   /** The code as typed, trimmed: `WFC.N`, `JPM US Equity`. */
   typed: string;
@@ -29,9 +20,8 @@ export interface TerminalListingCode {
   /** Bloomberg's yellow key, when the code is one: typed, or the Equity a market code implies. */
   yellowKey?: BloombergYellowKey;
   /**
-   * Further listings the code can name, tried in order when search does not
-   * list the first: VOLV.B:SFB for `VOLVB SS` (Bloomberg glues a Nordic class
-   * on), RY:TSXV for `RY CN` (Canada is Toronto, then the Venture exchange).
+   * Further listings the code can name, tried in order when search does not list the first: VOLV.B:SFB
+   * for `VOLVB SS` (Bloomberg glues a Nordic class on), RY:TSXV for `RY CN` (Canada is Toronto, then the Venture exchange).
    */
   alternatives?: readonly TerminalListing[];
 }
@@ -56,9 +46,8 @@ interface BloombergMarket {
    */
   venues: readonly string[];
   /**
-   * How a local symbol differs from Bloomberg's there: a Nordic share class
-   * glued on (VOLVB is VOLV.B), a code without its leading zeros (700 is
-   * 0700), the China composite's venue read from the code (6 is Shanghai).
+   * How a local symbol differs from Bloomberg's there: a Nordic share class glued on (VOLVB is VOLV.B),
+   * a code without its leading zeros (700 is 0700), the China composite's venue read from the code (6 is Shanghai).
    */
   local?: "nordic-class" | "pad4" | "china";
   /** Where Bloomberg's ticker is not the venue's own code (Maybank is MAY MK, 1155 on Bursa): what to type instead. */
@@ -70,13 +59,7 @@ interface BloombergMarket {
 const at = (...venues: string[]): BloombergMarket => ({ venues });
 const US_COMPOSITE = at("");
 
-/**
- * Bloomberg's market codes, checked against OpenFIGI (Bloomberg's open
- * symbology) with a known listing on each venue. Every venue is one the
- * exchange-notation table names, or the code search lists a venue by where
- * the table has none yet (ISE, JAKARTA, SET, BURSAMY); a parity test holds
- * both, so a code reads as the same venue a typed `SYM:EXCH` does.
- */
+/** Bloomberg's market codes, checked against OpenFIGI (Bloomberg's open symbology) with a known listing on each venue. */
 export const BLOOMBERG_MARKETS: Readonly<Record<string, BloombergMarket>> = {
   US: US_COMPOSITE,
   UV: US_COMPOSITE,
@@ -336,11 +319,8 @@ function normalizeTyped(raw: string): string {
 }
 
 /**
- * The one reader of a terminal's code: Reuters' (WFC.N) and Bloomberg's
- * (`VOD LN`, `JPM US Equity`, `SPX Index`, `EURUSD Curncy`, `CL1 Comdty`).
- * A Bloomberg equity code without its yellow key is read only in capitals.
- * Null for anything else, and for a market code no venue here answers to
- * (`unknownBloombergMarket` says which).
+ * The one reader of a terminal's code: Reuters' (WFC.N) and Bloomberg's (`VOD LN`, `JPM US Equity`,
+ * `SPX Index`, `EURUSD Curncy`, `CL1 Comdty`).
  */
 export function readTerminalListingCode(raw: string): TerminalListingCode | null {
   const typed = normalizeTyped(raw);
@@ -361,11 +341,8 @@ export interface UnknownBloombergMarket {
 }
 
 /**
- * A line written as a Bloomberg equity code whose market code no venue here
- * answers to (`AAPL GP`, `KO PG`, `AAPL ZZ Equity`, `SM PM`): one entry,
- * refused with a suggestion unless it is a company's name, never two
- * symbols. Without the yellow key only capitals count, so `Apple Co` stays a
- * name. Null for anything else.
+ * A line written as a Bloomberg equity code whose market code no venue here answers to (`AAPL GP`, `KO
+ * PG`, `AAPL ZZ Equity`, `SM PM`): one entry, refused with a suggestion unless it is a company's name, never two symbols.
  */
 export function unknownBloombergMarket(raw: string): UnknownBloombergMarket | null {
   const typed = normalizeTyped(raw);
@@ -375,6 +352,7 @@ export function unknownBloombergMarket(raw: string): UnknownBloombergMarket | nu
   const market = BLOOMBERG_MARKETS[marketWord.toUpperCase()];
   if (!bloombergRoot(rootWord) || !MARKET_CODE.test(marketWord) || (market && market.venues.length > 0)) return null;
   if (!code.yellowKey && !writtenAsCode(typed)) return null;
+  if (!code.yellowKey && readNearMissListing(typed) != null) return null;
   return {
     typed, symbol: rootWord.toUpperCase(), market: marketWord.toUpperCase(), keyed: !!code.yellowKey,
     ...market?.name ? { unquoted: market.name } : {},
@@ -398,16 +376,8 @@ export interface UnreadBloombergCode {
 }
 
 /**
- * A line written as a Bloomberg code with an index, currency, commodity or
- * government bond key that no symbol here is read from: one entry, refused
- * with a hint, never split into words or searched for as a company's name
- * (`MOVE Index` found a Stuttgart product named after the index, and
- * `GTJPY10Y Govt` split into GTJPY10Y and the GOVT fund). An index, a
- * commodity or a bond is one word before its key (`FTSE 100 Index` is a
- * name); a currency's code may carry its pricing source or tenor
- * (`USDJPY BGN Curncy`, `USDJPY 1M 25D RR Curncy`). The first word is in
- * capitals or has a digit, so `Gold Comdty` and `Nasdaq Index` stay names.
- * Null for anything else, and for a code `readTerminalListingCode` reads.
+ * A line written as a Bloomberg code with an index, currency, commodity or government bond key that no
+ * symbol here is read from: one entry, refused with a hint, never split into words or searched for as a company's name (`MOVE Index` found a Stuttgart product named after the index, and `GTJPY10Y Govt` split into GTJPY10Y and the GOVT fund).
  */
 export function unreadBloombergCode(raw: string): UnreadBloombergCode | null {
   const typed = normalizeTyped(raw);
@@ -432,11 +402,7 @@ export function isSearchOnlyVenue(exchange: string): boolean {
   return !!exchange && !isKnownExchangeCode(exchange);
 }
 
-/**
- * Company legal forms written after a name. Two words ending in one (`SAP SE`,
- * `SIEMENS AG`, `NESTLE SA`) look like a Bloomberg code, and SE is also
- * SIX Swiss's market code, so the name is looked up first.
- */
+/** Company legal forms written after a name. */
 const LEGAL_FORMS: ReadonlySet<string> = new Set([
   "AG", "SE", "SA", "NV", "AB", "AS", "BV", "KK", "OY", "CO", "PLC", "ASA", "OYJ", "SPA", "LTD", "INC", "CORP", "LLC",
   "GMBH", "KGAA", "BHD", "TBK", "PCL",
@@ -504,11 +470,6 @@ const SLASH_CLASS = /^([A-Z]{2,5})\/([A-Z])$/;
  */
 const HONG_KONG_CODE = /^(\d{1,5})(\.HKG?|:HKEX)$/;
 
-/** A Hong Kong code as the app keys it: four digits at least (0700, 3042, 83042). */
-function hongKongWorkingCode(digits: string): string | null {
-  const code = Number(digits);
-  return code > 0 ? String(code).padStart(4, "0") : null;
-}
 /** `6758.JP`, `MC.FP`: a symbol with a Bloomberg market code where a listing suffix goes. */
 const MARKET_SUFFIX = /^([A-Z0-9]{1,10})\.([A-Z]{2})$/;
 /**
@@ -521,29 +482,83 @@ const MARKET_SUFFIX_CODES: ReadonlySet<string> = new Set([
   "JP", "JT", "LN", "FP", "GY", "NA", "IM", "SM", "AU", "TT", "IN", "IB", "FH", "DC", "NO", "AV", "PW", "BB", "SJ", "MM", "BZ", "CT", "CV",
 ]);
 
+/** `SHY.US`, `BRK-B.US`: a US listing with the `.US` many data sites and downloads put after it. */
+const US_SUFFIX = /^([A-Z0-9][A-Z0-9.-]{0,9})\.US$/;
+/** `mbg-de`, `700-hk`, `bmw-de`: a listing suffix typed after a dash instead of a dot. Single-letter suffixes stay share classes (`BRK-B`). */
+const DASHED_LISTING_SUFFIX = /^([A-Z0-9][A-Z0-9.]{0,9})-([A-Z]{2,3})$/;
+/** US preferred stock series notation (`USB-PA`, `BAC-PL`, `BAC-PR`, `BAC-PS`): never rewrite to a foreign listing suffix. */
+const US_PREFERRED_DASH_SUFFIX = /^P[A-Z]$/;
+/** `vow3 de`, `bmw de`, `700 hk`: a listing suffix typed after a space instead of a dot. */
+const SPACED_LISTING_SUFFIX = /^([A-Z0-9][A-Z0-9.-]{0,9}) ([A-Z]{2,3})$/;
+/** Suffixes that collide with English words or other venues when typed lowercase after a space (`go to`, `what is`, `wall st`). */
+const SPACED_SUFFIX_WORDS: ReadonlySet<string> = new Set(["TO", "IS", "AT", "HE", "ST", "PR", "CN"]);
+/** Common English first words that should not be rewritten as tickers before a two-letter suffix. */
+const SPACED_FIRST_WORDS: ReadonlySet<string> = new Set([
+  "THE", "AND", "FOR", "WITH", "FROM", "THIS", "THAT", "WHAT", "HOW", "WHY", "WHO",
+  "ALL", "NEW", "TOP", "BEST", "BUY", "SELL", "GO", "UP", "BACK", "DUE", "OUT", "OPEN",
+  "BANK", "FUND", "BOND", "RATE", "NEWS", "PRICE", "STOCK", "INDEX", "YIELD", "OIL", "GOLD",
+]);
+
+function readListingSuffixNearMiss(typed: string, root: string, suffix: string): NearMissListing | null {
+  if (suffix === "HK" || suffix === "HKG") {
+    const hkCode = hongKongWorkingCode(root);
+    return hkCode ? { typed, symbol: `${hkCode}.HK` } : null;
+  }
+  const dotted = `${root}.${suffix}`;
+  return listingSuffixCandidate(dotted) ? { typed, symbol: dotted } : null;
+}
+
 /**
- * A symbol written nearly as a listing is (`700.HK`, `6758.JP`, `BRK/B`),
- * read as the working form (`0700.HK`, `6758.T`, `BRK-B`); a Hong Kong code
- * with HKEX's five digits (`03042.HK`, `00700:HKEX`) drops its leading zeros
- * (`3042.HK`, `0700:HKEX`). A Bloomberg market
+ * A symbol written nearly as a listing is (`700.HK`, `6758.JP`, `BRK/B`,
+ * `SHY.US`, `mbg-de`, `vow3 de`), read as the working form (`0700.HK`,
+ * `6758.T`, `BRK-B`, `SHY`, `MBG.DE`, `VOW3.DE`);
+ * a Hong Kong code with HKEX's five digits (`03042.HK`, `00700:HKEX`) drops
+ * its leading zeros (`3042.HK`, `0700:HKEX`). A Bloomberg market
  * code after the dot is that market's listing suffix (`MC.FP` is `MC.PA`),
  * `MARKET_SUFFIX_CODES` only, so `600519.SS` stays Shanghai. Null for
  * anything else.
  */
 export function readNearMissListing(raw: string): NearMissListing | null {
-  const typed = raw.trim();
+  const typed = normalizeTyped(raw);
   const upper = typed.toUpperCase();
   const slash = SLASH_CLASS.exec(upper);
   if (slash) return { typed, symbol: `${slash[1]}-${slash[2]}` };
+  // No venue's suffix is .US: a US listing is its bare symbol.
+  const us = US_SUFFIX.exec(upper);
+  if (us) return { typed, symbol: us[1]! };
   const hongKong = HONG_KONG_CODE.exec(upper);
   const code = hongKong ? hongKongWorkingCode(hongKong[1]!) : null;
   const suffix = hongKong?.[2] === ".HKG" ? ".HK" : hongKong?.[2];
   if (hongKong) return code && (code !== hongKong[1] || suffix !== hongKong[2]) ? { typed, symbol: `${code}${suffix}` } : null;
   const suffixed = MARKET_SUFFIX.exec(upper);
-  if (!suffixed || !MARKET_SUFFIX_CODES.has(suffixed[2]!) || tickerHasListingSuffix(upper)) return null;
-  const venue = BLOOMBERG_MARKETS[suffixed[2]!]!.venues[0]!;
-  const symbol = getListingSymbol(suffixed[1]!, venue);
-  return tickerHasListingSuffix(symbol) ? { typed, symbol } : null;
+  if (suffixed && MARKET_SUFFIX_CODES.has(suffixed[2]!) && !tickerHasListingSuffix(upper)) {
+    const venue = BLOOMBERG_MARKETS[suffixed[2]!]!.venues[0]!;
+    const symbol = getListingSymbol(suffixed[1]!, venue);
+    return tickerHasListingSuffix(symbol) ? { typed, symbol } : null;
+  }
+  const dashed = DASHED_LISTING_SUFFIX.exec(upper);
+  if (dashed && !tickerHasListingSuffix(upper) && !US_PREFERRED_DASH_SUFFIX.test(dashed[2]!)) {
+    const resolved = readListingSuffixNearMiss(typed, dashed[1]!, dashed[2]!);
+    if (resolved) return resolved;
+  }
+  const spaced = SPACED_LISTING_SUFFIX.exec(upper);
+  if (spaced && !endsInLegalForm(typed) && readTerminalListingCode(typed) == null) {
+    const [, root, spaceSuffix] = spaced as unknown as [string, string, string];
+    // Lowercase multi-letter names like `nestle sw` stay company-name searches; short ticker roots, digit roots (`vow3 de`, `700 hk`), and all-caps codes (`BMW DE`) rewrite.
+    const plausibleRoot = writtenAsCode(typed) || /\d/.test(root) || root.length <= 4;
+    if (plausibleRoot && !SPACED_FIRST_WORDS.has(root)) {
+      if (spaceSuffix === "SS") {
+        // Uppercase `VOLVB SS` is Stockholm (readTerminalListingCode above); Shanghai codes are 6 digits.
+        if (/^\d{6}$/.test(root)) return { typed, symbol: `${root}.SS` };
+        return null;
+      }
+      if (!SPACED_SUFFIX_WORDS.has(spaceSuffix) || writtenAsCode(typed) || /\d/.test(root)) {
+        const resolved = readListingSuffixNearMiss(typed, root, spaceSuffix);
+        if (resolved) return resolved;
+      }
+    }
+  }
+  return null;
 }
 
 /** `TYO:7203`, `LON:LSEG`, `NASDAQ:AAPL`: an exchange's code, a colon, then the symbol, as spreadsheets and quote sites write a listing. */
@@ -558,15 +573,18 @@ const VENUE_FIRST = /^([A-Z][A-Z0-9]{1,11}):([A-Z0-9][A-Z0-9.&-]{0,19})$/;
  * stay as typed, as does a ticker before a two-letter market code (`ICE:US`,
  * `ASX:AU`, `BSE:IN`, `AMS:SW`), the code it is written symbol first with.
  * A code that names several venues (`TSE:7203`) is kept for the listing to
- * settle. A prediction market's id (`KALSHI:...`) is not a listing. Null for
- * anything else.
+ * settle, as is a code Gloom Cloud reads as a venue the app has no code of
+ * (`IDX:BBCA`, as Google Sheets writes Jakarta's, is `BBCA:IDX`, which the
+ * listing reads as BBCA:JAKARTA). A prediction market's id (`KALSHI:...`) is
+ * not a listing. Null for anything else.
  */
 export function readVenueFirstListing(raw: string): NearMissListing | null {
   const typed = raw.trim();
   const match = VENUE_FIRST.exec(typed.toUpperCase());
   if (!match) return null;
   const [, code, symbol] = match as unknown as [string, string, string];
-  if (!isKnownExchangeCode(code) || isKnownExchangeCode(symbol) || isPredictionMarketExchange(code)) return null;
+  if (!(isKnownExchangeCode(code) || typedExchangeVenue(code)) || isKnownExchangeCode(symbol) || typedExchangeVenue(symbol)
+    || isPredictionMarketExchange(code)) return null;
   if (symbol.length === 2 && BLOOMBERG_MARKETS[symbol]) return null;
   return { typed, symbol: `${symbol}:${isSharedExchangeCode(code) ? code : canonicalExchange(code)}` };
 }

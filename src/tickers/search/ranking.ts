@@ -8,11 +8,11 @@ import { typedCoinPairListing } from "../../utils/crypto-pair";
 import { canonicalExchange, exchangeCodeVenues, isUsListingExchange, parsePublicTickerKey, typedExchangeCode } from "../../utils/exchanges";
 import { assetClassKeeps, assetClassMarketSymbol, instrumentClassCode, parseAssetClassQuery } from "./asset-classes";
 import { futuresContractByCode } from "../../market-data/futures-board";
-import { sameCompany } from "../company-name";
+import { legalForm, otherLegalFormCompany, sameCompany } from "../company-name";
 
 const FUND_TYPES = new Set(["ETF", "ETN", "ETP", "FUND", "MUTUALFUND", "CEF", "CLOSEDEND"]);
 const DERIVATIVE_TYPES = new Set(["OPT", "OPTION", "OPTIONS", "FUT", "FUTURE", "FUTURES", "PERP", "PERPETUAL", "WARRANT", "WARRANTS", "RIGHT", "RIGHTS"]);
-const EQUITY_TYPES = new Set(["STK", "STOCK", "EQUITY", "COMMONSTOCK", "COMMON STOCK", "ADR", "DEPOSITARY RECEIPT", "DEPOSITARYRECEIPT", "ORDINARYSHARES", "ORDINARY SHARES"]);
+const EQUITY_TYPES = new Set(["STK", "STOCK", "EQUITY", "COMMONSTOCK", "COMMON STOCK", "ADR", "DEPOSITARY RECEIPT", "DEPOSITARYRECEIPT", "ORDINARYSHARES", "ORDINARY SHARES", "REIT", "REAL ESTATE INVESTMENT TRUST"]);
 const COMPANY_NAME_SUFFIXES = new Set([
   "AG",
   "AKTIENGESELLSCHAFT",
@@ -84,19 +84,13 @@ const ASSET_HINT_MAP: Record<string, TickerSearchInstrumentClass> = {
 
 const SAVED_MATCH_BONUS = 900;
 /**
- * The symbol match rank of a benchmark future asked for by its commodity's name: above an exact symbol (4), so
- * the future leads and the company or fund of that ticker follows it. Several answer one name ("oil" is WTI,
- * then Brent) in the order the server sent them.
+ * The symbol match rank of a benchmark future asked for by its commodity's name: above an exact symbol
+ * (4), so the future leads and the company or fund of that ticker follows it.
  */
 const BENCHMARK_FUTURE_RANK = 5;
 /** What a benchmark future's own name is worth as a text match: an exact alias. */
 const BENCHMARK_FUTURE_NAME_SCORE = 8_000;
-/**
- * How many times more popular a company whose name only starts with the query
- * must be to lead one named exactly as typed. TSMC is searched about five
- * times as often as Taiwan Semiconductor Co.; Siemens Energy about as often as
- * Siemens AG, so there the exact name keeps leading.
- */
+/** How many times more popular a company whose name only starts with the query must be to lead one named exactly as typed. */
 const POPULARITY_LEAD_RATIO = 2;
 
 interface SearchQueryIntent {
@@ -166,7 +160,11 @@ function matchesQualifiedTicker(
     const pair = currencyPairCode(requested.symbol, requested.exchange);
     // A code that names several venues (TSE: Toronto or Tokyo) matches a row on any of them.
     const venues = exchangeCodeVenues(typedExchangeCode(normalized));
-    return (candidate.symbol === requested.symbol || (pair != null && currencyPairCode(candidate.symbol) === pair))
+    // A code the venue renamed is the line the server sent with it as an alias there: ROG:SWX is Roche's ROP:SWX.
+    // Another spelling of the row's own symbol (SHIB-USD for SHIB/USD) is no other code.
+    const renamed = !isCryptoInstrumentType(item.instrumentType) && !!item.searchAliases?.some((alias) =>
+      normalizeTickerSymbol(alias) === requested.symbol && compactSearchText(alias) !== compactSearchText(candidate.symbol));
+    return (candidate.symbol === requested.symbol || renamed || (pair != null && currencyPairCode(candidate.symbol) === pair))
       && exchanges.some((exchange) => venues.includes(canonicalExchange(exchange)));
   }
   if (isExplicitMarketSymbol(requested.symbol)) {
@@ -199,6 +197,10 @@ export function rankTickerSearchItems<T extends Pick<TickerSearchRankableItem, "
   // The rows the server sent for the whole query as a kind of fund ("spot bitcoin ETF" is IBIT, FBTC, ...)
   // carry it as a keyword: they answer it more than a fund whose name happens to hold the words.
   const categoryKeyword = assetClass ? normalizeSearchText(rawQuery) : "";
+  // A name typed with its legal form matches its lines however a venue spells the form ("Blue Owl Capital Corp"
+  // for "Blue Owl Capital Corporation"), and the same name under another form is another company, a near name.
+  const formFree = legalForm(intent.companyQuery) ? intent.companyQueryKey : "";
+  const otherForm = otherLegalFormCompany(intent.companyQuery, items.map((item) => item.detail.split("|")[0]));
 
   const ranked = (assetClass
     ? items.filter((item) => assetClassKeeps(assetClass.code, instrumentClassCode({
@@ -206,12 +208,10 @@ export function rankTickerSearchItems<T extends Pick<TickerSearchRankableItem, "
       instrumentType: item.instrumentType,
       symbol: item.symbol || item.label,
       exchange: item.exchangeLabel || item.right,
-    })))
+    })) || namesWholeQuery(item.detail.split("|")[0] ?? "", rawQuery))
     : items)
     .map((item, index) => {
       // A saved public key replaces its provider row during deduplication.
-      // Score its exact bare symbol like that row, retaining the saved identity
-      // and the resolver's stricter aliases outside this ranking projection.
       const listing = parsePublicTickerKey(item.symbol || item.label);
       const exactListingSymbol = listing.exchange && !isQualifiedTickerQuery(query)
         && listing.symbol === normalizeTickerSymbol(query) ? listing.symbol : null;
@@ -219,7 +219,7 @@ export function rankTickerSearchItems<T extends Pick<TickerSearchRankableItem, "
       const normalizedDetail = normalizeSearchText(item.detail);
       const normalizedRight = normalizeSearchText(item.right || "");
       const companyNameKey = getCompanyNameKey(item.detail);
-      const textQueries = [intent.normalizedQuery, intent.companyQuery].filter(Boolean);
+      const textQueries = [intent.normalizedQuery, intent.companyQuery, formFree].filter(Boolean);
       const labelScore = maxScoreForQueries(textQueries, normalizedLabel, {
         exact: 24_000,
         prefix: 18_000,
@@ -262,10 +262,10 @@ export function rankTickerSearchItems<T extends Pick<TickerSearchRankableItem, "
       const companyAliases = item.instrumentClass === "equity" && !(item.symbol || item.label).startsWith("^")
         ? item.nameAliases ?? []
         : [];
-      const companyMatchRank = Math.max(
+      const companyMatchRank = Math.min(Math.max(
         scoreCompanyNameMatch(intent, companyNameKey),
         ...companyAliases.map((alias) => scoreCompanyNameMatch(intent, normalizeCompanyName(alias))),
-      );
+      ), otherForm(item.detail.split("|")[0]) ? 2 : 3);
       return {
         item,
         index,
@@ -337,11 +337,7 @@ export function rankTickerSearchItems<T extends Pick<TickerSearchRankableItem, "
   promoteMuchMorePopularCompanies(filtered);
 
   type RankedEntry = (typeof ranked)[number];
-  // One exact symbol can name several companies (NET is Cloudflare in New York
-  // and Netcall in London). Saved listings come first, then each company ranks
-  // by its earliest listing position in the returned search order.
-  // Without this, a name that starts with the symbol (Netcall) or the boost for
-  // stocks over funds (GLD) put a thinly traded company first.
+  // One exact symbol can name several companies (NET is Cloudflare in New York and Netcall in London).
   const exactIssuerRank = new Map<string, number>();
   const exactIssuerKey = (entry: RankedEntry) => getIssuerGroupKey(entry.item.detail) || `item:${entry.index}`;
   // A lettered symbol is first its US listing, as the app resolves a bare symbol (`quote AAL` is American
@@ -663,6 +659,16 @@ function getItemSearchAliases(item: Pick<TickerSearchRankableItem, "label"> & Pa
   return aliases.length > 0 ? aliases : [item.label];
 }
 
+/**
+ * Whether a row's name has the words of a query in a run, a class code at its
+ * end included: "Blackstone Secured Lending Fund" is BXSL's name, a company's
+ * stock, whatever FUND reads as after a name.
+ */
+function namesWholeQuery(name: string, query: string): boolean {
+  const typed = normalizeSearchText(query);
+  return typed.includes(" ") && ` ${normalizeSearchText(name)} `.includes(` ${typed} `);
+}
+
 /** A row that answers only to a theme it was sent with (`searchKeywords`), below any name match. */
 const KEYWORD_MATCH_SCORE = 500;
 /** Every query word found somewhere in the row, in any order. */
@@ -844,6 +850,11 @@ export function answersToFutureName(
   ));
 }
 
+export function answersToFutureCode(item: Pick<TickerSearchRankableItem, "label"> & Partial<Pick<TickerSearchRankableItem, "symbol">>, query: string): boolean {
+  const future = futuresContractByCode(query);
+  return !!future && parsePublicTickerKey(item.symbol || item.label).symbol === future.symbol;
+}
+
 function scoreSymbolMatchRank(
   intent: SearchQueryIntent,
   item: Pick<TickerSearchRankableItem, "label"> & Partial<TickerSearchRankableItem>,
@@ -856,6 +867,7 @@ function scoreSymbolMatchRank(
   // The benchmark future of a commodity named as such leads even the symbol of that name (GOLD is
   // a company before it is a metal, and still follows right behind the future).
   if (answersToFutureName(item, intent.rawQuery)) return BENCHMARK_FUTURE_RANK;
+  if (answersToFutureCode(item, intent.rawQuery)) return 2;
   if (isCryptoInstrumentType(item.instrumentType)) return 0;
   if (isExplicitMarketSymbol(item.symbol || item.label)) return 0;
   if (!intent.normalizedQuery && !intent.compactQuery) return 0;

@@ -6,7 +6,7 @@ import {
 import type { AppTickerRepositoryPort } from "../../core/app-service-ports";
 import { openFormModal } from "../../components/form-modal";
 import { t } from "../../i18n";
-import { openBrokerAddFlow } from "../../plugins/builtin/broker-manager/add-request";
+import { openBrokerAddFlow } from "../../plugins/builtin/broker/broker-manager/add-request";
 import { getPanelFocusTarget } from "../../core/state/app/layout";
 import { getVisiblePaneCycleOrder } from "../../components/layout/pane/cycle-order";
 import {
@@ -15,7 +15,7 @@ import {
   restoreShellHiddenPanes,
 } from "../../components/layout/shell/visible-layout";
 import { applyPluginToggles } from "../../plugins/ownership";
-import { setLayoutManagerDispatch } from "../../plugins/builtin/layout-manager";
+import { setLayoutManagerDispatch } from "../../plugins/builtin/app/layout-manager";
 import { setMarketplaceHost } from "../../plugins/marketplace/store";
 import { deactivatePluginForRemoval } from "../../plugins/marketplace/deactivation";
 import type { InstalledPlugin } from "../../plugins/marketplace/model";
@@ -36,8 +36,6 @@ import type { PluginRegistry } from "../../plugins/registry";
 import { PluginOffError, notifyPluginOff } from "../../plugins/plugin-off";
 import { reportCrash } from "../../telemetry/crash-reports";
 import { recordFunctionOpen, usageFunctionForPane } from "../../telemetry/usage-counts";
-import { captureAttentionAction } from "../../telemetry/attention-counts";
-import { publicTickerKey } from "../../utils/exchanges";
 import {
   resolveTickerNavigationReplacementPane,
   shouldFocusTickerNavigationTarget,
@@ -68,6 +66,7 @@ import { instrumentFromTicker } from "../../market-data/request-types";
 import { tickerInstrumentLabel } from "../../tickers/instrument-label";
 import { isDialogOpen } from "../../ui/dialog-stack";
 import { stableStringify } from "../../utils/hash";
+import { errorMessage } from "../../utils/errors";
 
 // Registry callbacks are rebound on renders. Request ownership must survive
 // that rebinding, while separate source panes retain independent navigation.
@@ -105,6 +104,7 @@ interface BindAppPanePluginRegistryOptions {
     rawSymbol: string,
     publicOnly?: boolean,
     canPresentFeedback?: () => boolean,
+    exchange?: string,
   ) => Promise<TickerOpenTarget | null>;
   resolvePaneTarget: (paneId: string, layout?: LayoutConfig) => string | null;
   selectTickerInPane: (symbol: string, preferredPaneId?: string | null) => void;
@@ -233,7 +233,7 @@ export function bindAppPanePluginRegistry({
         placePaneInstance,
       });
     },
-    openPortablePaneShareAsync: async (payload) => {
+    openPortablePaneShareAsync: async (payload, options) => {
       if (isDetachedWindow) throw new Error("Open shared panes in the main window.");
       const materialized = materializeMarketplaceLayout(payload);
       const sharedPane = materialized.layout.instances[0];
@@ -249,7 +249,7 @@ export function bindAppPanePluginRegistry({
         paneId: instance.instanceId,
         state: materialized.paneState[instance.instanceId] ?? {},
       });
-      placePaneInstance(instance, paneDef, { placement: "floating" });
+      placePaneInstance(instance, paneDef, { placement: options?.placement ?? "floating" });
     },
     createPaneFromTemplate: (templateId, options) => {
       if (isDetachedWindow) return;
@@ -318,7 +318,6 @@ export function bindAppPanePluginRegistry({
         notifyPluginOff(pluginRegistry, new PluginOffError(researchOwner, rawSymbol), () => pluginRegistry.navigateTicker(rawSymbol, options));
         return;
       }
-      const recordAttention = captureAttentionAction();
       recordFunctionOpen(usageFunctionForPane(pluginRegistry, TICKER_RESEARCH_PANE_ID));
       const sourcePaneId = options?.sourcePaneId ?? stateRef.current.focusedPaneId;
       const requests = tickerNavigationRequests.get(pluginRegistry) ?? new Map<string | null, symbol>();
@@ -342,7 +341,7 @@ export function bindAppPanePluginRegistry({
       });
       (async () => {
         try {
-          const target = await resolveOpenTickerTarget(rawSymbol, false, canPresentFeedback);
+          const target = await resolveOpenTickerTarget(rawSymbol, false, canPresentFeedback, options?.exchange);
           if (!target || !ownsDestination()) return;
           const symbol = target.symbol;
 
@@ -379,18 +378,16 @@ export function bindAppPanePluginRegistry({
             };
             persistLayout(nextLayout);
             focusIfStillOwned(detailPane.instanceId);
-            recordAttention(publicTickerKey(symbol, target.listing?.exchange ?? target.ticker.metadata.exchange), "des");
           } else if (shouldFocusTickerNavigationTarget({
             sourcePaneId,
             currentFocusedPaneId: stateRef.current.focusedPaneId,
             targetPaneId: null,
           })) {
             placePinnedTickerTarget(target, { floating: false });
-            recordAttention(publicTickerKey(symbol, target.listing?.exchange ?? target.ticker.metadata.exchange), "des");
           }
         } catch (err) {
           if (!canPresentFeedback()) return;
-          const message = err instanceof Error ? err.message : String(err);
+          const message = errorMessage(err);
           pluginRegistry.notify({ body: `Failed to navigate to ${rawSymbol}: ${message}`, type: "error" });
         } finally {
           if (ownsRequest()) requests.delete(sourcePaneId);
@@ -414,7 +411,8 @@ export function bindAppPanePluginRegistry({
   setMarketplaceHost({
     listInstalled: () => {
       const disabled = new Set(stateRef.current.config.disabledPlugins ?? []);
-      const externalById = new Map(listExternalPlugins().map((entry) => [entry.plugin.id, entry]));
+      // A skipped duplicate stands in under its folder's name, which can be the id of the copy that loads.
+      const externalById = new Map(listExternalPlugins().filter((entry) => !entry.duplicateOf).map((entry) => [entry.plugin.id, entry]));
       const installed: InstalledPlugin[] = [];
 
       for (const plugin of pluginRegistry.allPlugins.values()) {
@@ -444,13 +442,13 @@ export function bindAppPanePluginRegistry({
       // Entries that never registered — a broken import, or a plugin this
       // renderer cannot run. They are invisible everywhere else, which is
       // exactly why the marketplace has to show them.
-      for (const entry of externalById.values()) {
+      for (const entry of [...externalById.values(), ...listExternalPlugins().filter((candidate) => candidate.duplicateOf)]) {
         installed.push({
-          id: entry.plugin.id,
+          id: entry.duplicateOf ? `${entry.directory ?? entry.path} (duplicate)` : entry.plugin.id,
           name: entry.plugin.name,
           version: entry.plugin.version ?? "",
           ...(entry.plugin.description ? { description: entry.plugin.description } : {}),
-          toggleable: true,
+          toggleable: !entry.duplicateOf,
           enabled: !disabled.has(entry.plugin.id),
           source: "external",
           ...(entry.directory ? { directory: entry.directory, path: entry.path } : {}),
@@ -458,6 +456,7 @@ export function bindAppPanePluginRegistry({
           ...(entry.linked ? { linked: true } : {}),
           ...(entry.unsupportedTarget ? { unsupportedTarget: entry.unsupportedTarget } : {}),
           ...(entry.error ? { loadError: entry.error } : {}),
+          ...(entry.duplicateOf ? { duplicateOf: entry.duplicateOf } : {}),
           ...(entry.needsGloomberb ? { needsGloomberb: entry.needsGloomberb } : {}),
           ...(entry.needsRestart ? { needsRestart: true } : {}),
         });
@@ -497,7 +496,7 @@ export function bindAppPanePluginRegistry({
       try {
         await pluginRegistry.register(entry.plugin);
       } catch (error) {
-        upsertExternalPlugin({ ...entry, error: error instanceof Error ? error.message : String(error) });
+        upsertExternalPlugin({ ...entry, error: errorMessage(error) });
         reportCrash(error, { kind: "plugin", plugin: pluginId });
         throw error;
       }
@@ -524,20 +523,25 @@ export function bindAppPanePluginRegistry({
       removeExternalPlugin(pluginId, directory);
     },
     contributions: (pluginId) => {
+      // A bad entry is left out of the list: one plugin's mistake must not take the Plugins pane down.
+      const hasId = (id: unknown): id is string => typeof id === "string" && id !== "";
+      const text = (value: unknown, fallback: string) => typeof value === "string" && value !== "" ? value : fallback;
       // An unlisted function (`listed: false`) and a pane only it opens are left out, as of every list.
       const registered = pluginRegistry.getPluginPaneTemplateIds(pluginId)
+        .filter(hasId)
         .map((id) => ({ id, template: pluginRegistry.paneTemplates.get(id) }));
       const listedPaneIds = new Set(registered.flatMap(({ template }) => template && template.listed !== false ? [template.paneId] : []));
       const unlistedPaneIds = new Set(registered.flatMap(({ template }) => template?.listed === false && !listedPaneIds.has(template.paneId) ? [template.paneId] : []));
       const panes = pluginRegistry.getPluginPaneIds(pluginId)
+        .filter(hasId)
         .filter((id) => !unlistedPaneIds.has(id))
-        .map((id) => ({ id, name: pluginRegistry.panes.get(id)?.name ?? id }));
+        .map((id) => ({ id, name: text(pluginRegistry.panes.get(id)?.name, id) }));
       const templates = registered
         .filter(({ template }) => template?.listed !== false)
-        .map(({ id, template }) => ({ id, label: template?.label ?? id, ...(template?.shortcut?.prefix ? { prefix: template.shortcut.prefix } : {}) }));
+        .map(({ id, template }) => ({ id, label: text(template?.label, id), ...(template?.shortcut?.prefix ? { prefix: template.shortcut.prefix } : {}) }));
       const commands = [...pluginRegistry.commands.entries()]
-        .filter(([id]) => pluginRegistry.getCommandPluginId(id) === pluginId && !id.endsWith(":setup"))
-        .map(([id, command]) => ({ id, label: command.label, ...(command.shortcut ? { shortcut: command.shortcut } : {}) }));
+        .filter(([id]) => hasId(id) && pluginRegistry.getCommandPluginId(id) === pluginId && !id.endsWith(":setup"))
+        .map(([id, command]) => ({ id, label: text(command?.label, id), ...(command?.shortcut ? { shortcut: command.shortcut } : {}) }));
       const capabilities = pluginRegistry.capabilities.manifests()
         .filter((manifest) => pluginRegistry.getCapabilityPluginId(manifest.id) === pluginId).length;
       const broker = [...pluginRegistry.brokers.keys()].some((type) => pluginRegistry.getBrokerPluginId(type) === pluginId);

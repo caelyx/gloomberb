@@ -1,10 +1,10 @@
-import { resolveAssetDisplayKind } from "../market-data/market/format";
+import { quoteFormatOptions, resolveAssetDisplayKind } from "../market-data/market/format";
 import { hasValidQuoteObservationTime } from "../market-data/quotes/freshness";
 import { getActiveQuoteDisplay, getRegularSessionDisplay } from "../market-data/market/status";
 import type { HistorySession } from "../types/price-history";
-import { appendLiveQuotePoint, hasUnknownBondHistoryBasis } from "./chart-data";
+import { appendLiveQuotePoint, hasUnknownBondHistoryBasis, type CalendarPeriodVolumeCoverage } from "./chart-data";
 import type { LiveBarAccumulator } from "./live-bars";
-import { CHART_RESOLUTION_STEP_MS, type ManualChartResolution } from "./resolution";
+import { CHART_RESOLUTION_STEP_MS, type ChartBarSize, type ManualChartResolution } from "./resolution";
 import type { Quote, QuoteMetadata, TickerFinancials } from "../types/financials";
 import type { FredSeriesLoadResult } from "../sources/gloomberb-cloud/fred-series";
 import { fredSeriesAttribution } from "../sources/gloomberb-cloud/fred-attribution";
@@ -19,16 +19,18 @@ import {
   valuationCurrencyWarning,
   valuationPriceIssues,
 } from "./fundamentals";
-import { extractSecuritySeries } from "./market";
+import { extractSecuritySeries, marketSeriesFrequency } from "./market";
+import type { ValuationCurrencyContext } from "./valuation-currency";
 import { activeStudyInputSeriesIds } from "./studies/resolve";
 import { reportingCurrencySeries } from "./reporting-currency";
-import { compareChartQuoteRecency } from "./live-quotes";
-import { marketSeriesFrequency } from "./market";
+import { chartBellPairOf, compareChartQuoteRecency } from "./live-quotes";
 import { canonicalExchange, resolveExchangeTimeZone } from "../utils/exchanges";
 import { futuresGenericCaption, futuresGenericListing, futuresListingPriceBasis } from "../utils/futures-generic";
 import { contractPriceUnit, currencyPairPriceUnit } from "./price-units";
 import { INDEX_POINTS_UNIT, INDEX_MEMBERS_VOLUME_LABEL, isIndexLevel } from "../market-data/market/index-level";
 import { classifyInstrumentType, kindFromListingSyntax } from "../tickers/instrument-kind";
+import { isYieldIndexSymbol } from "../tickers/index-roots";
+import { toBasisPoints } from "../utils/basis-points";
 import { isOhlcSeriesStyle } from "./spec";
 import { SERIES_COLORS } from "../theme/series-colors";
 import type {
@@ -40,23 +42,27 @@ import type {
 import { instrumentLabel } from "./resolve-context";
 import { finiteDate } from "./chart-bounds";
 
-// A series that fails to load keeps its place with no observations. Dropping it
-// made a series the user had added disappear from the legend while it still sat
-// in the series editor, with nothing on screen to explain the difference.
-export function unloadableSeries(spec: ChartSeriesSpec, index: number, warning: string): ResolvedSeries {
+// A series that fails to load keeps its place with no observations.
+export function unloadableSeries(spec: ChartSeriesSpec, index: number, warning: string, listing?: TickerFinancials,
+  contractUnit?: string | null): ResolvedSeries {
   const field = spec.source.kind === "security" ? getTimeSeriesField(spec.source.fieldId) : undefined;
   const label = spec.source.kind === "security"
     ? `${instrumentLabel(spec.source)} ${field?.seriesLabel ?? field?.shortLabel ?? spec.source.fieldId.split(".").at(-1) ?? "Series"}`
     : spec.source.kind === "economic"
       ? `FRED ${spec.source.seriesId}`
       : spec.source.seriesId;
+  // The unit the series would have had, from its quote or, without one, its symbol (^VIX is points): never the
+  // field's bare "currency" template, which named no unit at all.
+  const shaped = spec.source.kind === "security" && field?.unit.startsWith("currency")
+    ? baseSecuritySeries(spec, { ...(listing ?? emptyFinancials()), priceHistory: [] }, index, null, listing?.quoteMetadata, contractUnit) : null;
+  const unit = shaped ? /currency|^unknown$/.test(shaped.unit) ? "" : shaped.unit : field?.unit ?? "";
   return {
     id: spec.id,
     label: spec.label?.trim() || label,
     legendContext: spec.label?.trim() ? undefined : field?.seriesLabel ?? field?.shortLabel,
     color: spec.color ?? SERIES_COLORS[index % SERIES_COLORS.length]!,
-    unit: field?.unit ?? "",
-    unitGroup: field?.unitGroup ?? "unknown",
+    unit,
+    unitGroup: shaped?.unitGroup ?? field?.unitGroup ?? "unknown",
     nativeFrequency: field?.nativeFrequency ?? "daily",
     dataShape: field?.dataShape ?? "scalar",
     style: spec.style,
@@ -97,19 +103,31 @@ export function mergeHistory(
   exchange?: string,
   appendQuote = true,
   assetCategory?: string,
-  live?: { bars: LiveBarAccumulator; since?: number; session?: HistorySession; extendedHours?: boolean },
+  live?: {
+    bars?: LiveBarAccumulator;
+    since?: number;
+    session?: HistorySession;
+    volumeCoverage?: CalendarPeriodVolumeCoverage;
+    extendedHours?: boolean;
+    bellPair?: readonly [Quote, Quote];
+  },
 ): TickerFinancials {
   const base = financials ?? emptyFinancials();
   const quote = latestQuote(base.quote, quoteOverride);
   const unknownHistoryBasis = hasUnknownBondHistoryBasis(quote, assetCategory, base.quoteMetadata?.instrumentType);
-  if (!appendQuote || unknownHistoryBasis) return { ...base, quote, priceHistory: history };
+  if (!appendQuote || unknownHistoryBasis) {
+    const priceHistory = liveBarResolution === "1wk" || liveBarResolution === "1mo"
+      ? appendLiveQuotePoint(history, undefined, { now, mode: "ohlc", resolution: liveBarResolution,
+        exchange: exchange || quote?.listingExchangeName || quote?.exchangeName }) : history;
+    return { ...base, quote, priceHistory };
+  }
   // Market bars fold every observed quote into the forming bar; other series
   // price their latest point from the current quote alone.
-  const priceHistory = live && liveBarResolution
-    ? live.bars.apply(history, quote, { now, resolution: liveBarResolution, exchange, liveSince: live.since, session: live.session,
-      extendedHours: live.extendedHours })
+  const priceHistory = live?.bars && liveBarResolution
+    ? live.bars.apply(history, quote, { now, resolution: liveBarResolution, exchange, assetCategory, liveSince: live.since, session: live.session,
+      volumeCoverage: live.volumeCoverage, extendedHours: live.extendedHours }, live.bellPair ?? chartBellPairOf(quoteOverride))
     : appendLiveQuotePoint(history, quote, liveBarResolution
-      ? { now, mode: "ohlc", resolution: liveBarResolution, exchange }
+      ? { now, mode: "ohlc", resolution: liveBarResolution, exchange, extendedHours: live?.extendedHours, assetCategory, volumeCoverage: live?.volumeCoverage }
       : { now });
   return { ...base, quote, priceHistory };
 }
@@ -137,6 +155,12 @@ function barMovePercent(bar: TimeSeriesPoint | undefined, reference: number): nu
   return reference > 0 && typeof close === "number" && Number.isFinite(close) ? (close / reference - 1) * 100 : undefined;
 }
 
+function barMoveBasisPoints(bar: TimeSeriesPoint | undefined, reference: number): number | undefined {
+  const close = bar?.close ?? bar?.value;
+  return typeof close === "number" && Number.isFinite(close) && Number.isFinite(reference)
+    ? toBasisPoints(close - reference, 1) : undefined;
+}
+
 /**
  * A bar's move from the close a quote's change is measured from (its price less
  * its change), in percent; the quote's own percent when the quote states no
@@ -156,7 +180,9 @@ function barChangePercent(bar: TimeSeriesPoint | undefined, display: { price: nu
  */
 export function withPriorClose(series: ResolvedSeries, priorClose: number): ResolvedSeries {
   const move = series.latestChangePercent === undefined ? undefined : barMovePercent(series.points.at(-1), priorClose);
-  return { ...series, priorClose, ...move !== undefined ? { latestChangePercent: move } : {} };
+  const basisPoints = series.latestChangeBasisPoints === undefined ? undefined : barMoveBasisPoints(series.points.at(-1), priorClose);
+  return { ...series, priorClose, ...move !== undefined ? { latestChangePercent: move } : {},
+    ...basisPoints !== undefined ? { latestChangeBasisPoints: basisPoints } : {} };
 }
 
 export function baseSecuritySeries(
@@ -168,12 +194,12 @@ export function baseSecuritySeries(
   /** What a futures contract's price counts ("USD / gallon"), from its terms. */
   contractUnit?: string | null,
   /** The bars run into pre-market and after-hours trading. */
-  { extendedHours = false }: { extendedHours?: boolean } = {},
+  { extendedHours = false, currencies, barSize }: { extendedHours?: boolean; currencies?: ValuationCurrencyContext; barSize?: ChartBarSize } = {},
 ): ResolvedSeries | null {
   if (spec.source.kind !== "security") return null;
   const field = getTimeSeriesField(spec.source.fieldId);
   if (!field) return null;
-  const points = extractSecuritySeries(financials, spec.source);
+  const points = extractSecuritySeries(financials, spec.source, currencies, barSize ?? marketResolution);
   const valuationFallback = dailyValuationFallbackPeriod(financials, spec.source);
   const unreportedPeriod = points.length === 0 ? unreportedStatementPeriod(financials, spec.source) : null;
   const notMeaningful = valuationNotMeaningful(financials, spec.source);
@@ -215,8 +241,11 @@ export function baseSecuritySeries(
     ? futuresListingPriceBasis(spec.source.instrument.symbol, spec.source.instrument.exchange) : null;
   // An index's level is points too, never the currency its members trade in.
   const indexLevel = field.unitGroup === "price" && isMarketFieldId(field.id)
-    && isIndexLevel(financials.quote?.instrumentType || quoteMetadata?.instrumentType);
-  const genericUnit = genericBasis === "points" || indexLevel ? INDEX_POINTS_UNIT : genericBasis === "thirty-seconds" ? "32nds" : null;
+    && (isIndexLevel(financials.quote?.instrumentType || quoteMetadata?.instrumentType)
+      // Before its quote says so, an index's symbol does (^VIX).
+      || !(financials.quote?.instrumentType || quoteMetadata?.instrumentType) && instrumentKind === "index");
+  const yieldIndex = field.unitGroup === "price" && isMarketFieldId(field.id) && isYieldIndexSymbol(spec.source.instrument.symbol);
+  const genericUnit = yieldIndex ? "%" : genericBasis === "points" || indexLevel ? INDEX_POINTS_UNIT : genericBasis === "thirty-seconds" ? "32nds" : null;
   // A future's price in a currency counts what its contract terms say: heating
   // oil is USD / gallon and crude USD / barrel, which a bare USD does not tell apart.
   const statedUnit = !genericUnit && unitTemplate === "currency" ? contractPriceUnit(contractUnit, currency) : null;
@@ -226,6 +255,7 @@ export function baseSecuritySeries(
     ? currencyPairPriceUnit(spec.source.instrument.symbol, spec.source.instrument.exchange, currency) : null;
   const unit = field.id === "market.volume" ? volumeUnit ?? ""
     : statedUnit ?? genericUnit ?? pairUnit
+      ?? (instrumentKind === "future" && unitTemplate === "currency" ? "unknown" : null)
       ?? (unitTemplate.startsWith("currency") && currency ? unitTemplate.replace("currency", currency) : unitTemplate);
   const currencyUnitGroup = genericUnit ? `${field.unitGroup}:${genericUnit}`
     : unknownBondBasis && field.unitGroup === "price" ? "price:unknown"
@@ -264,10 +294,17 @@ export function baseSecuritySeries(
   const display = marketField && field.unit.startsWith("currency")
     && !unknownBondBasis
     && financials.quote && hasValidQuoteObservationTime(financials.quote)
-    ? (extendedHours ? getActiveQuoteDisplay(financials.quote) : getRegularSessionDisplay(financials.quote))
+    ? (extendedHours && !yieldIndex ? getActiveQuoteDisplay(financials.quote) : getRegularSessionDisplay(financials.quote))
     : null;
-  const latestChangePercent = display ? barChangePercent(points.at(-1), display) : undefined;
-  const priceIssues = valuationPriceIssues(financials, spec.source);
+  const latestChangePercent = display && !yieldIndex ? barChangePercent(points.at(-1), display) : undefined;
+  const latestChangeBasisPoints = yieldIndex && spec.transform === "raw" && display?.change != null && Number.isFinite(display.change)
+    ? barMoveBasisPoints(points.at(-1), display.price - display.change) ?? toBasisPoints(display.change, 1) : undefined;
+  const fieldLabel = field.id === "market.volume" && volumeBasis ? INDEX_MEMBERS_VOLUME_LABEL
+    : yieldIndex ? field.id === "market.ohlcv" ? "Yield" : `${field.shortLabel} Yield` : field.seriesLabel ?? field.shortLabel;
+  const priceIssues = valuationPriceIssues(financials, spec.source, currencies);
+  // A listing whose tick is finer than its currency's minor unit (an HKEX fund's 0.002) prints its prices to the tick.
+  const listingTickTable = marketField && field.unitGroup === "price" && !unknownBondBasis
+    ? quoteFormatOptions(financials.quote).listingTickTable : undefined;
   // A source with closes only, such as a generic future, has flat bars (open,
   // high and low filled from the close): nothing to draw as candles.
   const closesOnly = marketField && points.length > 1
@@ -275,22 +312,22 @@ export function baseSecuritySeries(
   return {
     id: spec.id,
     label: spec.label?.trim() || (generic ? futuresGenericCaption(generic)
-      : `${symbol} ${field.id === "market.volume" && volumeBasis ? INDEX_MEMBERS_VOLUME_LABEL : field.seriesLabel ?? field.shortLabel}`),
-    legendContext: spec.label?.trim() || generic ? undefined
-      : field.id === "market.volume" && volumeBasis ? INDEX_MEMBERS_VOLUME_LABEL : field.seriesLabel ?? field.shortLabel,
+      : `${symbol} ${fieldLabel}`),
+    legendContext: spec.label?.trim() || generic ? undefined : fieldLabel,
     color: spec.color ?? SERIES_COLORS[index % SERIES_COLORS.length]!,
     unit,
     unitGroup: currencyUnitGroup,
     ...(statedUnit ? { statedUnit } : {}),
     priceAssetCategory: marketField && field.unitGroup === "price" && !unknownBondBasis
       ? financials.quote?.instrumentType || quoteMetadata?.instrumentType : undefined,
+    ...(listingTickTable ? { priceListingTickTable: listingTickTable } : {}),
     volumeUnit,
     ...(volumeBasis ? { volumeBasis } : {}),
     ...(priceIssues.length ? { valuationPriceIssues: priceIssues } : {}),
     warning: [valuationFallback ? "Release dates unavailable; showing reported periods." : undefined,
       notMeaningful ? `N/M: ${notMeaningful.reason} (period to ${notMeaningful.asOf}).` : undefined,
       field.id === "market.volume" && !volumeUnit && !volumeBasis && points.some((point) => Number.isFinite(point.value) && point.value !== 0)
-        ? "Volume unit unknown." : statementCurrency?.warning ?? valuationCurrencyWarning(financials, spec.source)].filter(Boolean).join(" ") || undefined,
+        ? "Volume unit unknown." : statementCurrency?.warning ?? valuationCurrencyWarning(financials, spec.source, currencies)].filter(Boolean).join(" ") || undefined,
     nativeFrequency: marketField ? marketSeriesFrequency(spec.source, marketResolution)
       : valuationFallback ?? (spec.source.period && spec.source.period !== "auto" ? spec.source.period : field.nativeFrequency),
     ...(unreportedPeriod ? { unreportedPeriod } : {}),
@@ -318,6 +355,7 @@ export function baseSecuritySeries(
     latestChangePercent: typeof latestChangePercent === "number" && Number.isFinite(latestChangePercent)
       ? latestChangePercent
       : undefined,
+    ...(latestChangeBasisPoints !== undefined ? { latestChangeBasisPoints } : {}),
     points,
   };
 }
@@ -387,7 +425,8 @@ export function baseCapabilitySeries(
     const date = finiteDate(point.date as unknown as string | Date | undefined);
     const observedAt = finiteDate(point.observedAt as unknown as string | Date | undefined) ?? date;
     const availableAt = finiteDate(point.availableAt as unknown as string | Date | undefined) ?? undefined;
-    return date && observedAt ? [{ ...point, date, observedAt, ...(availableAt ? { availableAt } : {}) }] : [];
+    const barStart = finiteDate(point.barStart) ?? undefined;
+    return date && observedAt ? [{ ...point, date, observedAt, availableAt, barStart }] : [];
   });
   return {
     ...loaded,

@@ -1,12 +1,8 @@
 import type { NativeFrameCapture } from "../ui/host";
 import { displayWidth } from "../utils/format";
 
-/**
- * At most this much of a pane's text goes with a question: a summary of what
- * it shows, not a dump. It leaves room in the terminal context Gloom reads,
- * which keeps 2,000 characters of it.
- */
-export const PANE_TEXT_MAX_CHARS = 1_500;
+/** At most this much of a pane's text goes with a question: a summary of what it shows, not a dump. */
+const PANE_TEXT_MAX_CHARS = 1_500;
 const PANE_TEXT_MAX_LINES = 50;
 
 export interface CellRect {
@@ -22,11 +18,10 @@ const LEADING_EDGE = /^[│┃║▏▕]\s?/u;
 const TRAILING_EDGE = /\s?[│┃║▏▕█▐▌░▒▓]+$/u;
 
 /**
- * A pane's text, trimmed to what it says: no frame edges, rules or trailing
- * blanks, runs of padding cut to two spaces so columns stay apart, blank
- * lines folded, and the whole bounded. Null when nothing is left.
+ * A pane's text, trimmed to what it says: no frame edges, rules or trailing blanks, runs of padding
+ * cut to two spaces so columns stay apart, blank lines folded, and the whole bounded.
  */
-export function normalizePaneText(raw: string): string | null {
+function normalizePaneText(raw: string): string | null {
   const lines: string[] = [];
   let blank = false;
   for (const rawLine of raw.split(/\r?\n/)) {

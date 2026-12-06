@@ -38,7 +38,7 @@ interface CliServicesOptions {
   externalPlugins?: LoadedExternalPlugin[];
 }
 
-export async function ensureCliServicesReady<T extends { ready: Promise<unknown>; destroy(): void }>(
+async function ensureCliServicesReady<T extends { ready: Promise<unknown>; destroy(): void }>(
   services: T,
 ): Promise<T> {
   try {
@@ -82,16 +82,7 @@ function isUnreadableConfig(configFile: string): boolean {
   }
 }
 
-/**
- * The data folder and config a command works with. The first command on a new
- * profile creates them with the same `initDataDir` a first launch of the
- * terminal or desktop app runs, so the CLI works before the app was ever
- * opened. That config leaves onboarding unfinished, so the app's first launch
- * still walks through it.
- *
- * A config.json that is there but does not parse would be replaced with
- * defaults by that, so the command fails instead and leaves it for the user.
- */
+/** The data folder and config a command works with. */
 async function openCliDataDir(): Promise<{ dataDir: string; config: AppConfig; created: boolean }> {
   const recorded = await getDataDir();
   if (recorded && existsSync(recorded)) {

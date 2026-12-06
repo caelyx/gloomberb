@@ -1,6 +1,5 @@
-import { Box, Text, Textarea, useUiHost } from "../../ui";
+import { Box, Text, Textarea, useUiHost, type TextareaRenderable } from "../../ui";
 import { type ComponentType, type ReactNode, type RefObject } from "react";
-import { type TextareaRenderable } from "../../ui";
 import { colors, placeholderText } from "../../theme/colors";
 import { useRemoteUiNode } from "../../remote/semantic-tree";
 import { remoteStringValue } from "../../remote/semantic-helpers";
@@ -21,11 +20,10 @@ export interface MessageComposerProps {
   onSubmit?: () => void;
   keyBindings?: Array<Record<string, unknown>>;
   wrapText?: boolean;
-  /**
-   * Desktop and web: a control at the end of the field, such as an attach
-   * button. The terminal draws only the field.
-   */
+  /** Desktop and web: a control at the end of the field, such as an attach button. */
   accessory?: ReactNode;
+  /** Desktop and web: no rule above the field and no fill of its own, for a field drawn on a surface the caller gives it. */
+  bare?: boolean;
 }
 
 export interface MessageComposerBlockHeightOptions {
@@ -63,6 +61,7 @@ export function MessageComposer({
   keyBindings,
   wrapText = false,
   accessory,
+  bare,
 }: MessageComposerProps) {
   useRemoteUiNode({
     role: "message-composer",
@@ -104,6 +103,7 @@ export function MessageComposer({
         keyBindings={keyBindings}
         wrapText={wrapText}
         accessory={accessory}
+        bare={bare}
       />
     );
   }

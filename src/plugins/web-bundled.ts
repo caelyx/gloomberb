@@ -13,7 +13,12 @@
  * catalog stays installable on the desktop and in the terminal as before.
  */
 export const WEB_BUNDLED_PLUGIN_PACKAGES = [
+  "gloom-alt-data",
+  "gloom-bio",
+  "gloom-gov",
+  "gloom-map",
   "gloom-polls",
+  "gloom-power",
   "gloom-prediction-markets",
   // Private deployment additions (downstream), vendored under vendor/ by
   // scripts/vendor-plugin.sh rather than installed.
@@ -25,13 +30,7 @@ export const WEB_BUNDLED_PLUGIN_PACKAGES = [
   "gloom-quantum",
 ] as const;
 
-/**
- * One compiled plugin, as the build hands it to the browser.
- *
- * The identity is repeated here rather than read from the module because it is
- * needed before the module loads, and especially when it fails to: that is the
- * case where the marketplace has to name the plugin that broke.
- */
+/** One compiled plugin, as the build hands it to the browser. */
 export interface WebBundledPluginDescriptor {
   id: string;
   name: string;

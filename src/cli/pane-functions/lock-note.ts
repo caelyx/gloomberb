@@ -1,6 +1,7 @@
 import { refusedLock } from "../../plugins/builtin/shared/cloud-denied";
 import { lockNoteReason } from "../../plugins/builtin/shared/pro-lock-note";
 import { cliTerminalWidth, wrapText } from "../../utils/cli-output";
+import { withoutControlCharacters } from "../../utils/untrusted-text";
 import { reportFooterLines } from "../report-tables";
 import type { HeadlessPaneContext } from "../../types/headless";
 import type { PaneFunctionReport } from "./report";
@@ -18,13 +19,8 @@ export function lockNoteLines(note: string): string[] {
 }
 
 /**
- * What a headless report prints when the server refused its read behind a
- * wall, as the rendered view of the same pane prints that wall: the pane's
- * `reportLockNote`, no source line and `locked` in JSON. The refusal may be
- * the error itself or the cause of the one a headless read wrote for it
- * (`explainRefusal`). Null when the error is no such refusal or the pane has
- * no note, and the error stands. The context lets the note check the free
- * route it names.
+ * What a headless report prints when the server refused its read behind a wall, as the rendered view
+ * of the same pane prints that wall: the pane's `reportLockNote`, no source line and `locked` in JSON.
  */
 export async function lockedHeadlessReport(
   resolved: ResolvedPaneFunction,
@@ -53,7 +49,7 @@ export async function lockedHeadlessReport(
       reason,
       locked: gate,
     },
-    text: [resolved.label, "", ...lockNoteLines(note), "", LOCKED_VIEW_NOTE].join("\n"),
+    text: withoutControlCharacters([resolved.label, "", ...lockNoteLines(note), "", LOCKED_VIEW_NOTE].join("\n")),
     tables: { tables: [], footer: reportFooterLines({ incomplete: reason, notes: [LOCKED_VIEW_NOTE] }) },
   };
 }

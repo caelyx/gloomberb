@@ -1,23 +1,12 @@
 import { useCallback, useRef } from "react";
-import { useAppDispatch, usePaneInstance } from "../../../state/app/context";
+import { useFocusOwningPane } from "../../../state/app/context";
 import type { DataTableProps, DataTableVisibleRange } from "./types";
 import { resolveDataTableVisibleRange, sameVisibleRange } from "./visible-range";
 
 /** Focuses the pane that owns the table, as every click inside it does. */
-export function useFocusOwningPane(): () => void {
-  const dispatch = useAppDispatch();
-  const paneInstanceId = usePaneInstance()?.instanceId ?? null;
-  return useCallback(() => {
-    if (!paneInstanceId) return;
-    dispatch({ type: "FOCUS_PANE", paneId: paneInstanceId });
-  }, [dispatch, paneInstanceId]);
-}
+export { useFocusOwningPane };
 
-/**
- * Reports the rows in view through `onVisibleRangeChange`, once per change of
- * the range or of `visibleRangeKey`. Each renderer measures its own scroll
- * offset and viewport, in pixels or cells, and passes the row size to match.
- */
+/** Reports the rows in view through `onVisibleRangeChange`, once per change of the range or of `visibleRangeKey`. */
 export function useVisibleRangeEmitter({
   itemCount,
   visibleRangeKey,

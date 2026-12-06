@@ -1,13 +1,12 @@
 import type { CommandBarFieldValue, CommandBarWorkflowField } from "./types";
 import type { AppConfig } from "../../../types/config";
-import type { TickerRecord } from "../../../types/ticker";
+import type { TickerRecord, TickerPosition } from "../../../types/ticker";
 import { t, tf } from "../../../i18n";
 import { getManualPortfolioPositionPrefill, type ManualPortfolioPositionPrefill } from "../../../portfolio/manual-lots";
 import { isManualPortfolio, positionQuantityLabel, resolveManualPositionCurrency } from "../../../portfolio/mutations";
 import { futuresLotCurrency, isFuturesTicker } from "../../../portfolio/futures-positions";
 import { sameCurrency } from "../../../portfolio/position-metrics";
 import { resolvePortfolioTotalsCurrency } from "../../../portfolio/totals-currency";
-import type { TickerPosition } from "../../../types/ticker";
 import { DATE_FIELD_EXAMPLES } from "../../../utils/calendar-date";
 import { US_CENTS } from "../../../utils/currency-units";
 
@@ -29,11 +28,8 @@ interface ManualPortfolioPositionWorkflowOptions {
 }
 
 /**
- * What the Purchase Date and Cost FX fields start from for a holding: its
- * date (several lots, their earliest) and the rate its cost was bought at
- * into the portfolio's currency (several, weighted by cost). Saving them
- * unchanged keeps what the lots have; a rate into another currency is kept
- * without being shown.
+ * What the Purchase Date and Cost FX fields start from for a holding: its date (several lots, their
+ * earliest) and the rate its cost was bought at into the portfolio's currency (several, weighted by cost).
  */
 export function positionCostTermsPrefill(position: TickerPosition | null | undefined, portfolioCurrency: string): { dateAcquired: string; costFx: string } {
   const rate = position?.costFxRate;

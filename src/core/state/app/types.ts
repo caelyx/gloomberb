@@ -95,10 +95,7 @@ export interface AppState {
   focusedPaneId: string | null;
   previousFocusedPaneId: string | null;
   paneState: Record<string, PaneRuntimeState>;
-  /**
-   * The tickers of panes in another desktop window that panes here follow,
-   * by pane id. Set by the desktop process; absent everywhere else.
-   */
+  /** The tickers of panes in another desktop window that panes here follow, by pane id. */
   linkedTickers?: Record<string, string>;
   recentTickers: string[];
   commandBarOpen: boolean;
@@ -113,17 +110,21 @@ export interface AppState {
   initialized: boolean;
   statusBarVisible: boolean;
   inputCaptured: boolean;
+  inputCaptureOwners?: ReadonlySet<object>;
   updateAvailable: ReleaseInfo | null;
   updateProgress: UpdateProgress | null;
   updateCheckInProgress: boolean;
   updateNotice: string | null;
   layoutHistory: Record<number, LayoutHistoryEntry>;
-  /**
-   * The pane-state keys set in this session, by pane id, as opposed to
-   * restored with the workspace (see `pane-choices.ts`). Session only: never
-   * saved and never sent to another window.
-   */
+  /** The pane-state keys set in this session, by pane id, as opposed to restored with the workspace (see `pane-choices.ts`). */
   paneChoices?: Record<string, Readonly<Record<string, true>>>;
+  /** Panes at work that a layout change must not cut off: an Ask Gloom answer still coming in, with the tool calls it runs. */
+  busyPaneIds?: ReadonlySet<string>;
+  /**
+   * The full view that has the window in place of the active layout (`src/full-views/registry.ts`), which
+   * stays as it is behind it. Null or absent while a layout shows.
+   */
+  activeFullViewId?: string | null;
 }
 
 export type AppAction =
@@ -172,7 +173,7 @@ export type AppAction =
   | { type: "SET_UPDATE_NOTICE"; notice: string | null }
   /** Plugins switched on or off; `focusedPaneId` moves focus off a pane that just went hidden. */
   | { type: "SET_DISABLED_PLUGINS"; disabledPlugins: string[]; focusedPaneId?: string | null }
-  | { type: "SET_INPUT_CAPTURED"; captured: boolean }
+  | { type: "SET_INPUT_CAPTURED"; captured: boolean; owner?: object }
   /** @deprecated Only writes the unused `AppState.exchangeRates`. Use `useFxRatesMap`. */
   | { type: "SET_EXCHANGE_RATE"; currency: string; rate: number }
   /** @deprecated Only writes the unused `AppState.exchangeRates`. Use `useFxRatesMap`. */
@@ -206,11 +207,7 @@ export type AppAction =
   | { type: "DELETE_LAYOUT"; index: number }
   | { type: "RENAME_LAYOUT"; index: number; name: string }
   | { type: "DUPLICATE_LAYOUT"; index: number }
-  /**
-   * Moves a pane out of the active layout into a new layout of its own, named
-   * `name` (made unique), which becomes active. `sourceLayoutId` names the
-   * layout it left when that one has no id yet, so Move Back can find it.
-   */
+  /** Moves a pane out of the active layout into a new layout of its own, named `name` (made unique), which becomes active. */
   | { type: "MOVE_PANE_TO_NEW_LAYOUT"; paneId: string; name: string; sourceLayoutId: string }
   /** Returns a pane Move to New Layout moved to the layout it came from, which becomes active. */
   | { type: "MOVE_PANE_BACK"; paneId: string }
@@ -234,4 +231,10 @@ export type AppAction =
   | { type: "REPLACE_PANE_STATE"; paneId: string; state: PaneRuntimeState }
   /** The user chose this pane-state value now, even if it already holds what they chose (see `pane-choices.ts`). */
   | { type: "CHOOSE_PANE_STATE"; paneId: string; key: string }
-  | { type: "UPDATE_PANE_STATE"; paneId: string; patch: Partial<PaneRuntimeState> };
+  | { type: "UPDATE_PANE_STATE"; paneId: string; patch: Partial<PaneRuntimeState> }
+  /** The pane started or finished work a layout change must not cut off (`AppState.busyPaneIds`). */
+  | { type: "SET_PANE_BUSY"; paneId: string; busy: boolean }
+  /** Gives the window to a full view (`AppState.activeFullViewId`). */
+  | { type: "OPEN_FULL_VIEW"; id: string }
+  /** Gives the window back to the active layout. */
+  | { type: "CLOSE_FULL_VIEW" };

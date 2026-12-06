@@ -3,6 +3,8 @@ import { basename, join } from "path";
 import * as ResEdit from "resedit";
 import { buildShotView, packShotView, SHOT_VIEW_ARCHIVE } from "../src/cli/desktop-pane-shot-view";
 import { buildDesktopTuiBundle } from "./desktop-tui-bundle";
+import { buildUrlOpenRelay } from "./electrobun-url-open-relay";
+import { signUnsignedPrograms, windowsSigning } from "./windows-signing";
 
 type TargetOs = "darwin" | "linux" | "win";
 
@@ -84,22 +86,24 @@ function nativeFilesIn(dir: string): string[] {
 }
 
 function signNativeFiles(dir: string): void {
+  for (const file of nativeFilesIn(dir)) signNativeFile(file);
+}
+
+function signNativeFile(file: string): void {
   const developerId = process.env.ELECTROBUN_DEVELOPER_ID;
   if (process.platform !== "darwin" || !developerId) return;
 
-  for (const file of nativeFilesIn(dir)) {
-    const mode = statSync(file).mode;
-    chmodSync(file, mode | 0o755);
+  const mode = statSync(file).mode;
+  chmodSync(file, mode | 0o755);
 
-    const signed = Bun.spawnSync({
-      cmd: ["codesign", "--force", "--timestamp", "--options", "runtime", "--sign", developerId, file],
-      stdout: "inherit",
-      stderr: "inherit",
-    });
+  const signed = Bun.spawnSync({
+    cmd: ["codesign", "--force", "--timestamp", "--options", "runtime", "--sign", developerId, file],
+    stdout: "inherit",
+    stderr: "inherit",
+  });
 
-    if (signed.exitCode !== 0) {
-      process.exit(signed.exitCode ?? 1);
-    }
+  if (signed.exitCode !== 0) {
+    process.exit(signed.exitCode ?? 1);
   }
 }
 
@@ -355,5 +359,20 @@ for (const bundlePath of bundleCandidates(os)) {
     embedWindowsIcons(runtimePath, resourcesPath);
   }
 
+  if (os === "darwin") {
+    const relay = buildUrlOpenRelay(runtimePath, arch);
+    if (relay) signNativeFile(relay);
+  }
+
   installShim(runtimePath, resourcesPath, os);
+
+  // Last, once nothing here changes a program again: Electrobun hashes the
+  // bundle and packs it into the update archive right after this script, and
+  // the installer and the archive under the old name are made from that. A
+  // release job that set Windows signing up signs every program and library
+  // in it that has no valid, timestamped signature of its own.
+  const signing = os === "win" ? windowsSigning() : null;
+  if (signing) {
+    await signUnsignedPrograms(signing, bundlePath);
+  }
 }

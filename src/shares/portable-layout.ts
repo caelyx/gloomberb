@@ -5,9 +5,11 @@ import { publicTickerBindingSymbol } from "../tickers/selection";
 import { pinFollowingPane } from "../layout/pane-follow";
 import {
   CURRENT_CONFIG_VERSION,
+  type AppConfig,
   type DockLayoutNode,
   type LayoutConfig,
   type PaneBinding,
+  type PaneInstanceConfig,
 } from "../types/config";
 import type {
   PaneDef,
@@ -162,12 +164,7 @@ function isPrivateMarketplaceField(key: string): boolean {
 
 const SCOPED_COLLECTION_FIELDS = new Set(["collectionid", "visiblecollectionids"]);
 
-/**
- * Collection references are private because a personal id says nothing to
- * anyone else and a broker id must not travel. A team-scoped reference
- * (`team:<teamId>:<id>`) is the exception: it means the same thing on every
- * member's machine, so it survives team publishing.
- */
+/** Collection references are private because a personal id says nothing to anyone else and a broker id must not travel. */
 function isTeamScopedCollectionField(key: string, value: unknown): boolean {
   if (!SCOPED_COLLECTION_FIELDS.has(normalizedKey(key))) return false;
   const values = Array.isArray(value) ? value : [value];
@@ -467,10 +464,8 @@ function mapDockNode(node: DockLayoutNode | null, ids: ReadonlyMap<string, strin
 }
 
 /**
- * A stack of tabs travels as its panes side by side, the form every app and
- * the gallery accept, with its tabs in the state of its first pane under this
- * key: an app that knows stacks puts them back together, and an older one
- * shows them side by side and ignores the key.
+ * A stack of tabs travels as its panes side by side, the form every app and the gallery accept, with
+ * its tabs in the state of its first pane under this key: an app that knows stacks puts them back together, and an older one shows them side by side and ignores the key.
  */
 export const SHARED_STACK_STATE_KEY = "dockStack";
 
@@ -547,16 +542,22 @@ function mapBinding(binding: PaneBinding | undefined, ids: ReadonlyMap<string, s
     : binding ? structuredClone(binding) : undefined;
 }
 
-/**
- * A fixed binding carries the sender's broker contract and listing, neither of
- * which the wire format accepts. The listing's venue survives inside the public
- * ticker key so the receiver resolves the same instrument; the broker contract
- * stays on the device.
- */
+/** A fixed binding carries the sender's broker contract and listing, neither of which the wire format accepts. */
 function publishableBinding(binding: PaneBinding | undefined, ids: ReadonlyMap<string, string>): PaneBinding | undefined {
   if (binding?.kind !== "fixed") return mapBinding(binding, ids);
   const symbol = publicTickerBindingSymbol(binding) ?? binding.symbol.trim().toUpperCase();
   return symbol ? { kind: "fixed", symbol } : { kind: "none" };
+}
+
+/**
+ * A pane's state as it leaves the device, in a share and in what Ask Gloom is told about the pane:
+ * rewritten by the pane's `prepareState` (ERN's Names drops one of the person's lists).
+ */
+export function portablePaneState(
+  def: Pick<PaneDef, "portableShare"> | undefined,
+  state: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  return state && def?.portableShare?.prepareState ? def.portableShare.prepareState(state) : state;
 }
 
 export interface PublishableLayoutContext {
@@ -564,9 +565,47 @@ export interface PublishableLayoutContext {
   tickers?: ReadonlyMap<string, TickerRecord>;
   /** The moment the shared pane's layout tab has its crosshair pinned at. */
   pinnedTime?: number | null;
+  config?: Pick<AppConfig, "pluginConfig">;
 }
 
 const NO_TICKERS: ReadonlyMap<string, TickerRecord> = new Map();
+
+export function withoutMapHomeArea(
+  pane: PaneInstanceConfig,
+  config: PublishableLayoutContext["config"],
+): PaneInstanceConfig {
+  if (pane.paneId !== "world-venue-map") return pane;
+  const homeArea = config?.pluginConfig["market-overview"]?.mapHomeArea;
+  if (typeof homeArea !== "string" || !homeArea.trim()) return pane;
+
+  const home = homeArea.trim().toLowerCase();
+  const suffix = ` · ${home}`;
+  const title = pane.title?.trim();
+  const shortened = title?.toLowerCase().endsWith(suffix) ? title.slice(0, -suffix.length) : pane.title;
+  const place = pane.settings?.place;
+  if (typeof place !== "string" || place.trim().toLowerCase() !== home) {
+    return shortened === pane.title ? pane : { ...pane, title: shortened };
+  }
+  const { place: _place, ...settings } = pane.settings!;
+  return { ...pane, settings, ...(shortened === undefined ? {} : { title: shortened }) };
+}
+
+/**
+ * A pane's setup as it leaves the device, in a share and in what Ask Gloom is told about the pane:
+ * rewritten by the host and then by the pane's `prepare`, when available.
+ */
+export function portablePaneInstance(
+  def: Pick<PaneDef, "portableShare"> | undefined,
+  instance: PaneInstanceConfig,
+  context: PublishableLayoutContext = {},
+): PaneInstanceConfig {
+  const portable = withoutMapHomeArea(instance, context.config);
+  if (!def?.portableShare?.prepare) return portable;
+  return def.portableShare.prepare(portable, {
+    tickers: context.tickers ?? NO_TICKERS,
+    ...(context.pinnedTime != null ? { pinnedTime: context.pinnedTime } : {}),
+  });
+}
 
 function publishableLayout(
   publicLayout: LayoutConfig,
@@ -581,16 +620,14 @@ function publishableLayout(
     const def = panes.get(sourceInstance.paneId);
     // Every publish runs it, a gallery layout with no ticker records too, so
     // what a pane drops on the way out (a chart's held moment) never leaves.
-    const instance = def?.portableShare?.prepare
-      ? def.portableShare.prepare(sourceInstance, { tickers: context.tickers ?? NO_TICKERS, ...(context.pinnedTime != null ? { pinnedTime: context.pinnedTime } : {}) })
-      : sourceInstance;
+    const instance = portablePaneInstance(def, sourceInstance, context);
     const privacy = def?.portableShare?.private;
     // A pane from a plugin this terminal lacks arrived already scrubbed by
     // whoever published it; keep its config through the generic filter so
     // publishing from here never drops a teammate's pane.
     const params = sanitizeRecord(instance.params, privacy?.params);
     const settings = sanitizeRecord(instance.settings, privacy?.settings);
-    const state = sanitizeRecord(paneState[sourceInstance.instanceId], privacy?.state);
+    const state = sanitizeRecord(portablePaneState(def, paneState[sourceInstance.instanceId]), privacy?.state);
     if (state) projectedState[instanceId] = state as PaneRuntimeState;
     const title = !privacy?.title ? instance.title?.trim() : undefined;
     return {

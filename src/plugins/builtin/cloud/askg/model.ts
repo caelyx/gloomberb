@@ -1,12 +1,19 @@
 import { MISSING_VALUE } from "../../../../utils/format";
+import { plainUntrustedLine, sliceWholeCharacters } from "../../../../utils/untrusted-text";
 import type {
   ASKGClientErrorCode,
   ASKGConversationDetail,
   ASKGConversationTool,
 } from "../../../../api-client/askg";
 import type {
+  ASKGArtifactChart,
+  ASKGArtifactCitation,
+  ASKGArtifactExcerpt,
+  ASKGArtifactKpi,
+  ASKGArtifactTable,
   ASKGFeedback,
   ASKGLimits,
+  ASKGProgressStage,
   ASKGSseEvent,
   ASKGToolCallEvent,
   JsonValue,
@@ -16,6 +23,8 @@ import type {
   WriteTier,
 } from "./protocol";
 import { capToolNote } from "./notes";
+import { ingestArtifacts } from "./artifacts";
+import { hasBlockTags } from "./placed-blocks";
 
 /** What a call that waited too long for approval says, in the timeline and to Gloom. */
 export const NOT_APPROVED_IN_TIME_NOTE = "Not approved in time, so nothing was changed.";
@@ -51,10 +60,7 @@ export interface ASKGToolRow {
   requiresConfirmation: boolean;
   /** Dry run description shown before a `user-data` or `broker` call runs. */
   preview?: JsonValue;
-  /**
-   * What the approval asks, when the call says more than its tool: the
-   * control a UI action presses, by label and role.
-   */
+  /** What the approval asks, when the call says more than its tool: the control a UI action presses, by label and role. */
   confirmTitle?: string;
   rowCount?: number;
   elapsedMs?: number;
@@ -90,6 +96,33 @@ export interface ASKGTurnFeedback extends ASKGFeedback {
   shareFailed?: boolean;
 }
 
+/** Structured visual artifacts attached to one answer turn. */
+export interface ASKGTurnArtifacts {
+  kpis: ASKGArtifactKpi[];
+  charts: ASKGArtifactChart[];
+  tables: ASKGArtifactTable[];
+  excerpts: ASKGArtifactExcerpt[];
+  citations: ASKGArtifactCitation[];
+}
+
+/** One line the turn sent about its own work: what it is checking, or what it has found so far. */
+interface ASKGProgressNote {
+  id: string;
+  stage: Exclude<ASKGProgressStage, "thinking">;
+  headline?: string;
+  body: string;
+}
+
+/** What a turn said it was doing while it worked. Never stored: a reopened answer has none. */
+interface ASKGTurnProgress {
+  /** What the model is turning over now; each replaces the one before. */
+  thinking?: string;
+  notes: ASKGProgressNote[];
+}
+
+/** Most notes a turn keeps; the server sends at most four. */
+const MAX_PROGRESS_NOTES = 6;
+
 export interface ASKGTurn {
   id: string;
   /** Server turn id, known once the stream announces itself. */
@@ -102,18 +135,33 @@ export interface ASKGTurn {
   startedAt: number;
   /** Absent until rated, here or on a stored conversation. */
   feedback?: ASKGTurnFeedback;
-  /**
-   * The server numbered this turn's reads for the answer to cite (its stream
-   * named a `+sources` prompt version). Absent on an older server, on a turn
-   * that fell back to no numbers, and on a stored turn, which keeps no version.
-   */
+  /** The server numbered this turn's reads for the answer to cite (its stream named a `+sources` prompt version). */
   numbered?: true;
   /** Questions to ask next, from the server once the answer finished. */
   followUps?: string[];
+  /** Structured charts, tables, KPIs, highlighted excerpts, and citations emitted by server tools. */
+  artifacts?: ASKGTurnArtifacts;
+  /**
+   * The answer places its own blocks (`[[chart:chart_1]]`, placed-blocks.ts):
+   * the server said so for this turn, or a stored answer holds a tag. Only
+   * the blocks it places are drawn, where it places them.
+   */
+  placed?: true;
+  /** What the turn said it was doing, while it works and until the app closes. */
+  progress?: ASKGTurnProgress;
 }
 
-/** What a server adds to the prompt version of a turn whose reads it numbered. */
-const SOURCES_PROMPT_VERSION_SUFFIX = "+sources";
+/**
+ * What a server adds to a turn's prompt version for each optional section it
+ * was sent, after a `+`: `askg-v18-scripts+blocks1+sources`.
+ */
+function promptVersionMarks(promptVersion: unknown): string[] {
+  return typeof promptVersion === "string" ? promptVersion.split("+").slice(1) : [];
+}
+/** The server numbered the turn's reads for the answer to cite. */
+const SOURCES_PROMPT_MARK = "sources";
+/** The answer places its own blocks; the digits are the section's revision. */
+const PLACEMENT_PROMPT_MARK = /^blocks\d+$/;
 
 export interface ASKGConversationState {
   sessionId: string | null;
@@ -126,10 +174,7 @@ export interface ASKGConversationState {
   turns: ASKGTurn[];
   /** Highest applied `seq`, so a resumed stream skips replayed events. */
   lastSeq: number;
-  /**
-   * The server takes answer ratings: a session or a reopened conversation
-   * said so. Until then, and on an older server, no answer shows the control.
-   */
+  /** The server takes answer ratings: a session or a reopened conversation said so. */
   feedbackAvailable: boolean;
 }
 
@@ -158,10 +203,7 @@ export type ASKGAction =
   | { type: "feedback"; turnId: string; feedback: ASKGTurnFeedback | null }
   | { type: "feedback-unavailable" }
   | { type: "event"; event: ASKGSseEvent }
-  /**
-   * `preview` is what the app resolved the call to, in place of the server's
-   * account of its arguments; `title` names what a UI action will press.
-   */
+  /** `preview` is what the app resolved the call to, in place of the server's account of its arguments. */
   | { type: "tool-awaiting-confirmation"; toolCallId: string; preview?: string; title?: string }
   | { type: "tool-running"; toolCallId: string }
   | { type: "tool-result"; payload: ToolResultPayload }
@@ -174,11 +216,7 @@ export type ASKGAction =
   | { type: "conversation-started" }
   | { type: "reset" };
 
-/**
- * Tiers that never run without the user saying so. `read` is silent; a
- * `ui-write` call that presses something on screen is asked about call by
- * call (executor.ts gate), the rest of `ui-write` is reversible.
- */
+/** Tiers that never run without the user saying so. */
 export function requiresLocalConfirmation(call: {
   writeTier: WriteTier;
   requiresConfirmation: boolean;
@@ -202,7 +240,7 @@ function scalarText(value: JsonValue): string {
 }
 
 /** Compact single line form of a tool call's arguments for the timeline. */
-export function summarizeToolArguments(args: Record<string, JsonValue>): string {
+function summarizeToolArguments(args: Record<string, JsonValue>): string {
   const parts: string[] = [];
   const leading = ["symbol", "symbols", "text", "query", "paneId", "resource"];
   const seen = new Set<string>();
@@ -326,11 +364,37 @@ function applyEvent(
         null,
         (current) => {
           const named = current.remoteTurnId ? current : { ...current, remoteTurnId: event.turnId };
-          return event.promptVersion?.endsWith(SOURCES_PROMPT_VERSION_SUFFIX) && !named.numbered
-            ? { ...named, numbered: true }
+          const marks = promptVersionMarks(event.promptVersion);
+          const numbered = marks.includes(SOURCES_PROMPT_MARK) && !named.numbered;
+          const placed = marks.some((mark) => PLACEMENT_PROMPT_MARK.test(mark)) && !named.placed;
+          return numbered || placed
+            ? { ...named, ...(numbered ? { numbered: true as const } : {}), ...(placed ? { placed: true as const } : {}) }
             : named;
         },
       );
+    }
+    case "progress": {
+      const body = typeof event.body === "string" ? plainUntrustedLine(sliceWholeCharacters(event.body, 500)) : "";
+      if (!body || typeof event.turnId !== "string") return next;
+      const headline = typeof event.headline === "string"
+        ? plainUntrustedLine(sliceWholeCharacters(event.headline, 140)) || undefined
+        : undefined;
+      return patchTurn(next, event.turnId, (turn) => {
+        // Once the answer is being written, the answer is the progress.
+        if (turn.status !== "streaming" || turn.answer.trim()) return turn;
+        const progress = turn.progress ?? { notes: [] };
+        if (event.stage === "thinking") return { ...turn, progress: { ...progress, thinking: body } };
+        if (event.stage !== "opening" && event.stage !== "finding") return turn;
+        const id = typeof event.id === "string" && event.id ? event.id : `p${progress.notes.length + 1}`;
+        if (progress.notes.some((note) => note.id === id) || progress.notes.length >= MAX_PROGRESS_NOTES) return turn;
+        return {
+          ...turn,
+          progress: {
+            ...progress,
+            notes: [...progress.notes, { id, stage: event.stage, ...(headline ? { headline } : {}), body }],
+          },
+        };
+      });
     }
     case "text-delta":
       return patchTurn(next, event.turnId, (turn) => ({
@@ -388,6 +452,13 @@ function applyEvent(
         };
       });
     }
+    case "artifact":
+      return typeof event.turnId === "string" && event.turnId
+        ? patchTurn(next, event.turnId, (turn) => {
+          const artifacts = ingestArtifacts(turn.artifacts, event);
+          return artifacts === turn.artifacts ? turn : { ...turn, artifacts };
+        })
+        : next;
     case "tool-result-ack":
       return next;
     case "error":
@@ -623,7 +694,7 @@ export function canRateTurn(state: ASKGConversationState, turn: ASKGTurn): boole
  * a conversation read from the platform renders through exactly the same view
  * as one that just streamed.
  */
-export function turnsFromConversation(
+function turnsFromConversation(
   conversation: ASKGConversationDetail,
 ): ASKGTurn[] {
   const turns: ASKGTurn[] = [];
@@ -647,6 +718,15 @@ export function turnsFromConversation(
     const turn = turns[turns.length - 1];
     const tools = message.tools.map(rowFromStoredTool);
     const feedback = storedFeedback(message.feedback);
+    // The blocks the answer placed came back on the reads that produced them.
+    const artifacts = message.tools.reduce<ASKGTurnArtifacts | undefined>(
+      (found, tool) => ingestArtifacts(found, tool.blocks),
+      undefined,
+    );
+    const drawn = {
+      ...(artifacts ? { artifacts } : {}),
+      ...(hasBlockTags(message.text) ? { placed: true as const } : {}),
+    };
     if (!turn || turn.answer) {
       turns.push({
         id: `stored:${conversation.id}:${message.seq}`,
@@ -658,6 +738,7 @@ export function turnsFromConversation(
         error: null,
         startedAt,
         ...(feedback ? { feedback } : {}),
+        ...drawn,
       });
       continue;
     }
@@ -668,6 +749,7 @@ export function turnsFromConversation(
       answer: message.text,
       tools,
       ...(feedback ? { feedback } : {}),
+      ...drawn,
     };
   }
   return turns;

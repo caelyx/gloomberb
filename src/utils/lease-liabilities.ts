@@ -1,22 +1,11 @@
 import type { FinancialStatement } from "../types/financials";
 
-/**
- * How net debt treats the lease liabilities a listing's balance sheets report (docs/financial-ratios.md#leases):
- *
- * - `included`: added to total debt. IFRS 16 puts every lessee lease on the balance sheet and reports EBITDA before
- *   lease costs, so leverage with the leases in is like for like (IAG's June 2026 balance sheet: 6.96bn of
- *   borrowings, 6.91bn of leases, 9.18bn of cash).
- * - `excluded`: a company reporting under US GAAP, whatever form it files (a 10-K, or a 20-F as BABA, PDD and JD
- *   do). Its finance leases are already in total debt and its operating lease cost is in EBITDA, so its operating
- *   leases stay out.
- *
- * The standard is the one Gloom Cloud reads from the issuer's latest annual report to the SEC
- * (`accountingStandard`), the signal its enterprise value check bridges by. Where no row states it, a row dated by
- * a 10-K or 10-Q (`dateSource: "sec"`) is US GAAP, and a company that files none with the SEC is IFRS.
- */
+/** How net debt treats the lease liabilities a listing's balance sheets report (docs/financial-ratios.md#leases). */
 export type LeaseBasis = "included" | "excluded";
 
 type LeaseLines = Pick<FinancialStatement, "capitalLeaseObligations" | "dateSource" | "accountingStandard">;
+type DebtLines = Pick<FinancialStatement, "totalDebt" | "capitalLeaseObligations" | "longTermDebt" | "currentDebt"
+  | "longTermDebtAndCapitalLeaseObligation" | "currentDebtAndCapitalLeaseObligation" | "longTermCapitalLeaseObligation">;
 
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
@@ -37,13 +26,7 @@ export function leaseBasis(statements: Iterable<LeaseLines>): LeaseBasis | undef
 /** Amounts are whole units; some providers round a leg to the thousand. */
 const close = (a: number, b: number) => Math.abs(a - b) <= Math.max(1_000, Math.abs(a) * 1e-6);
 
-/**
- * A balance sheet's total debt and lease liabilities. A total that already holds the lease line (long-term and
- * current debt plus leases) is read as the borrowings beside it, so the leases count once. A sheet with no total
- * but both debt-and-lease lines, which hold the leases, has borrowings of what is left of them (Pop Mart's June
- * 2026 sheet: 3.06bn and 0.67bn of lines, all 3.73bn of it leases). Undefined without the lines: a missing lease
- * line is never zero.
- */
+/** A balance sheet's total debt and lease liabilities. */
 export function debtAndLeases(
   statement: Pick<FinancialStatement, "totalDebt" | "capitalLeaseObligations" | "longTermDebt" | "currentDebt"
     | "longTermDebtAndCapitalLeaseObligation" | "currentDebtAndCapitalLeaseObligation">,
@@ -61,4 +44,18 @@ export function debtAndLeases(
   const { longTermDebt: long, currentDebt: current } = statement;
   const holds = leases > 0 && (finite(long) || finite(current)) && close(total, (long ?? 0) + (current ?? 0) + leases);
   return { totalDebt: holds ? total - leases : total, leases };
+}
+
+/**
+ * The lease liabilities net debt leaves out where a listing's are `excluded` (a US GAAP filer): the
+ * lease line less the finance leases its total debt already holds, which are what that total holds over its borrowing lines (long-term and current debt).
+ */
+export function leasesOutsideDebt(statement: DebtLines): number | undefined {
+  const { capitalLeaseObligations: leases, totalDebt: total, longTermDebt: long, currentDebt: current } = statement;
+  if (!finite(leases) || leases < 0 || !finite(total) || (!finite(long) && !finite(current))) return undefined;
+  const nonCurrent = statement.longTermCapitalLeaseObligation;
+  if (leases > 0 && finite(nonCurrent) && close(nonCurrent, leases) && !finite(statement.currentDebtAndCapitalLeaseObligation)) return undefined;
+  const finance = total - (finite(long) ? long : 0) - (finite(current) ? current : 0);
+  if ((finance < 0 && !close(finance, 0)) || (finance > leases && !close(finance, leases))) return undefined;
+  return Math.max(0, leases - Math.max(0, finance));
 }

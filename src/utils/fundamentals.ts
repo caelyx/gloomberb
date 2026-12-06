@@ -23,27 +23,66 @@ export function redactUnavailableFundamentals(value: Fundamentals | undefined): 
   return result;
 }
 
+/** Two share counts on one basis sit within 30% of each other; a receipt's tell from the ordinaries when twice that apart. */
+const RECEIPT_COUNT_WINDOW = Math.log(1.3);
+const nearCount = (value: number, target: number) => value > 0 && target > 0 && Math.abs(Math.log(value / target)) <= RECEIPT_COUNT_WINDOW;
+const positiveCount = (value: number | undefined): value is number => value != null && Number.isFinite(value) && value > 0;
+
 /**
- * What a bank's enterprise value reads wherever one is shown: its deposits are
- * its funding, not debt, so market cap + debt - cash measures nothing of it.
- * Its reported cash flow stays as reported.
+ * Financials whose market cap is a depositary receipt's price x the company's ordinary shares, with
+ * that cap, the quote's and the EV on it withheld as Gloom Cloud withholds them (`receipt-priced-as-ordinary`): the cap's implied count (cap over price) is the statements' latest balance sheet count, not their income averages', and the receipt is not known to be one share (SMSN in London, a GDR of 25 Samsung shares, at 24T USD).
  */
-export const BANK_ENTERPRISE_VALUE = "n/m for banks";
+export function withReceiptCapGuarded(financials: TickerFinancials): TickerFinancials {
+  const { quote, fundamentals } = financials;
+  if (!fundamentals || fundamentals.unavailableFields?.includes("marketCap")) return financials;
+  if (quote?.isDepositaryReceipt !== true && fundamentals.isDepositaryReceipt !== true) return financials;
+  const ratio = quote?.adrRatio ?? fundamentals.adrRatio;
+  const cap = quote?.marketCap ?? fundamentals.marketCap;
+  const price = quote?.price;
+  if (ratio === 1 || !positiveCount(cap) || !positiveCount(price)) return financials;
+  if (fundamentals.marketCapCurrency && quote?.marketCap == null && fundamentals.marketCapCurrency !== quote?.currency) return financials;
+  const anchor = cap / price;
+  const rows = [...financials.annualStatements ?? [], ...financials.quarterlyStatements ?? []]
+    .filter((row) => !row.shareBasis && typeof row.date === "string")
+    .sort((a, b) => a.date.localeCompare(b.date));
+  const income = (row: (typeof rows)[number]) => [row.dilutedShares, row.basicShares].find(positiveCount);
+  const latestBalance = rows.map((row) => row.ordinarySharesNumber).filter(positiveCount).at(-1);
+  const latestIncome = rows.map(income).filter(positiveCount).at(-1);
+  if (latestBalance === undefined || !nearCount(anchor, latestBalance)) return financials;
+  if (latestIncome !== undefined && nearCount(anchor, latestIncome)) return financials;
+  const quotients = rows.flatMap((row) => {
+    const averages = income(row);
+    return averages && positiveCount(row.ordinarySharesNumber) ? [row.ordinarySharesNumber / averages] : [];
+  }).sort((a, b) => a - b);
+  if (quotients.length && Math.abs(Math.log(quotients[Math.floor(quotients.length / 2)]!)) <= 2 * RECEIPT_COUNT_WINDOW) return financials;
+  const withheld: Fundamentals = {
+    ...fundamentals,
+    unavailableFields: [...new Set([...fundamentals.unavailableFields ?? [], "marketCap" as const, "enterpriseValue" as const, "enterpriseToRevenue" as const])],
+    marketCapUnavailable: "receipt-priced-as-ordinary",
+  };
+  for (const field of RETRACTED_FUNDAMENTALS_FIELDS) delete withheld[field];
+  delete withheld.enterpriseValueCheck;
+  const { marketCap: _quoteCap, ...unpricedQuote } = quote ?? {};
+  return { ...financials, fundamentals: withheld, ...quote ? { quote: unpricedQuote as Quote } : {} };
+}
+
+/**
+ * What a bank's enterprise value reads wherever one is shown: its deposits are its funding, not debt,
+ * so market cap + debt - cash measures nothing of it.
+ */
+const BANK_ENTERPRISE_VALUE = "n/m for banks";
 /**
  * An insurer's: its float (the policyholders' money it invests) is its business, not debt or spare cash, so market
  * cap + debt - cash says nothing of what the business is worth.
  */
-export const INSURER_ENTERPRISE_VALUE = "n/m for insurers";
+const INSURER_ENTERPRISE_VALUE = "n/m for insurers";
 const FINANCIAL_ENTERPRISE_VALUES: ReadonlySet<string> = new Set([BANK_ENTERPRISE_VALUE, INSURER_ENTERPRISE_VALUE]);
 
 /**
- * Why a financial company's EV is not meaningful, by its industry: a bank ("Banks - Diversified") or an insurer
- * ("Insurance - Life", "Insurance - Property & Casualty", "Insurance - Reinsurance"; not an insurance broker). Null
- * for any other industry. "Capital Markets" is no test: beside dealers (Goldman Sachs, CITIC Securities) it holds
- * advisers, trading venues and bitcoin miners whose EV measures their business (Evercore, Houlihan Lokey,
- * MarketAxess, Tradeweb, Riot Platforms), so their EV is shown as the source serves it.
+ * Why a financial company's EV is not meaningful, by its industry: a bank ("Banks - Diversified") or
+ * an insurer ("Insurance - Life", "Insurance - Property & Casualty", "Insurance - Reinsurance"; not an insurance broker).
  */
-export function financialEnterpriseValueReason(industry: string | null | undefined): string | null {
+function financialEnterpriseValueReason(industry: string | null | undefined): string | null {
   const text = industry ?? "";
   if (/\bbanks?\b/i.test(text)) return BANK_ENTERPRISE_VALUE;
   if (/\b(?:insurance|reinsurance|insurers?)\b/i.test(text) && !/\bbrokers?\b/i.test(text)) return INSURER_ENTERPRISE_VALUE;
@@ -57,9 +96,7 @@ export function isFinancialEnterpriseValueReason(reason: string | null | undefin
 
 /**
  * A bank's or an insurer's fundamentals with its EV and EV/revenue not meaningful
- * (financialEnterpriseValueReason), the source's figure kept on the check: every view that reads an EV then reads
- * N/M. Where the source gave one, or withdrew the one it had (an EV line is shown either way); a company the source
- * gave none for shows no line, as before. Any other company's as they are.
+ * (financialEnterpriseValueReason), the source's figure kept on the check: every view that reads an EV then reads N/M.
  */
 export function withFinancialEnterpriseValue<F extends Fundamentals | undefined>(
   fundamentals: F,
@@ -98,9 +135,8 @@ function minorityAndPreferred(check: Pick<EnterpriseValueCheck, "minorityAndPref
 }
 
 /**
- * Market cap + total debt (+ leases) - cash and short-term investments + minority interest and preferred equity: the
- * EV the provider's is checked against, and the one shown in its place. PAGP on 2026-06-30: 13.58B computed and
- * 13.73B of minority interest, 27.31B.
+ * Market cap + total debt (+ leases) - cash and short-term investments + minority interest and
+ * preferred equity: the EV the provider's is checked against, and the one shown in its place.
  */
 function bridgeEnterpriseValue(check: Pick<EnterpriseValueCheck, "computed" | "minorityAndPreferred">): number | undefined {
   return finiteNumber(check.computed) ? check.computed + minorityAndPreferred(check) : undefined;
@@ -112,11 +148,8 @@ const ENTERPRISE_VALUE_TOLERANCE = 0.05;
 const ENTERPRISE_VALUE_SIDE_TOLERANCE = 0.02;
 
 /**
- * Whether the bridge stands in for the provider's EV, as Gloom Cloud's check rules it: more than 5% from it, or more
- * than 2% on the other side of the market cap from net debt (WPM's 61.75B beside a 61.88B cap and net debt). Read
- * here on the bridge with minority interest and preferred equity in, so a check served before the check counted them
- * (PAGP's `differs`, its 26.57B 0.97x of 27.31B) keeps the provider's figure. Not across currencies: a check in another
- * currency than the EV is shown in describes another figure.
+ * Whether the bridge stands in for the provider's EV, as Gloom Cloud's check rules it: more than 5%
+ * from it, or more than 2% on the other side of the market cap from net debt (WPM's 61.75B beside a 61.88B cap and net debt).
  */
 function bridgeStandsIn(check: EnterpriseValueCheck, currency: string | undefined): boolean {
   if (check.status !== "differs" && check.status !== "matches") return false;
@@ -131,11 +164,8 @@ function bridgeStandsIn(check: EnterpriseValueCheck, currency: string | undefine
 }
 
 /**
- * The enterprise value every surface shows and divides, so `ticker`, the overview, `valuation`, RV and the reverse
- * DCF read one number: market cap + total debt - cash and short-term investments + minority interest and preferred
- * equity (bridgeEnterpriseValue) where the provider's figure is more than 5% from it, the provider's within it, and
- * the served figure with no check. `currency` is the one the EV is shown in, the market cap's by default. Undefined
- * when there is none.
+ * The enterprise value every surface shows and divides, so `ticker`, the overview, `valuation`, RV and
+ * the reverse DCF read one number: market cap + total debt - cash and short-term investments + minority interest and preferred equity (bridgeEnterpriseValue) where the provider's figure is more than 5% from it, the provider's within it, and the served figure with no check.
  */
 export function reportedEnterpriseValue(
   fundamentals: Pick<Fundamentals, "enterpriseValue" | "enterpriseValueCheck" | "unavailableFields" | "marketCapCurrency"> | undefined,
@@ -162,9 +192,8 @@ export function reportedEnterpriseToRevenue(
 }
 
 /**
- * The served check of the enterprise value beside it, when it describes that value: a provider EV the check labels or
- * matches is the one shown, a computed one is the check's own figure, and a withdrawn or not meaningful one is no
- * longer shown. A check merged beside another source's EV is none.
+ * The served check of the enterprise value beside it, when it describes that value: a provider EV the
+ * check labels or matches is the one shown, a computed one is the check's own figure, and a withdrawn or not meaningful one is no longer shown.
  */
 export function enterpriseValueCheck(
   fundamentals: Pick<Fundamentals, "enterpriseValue" | "enterpriseValueCheck" | "unavailableFields"> | undefined,
@@ -192,9 +221,8 @@ export function enterpriseValueCheck(
 const SOURCE_ENTERPRISE_VALUE_NOT_POSITIVE = "Cash and investments exceed market cap + debt in the source's EV";
 
 /**
- * Why the enterprise value is not meaningful, if it is: Gloom Cloud's reason for an EV that comes out at or below
- * zero, or for an EV below zero from any source that served no check. A bank's 0 is a gap, not N/M. EV/S, EV/EBITDA
- * and a reverse DCF over it are N/M too.
+ * Why the enterprise value is not meaningful, if it is: Gloom Cloud's reason for an EV that comes out
+ * at or below zero, or for an EV below zero from any source that served no check.
  */
 export function enterpriseValueNotMeaningful(fundamentals: Parameters<typeof enterpriseValueCheck>[0]): string | undefined {
   const check = enterpriseValueCheck(fundamentals);
@@ -204,9 +232,8 @@ export function enterpriseValueNotMeaningful(fundamentals: Parameters<typeof ent
 }
 
 /**
- * Whether the provider's EV was withdrawn: retracted (`unavailableFields`) and none served in its place, by the
- * served check or by Gloom Cloud's own validation of the source observation, which leaves no check. Not one that is
- * not meaningful (enterpriseValueNotMeaningful), which says N/M instead.
+ * Whether the provider's EV was withdrawn: retracted (`unavailableFields`) and none served in its
+ * place, by the served check or by Gloom Cloud's own validation of the source observation, which leaves no check.
  */
 export function enterpriseValueWithdrawn(fundamentals: Parameters<typeof enterpriseValueCheck>[0]): boolean {
   return fundamentals?.enterpriseValue === undefined && !!fundamentals?.unavailableFields?.includes("enterpriseValue")
@@ -230,10 +257,8 @@ export function enterpriseValueComputed(
 }
 
 /**
- * Whether a company's overview names the gap between the provider's EV and market cap + debt - cash: past 10% of
- * the computed figure. A smaller gap (a 4.87T EV beside 5T computed) is a data detail the
- * valuation panes (RV, the reverse DCF) still give in full, not a warning to greet a first look at the company.
- * Any other check (withdrawn, not meaningful) is always named: it is why a figure is missing.
+ * Whether a company's overview names the gap between the provider's EV and market cap + debt - cash:
+ * past 10% of the computed figure.
  */
 export function enterpriseValueGapIsLarge(fundamentals: Parameters<typeof enterpriseValueCheck>[0]): boolean {
   const check = enterpriseValueCheck(fundamentals);
@@ -247,18 +272,11 @@ export function enterpriseValueGapIsLarge(fundamentals: Parameters<typeof enterp
 const OVERVIEW_ENTERPRISE_VALUE_GAP = 0.1;
 
 /**
- * The line under a computed, withdrawn or not meaningful EV: "EV 63.75B USD is market cap 60B + total debt 5B - cash
- * and short-term investments 1.25B (balance sheet 2026-06-30), in place of the provider's 61.75B.", "EV N/M: cash and short-term investments
- * exceed market cap + total debt (balance sheet 2026-06-30)." A balance sheet in another currency names the rate it
- * was converted at ("balance sheet 2026-06-30, EUR at 0.8614 GBP"). A withdrawn EV no balance sheet checked gives
- * Gloom Cloud's reason; one withdrawn without a check, that the source failed validation. A provider's EV that
- * matches or is unchecked has a line only where the balance sheet's minority interest is not on its lines
- * (providerEnterpriseValueNote). Undefined when the EV is computed, or has no check. Read it from the
- * fundamentals the rows show (atRegularSessionPrice moves the check with the EV and the market cap), so its figures
- * are theirs.
+ * The line under a computed, withdrawn or not meaningful EV: "EV 63.75B USD is market cap 60B + total
+ * debt 5B - cash and short-term investments 1.25B (balance sheet 2026-06-30), in place of the provider's 61.75B.", "EV N/M: cash and short-term investments exceed market cap + total debt (balance sheet 2026-06-30)." A balance sheet in another currency names the rate it was converted at ("balance sheet 2026-06-30, EUR at 0.8614 GBP").
  */
 export function enterpriseValueReconciliationNote(
-  fundamentals: Parameters<typeof reportedEnterpriseValue>[0],
+  fundamentals: (NonNullable<Parameters<typeof reportedEnterpriseValue>[0]> & Pick<Fundamentals, "marketCapUnavailable">) | undefined,
   currency: string | undefined = fundamentals?.marketCapCurrency,
   /** The statements on file, whose balance sheet says what the check's cash holds (checkCashBasis). */
   statements?: BalanceSheets,
@@ -268,7 +286,11 @@ export function enterpriseValueReconciliationNote(
   if (isFinancialEnterpriseValueReason(notMeaningful)) return undefined;
   if (notMeaningful) return `EV N/M: ${notMeaningful.charAt(0).toLowerCase()}${notMeaningful.slice(1)}.`;
   const check = enterpriseValueCheck(fundamentals);
-  if (!check && enterpriseValueWithdrawn(fundamentals)) return "EV unavailable: the provider's figure failed validation.";
+  if (!check && enterpriseValueWithdrawn(fundamentals)) {
+    return fundamentals?.marketCapUnavailable
+      ? "EV unavailable: it is built on the market cap, which is withheld."
+      : "EV unavailable: the provider's figure failed validation.";
+  }
   const reason = check?.reason?.trim().replace(/\.$/, "");
   if (check?.status === "withdrawn" && !finiteNumber(check.computed) && reason) {
     return `EV unavailable: ${reason.charAt(0).toLowerCase()}${reason.slice(1)}.`;
@@ -297,10 +319,8 @@ export function enterpriseValueReconciliationNote(
 }
 
 /**
- * The line under a provider's EV the bridge did not replace, where the balance sheet's minority interest is not on
- * its lines: "EV 26.41B USD is the provider's, within 5% of 27.28B: market cap 6.04B + total debt 9.92B - cash 880M +
- * minority interest and preferred equity 12.21B from the company's filing (balance sheet 2026-09-30).", and where
- * neither the sheet nor its filing gives one, why the provider's figure stands. Undefined for any other check.
+ * The line under a provider's EV the bridge did not replace, where the balance sheet's minority
+ * interest is not on its lines: "EV 26.41B USD is the provider's, within 5% of 27.28B: market cap 6.04B + total debt 9.92B - cash 880M + minority interest and preferred equity 12.21B from the company's filing (balance sheet 2026-09-30).", and where neither the sheet nor its filing gives one, why the provider's figure stands.
  */
 function providerEnterpriseValueNote(
   check: EnterpriseValueCheck & { computed: number; source: number },
@@ -324,9 +344,8 @@ function providerEnterpriseValueNote(
 type BalanceSheets = Partial<Pick<TickerFinancials, "annualStatements" | "quarterlyStatements">>;
 
 /**
- * What the cash in Gloom Cloud's bridge holds: cash and short-term investments where its balance sheet is on file and
- * reports that total, which Gloom Cloud takes before cash alone. Cash where the check keeps investments in, and where
- * the sheet is not on file: the check does not say, so the note claims no more than cash.
+ * What the cash in Gloom Cloud's bridge holds: cash and short-term investments where its balance sheet
+ * is on file and reports that total, which Gloom Cloud takes before cash alone.
  */
 export function checkCashBasis(
   check: Pick<EnterpriseValueCheck, "balanceSheetDate" | "investmentsKept">,
@@ -465,11 +484,15 @@ type UsdLeg = (currency: string) => AppFxRate | null | undefined;
 export function appTtmRate(fundamentals: Pick<Fundamentals, "financialCurrency" | "ttmConversion"> | undefined, usd: UsdLeg): AppFxRate | null {
   const from = ttmConvertedFrom(fundamentals);
   if (!from || !usableRate(fundamentals?.ttmConversion?.rate)) return null;
+  return appCrossRate(from, fundamentals!.financialCurrency!.trim(), usd);
+}
+
+export function appCrossRate(from: string, into: string, usd: UsdLeg): AppFxRate | null {
   const leg = (currency: string) => {
     const major = resolveCurrencyUnit(currency).currency;
     return major === "USD" ? { rate: 1, asOf: null } : usd(major);
   };
-  const source = leg(from), target = leg(fundamentals!.financialCurrency!.trim());
+  const source = leg(from), target = leg(into);
   if (!usableRate(source?.rate) || !usableRate(target?.rate)) return null;
   const dates = [source!.asOf, target!.asOf].filter((time): time is number => time != null && Number.isFinite(time));
   return { rate: source!.rate / target!.rate, asOf: dates.length > 0 ? Math.min(...dates) : null };
@@ -489,6 +512,7 @@ export function ttmAtAppRate<T extends Fundamentals>(fundamentals: T, rate: AppF
   const factor = rate.rate / conversion.rate;
   const shown: T = { ...fundamentals };
   for (const key of TTM_AMOUNTS) {
+    if (key === "freeCashFlow" && fundamentals.freeCashFlowCurrency !== undefined && fundamentals.freeCashFlowCurrency !== fundamentals.financialCurrency) continue;
     const value = fundamentals[key];
     if (finiteNumber(value)) (shown as Fundamentals)[key] = Math.round(value * factor);
   }
@@ -550,15 +574,13 @@ export function baseCurrencyFiguresNote(
   baseCurrency: string,
   rates: ReadonlyMap<string, UsdRateObservation>,
 ): string | undefined {
-  const from = currency?.trim().toUpperCase();
-  const into = baseCurrency.trim().toUpperCase();
+  const from = currency ? resolveCurrencyUnit(currency).currency : null;
+  const into = resolveCurrencyUnit(baseCurrency).currency;
   if (!from || !into || from === into) return undefined;
-  const leg = (code: string): UsdRateObservation | undefined => code === "USD" ? { rate: 1, asOf: null } : rates.get(code);
-  const source = leg(from), target = leg(into);
-  if (!source || !target || !usableRate(source.rate) || !usableRate(target.rate)) return undefined;
-  const quoted = quotedFxPair(from, into, source.rate / target.rate);
-  const times = [source.asOf, target.asOf].filter((time): time is number => time != null && Number.isFinite(time));
-  const time = times.length > 0 ? formatUtcTime(new Date(Math.min(...times))) : "";
+  const cross = appCrossRate(from, into, (code) => rates.get(code));
+  if (!cross) return undefined;
+  const quoted = quotedFxPair(from, into, cross.rate);
+  const time = cross.asOf == null ? "" : formatUtcTime(new Date(cross.asOf));
   return `${into} figures at ${quoted.pair} ${formatFxRate(quoted.rate)}${time ? `, as of ${time}` : ""}.`;
 }
 
@@ -638,9 +660,8 @@ type PriceEarningsBasis = Pick<Fundamentals, "financialCurrency" | "ttmConversio
 const MINOR_QUOTE_UNITS = new Set(["GBp", "GBX", "ZAc", "ZAC", "ILA"]);
 
 /**
- * The trailing EPS in the price's currency and unit: converted at the rate the served P/E used when it says so, a
- * rate into the major unit, so a price in pence, South African cents or agorot takes it a hundredfold (30,000 ILA
- * over 2.50 USD at 3.7037 ILS is 32.4, not 3,240).
+ * The trailing EPS in the price's currency and unit: converted at the rate the served P/E used when it
+ * says so, a rate into the major unit, so a price in pence, South African cents or agorot takes it a hundredfold (30,000 ILA over 2.50 USD at 3.7037 ILS is 32.4, not 3,240).
  */
 export function priceEarningsEps(
   fundamentals: Pick<Fundamentals, "eps" | "trailingPEConversion"> | undefined,

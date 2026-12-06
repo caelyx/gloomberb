@@ -6,6 +6,12 @@ const SUB_UNIT_CURRENCIES: Record<string, { currency: string; divisor: number }>
   ZAc: { currency: "ZAR", divisor: 100 },
 };
 
+/** The code of a currency's hundredths as quotes write it (GBp for GBP, ZAc, ILA), or null for a currency quoted in none. */
+export function minorUnitCode(currency: string | null | undefined): string | null {
+  const code = (currency ?? "").trim().toUpperCase();
+  return Object.entries(SUB_UNIT_CURRENCIES).find(([, unit]) => unit.currency === code)?.[0] ?? null;
+}
+
 const SUB_UNIT_NAMES: Record<string, string> = {
   GBp: "pence",
   GBX: "pence",
@@ -13,11 +19,7 @@ const SUB_UNIT_NAMES: Record<string, string> = {
   ZAc: "cents",
 };
 
-/**
- * A currency code as a reader should see it; a sub-unit says which one,
- * "GBp (pence)", "US¢ (US cents)", and with `ofMajor` what it divides:
- * "ILA (agorot, 1/100 ILS)".
- */
+/** A currency code as a reader should see it. */
 export function currencyUnitLabel(code?: string | null, { ofMajor = false }: { ofMajor?: boolean } = {}): string {
   const raw = (code ?? "").trim();
   // US cents have no standard code; the one quotes carry (USX) is shown as US¢.

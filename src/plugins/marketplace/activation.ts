@@ -1,17 +1,12 @@
 import { logFailure } from "../../utils/log-failure";
 import type { MarketplaceHost, PluginManager } from "./store";
+import { errorMessage } from "../../utils/errors";
 
 export type PluginActivation =
   | { ok: true; pluginId: string; name: string; restart?: boolean }
   | { ok: false; error: string; name?: string };
 
-/**
- * Brings a freshly installed or updated checkout into this session. What
- * cannot be activated is still recorded, with its error, so the row says
- * `failed` and the detail says why rather than the plugin simply not
- * appearing until a restart. The Plugins pane and the automatic updater both
- * come through here, so an update lands the same way whichever of them ran it.
- */
+/** Brings a freshly installed or updated checkout into this session. */
 export async function activateInstalledPlugin(
   directory: string,
   host: MarketplaceHost,
@@ -28,7 +23,7 @@ export async function activateInstalledPlugin(
       return { ok: true, pluginId: loaded.plugin.id, name, restart: true };
     } catch (error) {
       logFailure("plugin-activation", "Pending-restart plugin activation failed")(error);
-      return { ok: false, error: error instanceof Error ? error.message : String(error), name };
+      return { ok: false, error: errorMessage(error), name };
     }
   }
   if (loaded.error) {
@@ -47,14 +42,13 @@ export async function activateInstalledPlugin(
     await host.activate(loaded);
     return { ok: true, pluginId: loaded.plugin.id, name };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error), name };
+    return { ok: false, error: errorMessage(error), name };
   }
 }
 
 /**
- * Brings a fresh install into this session, the sibling plugins it brought
- * along first: IBKR Gateway, for one, registers against Interactive Brokers.
- * A sibling that only finishes after a restart holds the plugin to the same.
+ * Brings a fresh install into this session, the sibling plugins it brought along first: IBKR Gateway,
+ * for one, registers against Interactive Brokers.
  */
 export async function activateInstall(
   installed: { directory: string; peers?: readonly string[] },
@@ -71,10 +65,8 @@ export async function activateInstall(
 }
 
 /**
- * Brings plugins the automatic updater moved into this session, exactly as
- * the pane does after an update, and says so in one toast rather than one per
- * plugin. A plugin split across files keeps running its old modules until a
- * restart, so most updates finish there.
+ * Brings plugins the automatic updater moved into this session, exactly as the pane does after an
+ * update, and says so in one toast rather than one per plugin.
  */
 export async function activateUpdatedPlugins(
   directories: readonly string[],

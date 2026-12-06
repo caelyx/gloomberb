@@ -1,4 +1,4 @@
-import { memo, Profiler, useCallback, useMemo, type ReactNode } from "react";
+import { memo, Profiler, useCallback, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { useAppLanguage } from "../../../i18n/react";
 import { isPerfTraceEnabled, recordPerfSample } from "../../../utils/perf-marks";
 import { PaneFocusedProvider, PaneInViewProvider } from "../../../state/app/activity";
@@ -10,6 +10,8 @@ import type { PaneDef } from "../../../types/plugin";
 import { Box } from "../../../ui";
 import { PaneErrorBoundary } from "./error-boundary";
 import { PaneTickerFateGate } from "./ticker-fate-gate";
+import { apiClient } from "../../../api-client";
+import { PaneStatusBody } from "../../ui/status";
 
 // Under GLOOMBERB_PERF_TRACE every pane commit is reported by pane, which is
 // how a store update that fans out to the whole layout gets attributed. The
@@ -45,6 +47,13 @@ interface PaneContentProps {
   closePane?: (paneId: string) => void;
 }
 
+const subscribeSession = (listener: () => void) => apiClient.subscribeCurrentUser(listener);
+const sessionPending = () => apiClient.isDisplayScopePending();
+
+function PaneSessionGate({ children }: { children: ReactNode }) {
+  return useSyncExternalStore(subscribeSession, sessionPending, sessionPending) ? <PaneStatusBody loading /> : children;
+}
+
 export const PaneContent = memo(function PaneContent({
   component: Component,
   paneId,
@@ -66,10 +75,7 @@ export const PaneContent = memo(function PaneContent({
   const closeFailedPane = useCallback(() => {
     closePane?.(paneId);
   }, [closePane, paneId]);
-  // Built again only when what the pane is given changes. The box below
-  // always fills the pane, so a frame a resize sizes ahead of the pane's
-  // props stretches whatever lays out by CSS in it at once (a table's
-  // columns), and the rest renders at the new size when the props catch up.
+  // Built again only when what the pane is given changes.
   const body = useMemo(() => (
     <PaneErrorBoundary paneType={paneType} title={title} onClose={closePane ? closeFailedPane : undefined}>
       <PaneRenderTrace paneId={paneId} paneType={paneType}>
@@ -103,7 +109,7 @@ export const PaneContent = memo(function PaneContent({
               overflow="hidden"
               data-gloom-role="pane-content"
             >
-              {body}
+              <PaneSessionGate>{body}</PaneSessionGate>
             </Box>
           </PaneFocusedProvider>
         </PaneInViewProvider>

@@ -1,3 +1,4 @@
+import { matchesNavigationKey, useKeybindings, type ResolvedKeybindings } from "../../app/keybindings";
 import {
   useCallback,
   useEffect,
@@ -11,7 +12,7 @@ import {
 import type { ScrollBoxRenderable } from "../../ui";
 import { useBeforeShortcut, useShortcut } from "../../react/input";
 import { isPlainKey, isPlainKeyboardEvent } from "../../utils/keyboard";
-import { DataTable, PaneStatusBody, RowNote, type DataTableColumn, type DataTableProps, type NoticeProps, type PaneStatusBodyProps } from "../ui";
+import { DataTable, PaneStatusBody, RowNote, type DataTableColumn, type DataTableColumnFit, type DataTableProps, type NoticeProps, type PaneStatusBodyProps } from "../ui";
 import { useDataTableSortMenu } from "./sort-menu";
 import { useDataTableColumnMenuItems } from "./column-menu";
 import { drawnTableColumns, tableFreezesFirstColumn, tableRevealLeft, tableScrollStep } from "../ui/table-layout";
@@ -46,8 +47,9 @@ function stopTableKey(event: DataTableKeyEvent) {
 const DATA_TABLE_SELECTION_COMMIT_DELAY_MS = 150;
 
 /** The keys that step the cursor: a burst of them is what the commit delay collapses. */
-function isCursorStepKey(event: DataTableKeyEvent): boolean {
-  return isPlainKey(event, "j", "k", "down", "up", "home", "end", "pageup", "pagedown");
+function isCursorStepKey(event: DataTableKeyEvent, bindings: ResolvedKeybindings): boolean {
+  return matchesNavigationKey(bindings, "down", event) || matchesNavigationKey(bindings, "up", event)
+    || isPlainKey(event, "home", "end", "pageup", "pagedown");
 }
 
 /** Shift+Left/Right or Ctrl+Left/Right, with no other modifier. */
@@ -93,11 +95,8 @@ export type DataTableSelection<T> =
     };
 
 /**
- * What the table's body shows instead of rows while it has none to show: its
- * first page loading after a tab or filter change, a failed load, a state
- * with nothing to list. The same states `PaneStatusBody` draws, in the
- * table's place under `rootBefore`, so the query bar and figures above stay
- * on screen (and a search field keeps its focus) while the body waits.
+ * What the table's body shows instead of rows while it has none to show: its first page loading after
+ * a tab or filter change, a failed load, a state with nothing to list.
  */
 export type DataTableBodyStatus = Omit<PaneStatusBodyProps, "children" | "width" | "height" | "align">;
 
@@ -108,6 +107,12 @@ function bodyStatusShown(status: DataTableBodyStatus | undefined): status is Dat
 interface SelectionCommitTarget {
   index: number;
   id?: string;
+}
+
+/** The cursor's row to scroll into view, and the first row above it that comes with it. */
+interface SelectionScrollTarget {
+  index: number;
+  from: number;
 }
 
 export interface DataTableViewProps<
@@ -122,16 +127,12 @@ export interface DataTableViewProps<
     | "isSelected"
     | "onSelect"
     | "onActivate"
+    | "scrollToIndexFrom"
   > {
   focused?: boolean;
   selection: DataTableSelection<T>;
   onActivate?: (item: T, index: number) => void;
-  /**
-   * Fires immediately as the lightweight visual cursor moves. Expensive detail
-   * work and persisted selection belong in selection.onChange, which is
-   * coalesced across keyboard repeats and lands before any other key reaches
-   * a handler.
-   */
+  /** Fires immediately as the lightweight visual cursor moves. */
   onCursorChange?: (
     item: T,
     index: number,
@@ -139,26 +140,18 @@ export interface DataTableViewProps<
   ) => void;
   isNavigable?: (item: T, index: number) => boolean;
   /**
-   * A row that goes on from the row above it, as a wrapped description's
-   * second line does: pressing it selects (or activates, or opens the menu
-   * of) the row it belongs to, as pressing that row's first line does.
+   * A row that goes on from the row above it, as a wrapped description's second line does: pressing it
+   * selects (or activates, or opens the menu of) the row it belongs to, as pressing that row's first line does.
    */
   continuesRowAbove?: (item: T, index: number) => boolean;
   rootBefore?: ReactNode;
   rootAfter?: ReactNode;
   /**
-   * What concerns one row, said under the table while that row is selected
-   * (`RowNote`): the whole reason behind the few words the row shows, such as
-   * a name a screen could not price or a peer whose figures are stale. Null
-   * for a row with nothing to say. A note about one row never goes in the
-   * footer, whose notes are the pane's (docs/pane-conventions.md, Row messages).
+   * What concerns one row, said under the table while that row is selected (`RowNote`): the whole reason
+   * behind the few words the row shows, such as a name a screen could not price or a peer whose figures are stale.
    */
   rowNote?: (item: T, index: number) => string | { text: string; tone: NonNullable<NoticeProps["tone"]> } | null | undefined;
-  /**
-   * Replaces the table (header and rows) with a loading, error or empty
-   * state while `rootBefore` stays. Precedence is the caller's, as with
-   * `PaneStatusBody`: pass `loading` only while there is nothing to show.
-   */
+  /** Replaces the table (header and rows) with a loading, error or empty state while `rootBefore` stays. */
   status?: DataTableBodyStatus;
   rootWidth?: number;
   rootHeight?: number;
@@ -168,29 +161,19 @@ export interface DataTableViewProps<
   syncHeaderScroll?: () => void;
   onBodyScrollActivity?: DataTableProps<T, C>["onBodyScrollActivity"];
   keyboardNavigation?: boolean;
-  /**
-   * Offers "Sort by…" in the pane menu while the table is focused. On by
-   * default for a table whose headers sort (it has `onHeaderClick`); pass
-   * false to leave it out.
-   */
+  /** Offers "Sort by…" in the pane menu while the table is focused. */
   sortable?: boolean;
   /** Leaves columns a header click does not sort (a sparkline) out of "Sort by…". */
   isColumnSortable?: (column: C) => boolean;
-  /**
-   * Sets the sort outright. Pass it when a header click cycles through an
-   * unsorted state, so "Reverse Sort" flips the direction instead.
-   */
+  /** Sets the sort outright. */
   onSortChange?: (columnId: string, direction: "asc" | "desc") => void;
   onRootKeyDown?: (
     event: DataTableKeyEvent,
     context: DataTableRootKeyContext,
   ) => boolean | void;
   resetScrollKey?: unknown;
-  /**
-   * A column to bring to the middle of a table too wide for its pane: on
-   * first draw and whenever it changes. A grid whose reading is in its middle
-   * (OVDV's ATM column) opens on it rather than on its left edge.
-   */
+  initialScrollIndex?: number | null;
+  /** A column to bring to the middle of a table too wide for its pane: on first draw and whenever it changes. */
   revealColumnId?: string | null;
 }
 
@@ -225,7 +208,10 @@ export function DataTableView<
   resetScrollKey,
   revealColumnId,
   scrollToIndex,
+  scrollToIndexAlign,
   scrollToIndexVersion = 0,
+  initialScrollIndex,
+  onVisibleRangeChange,
   ...tableProps
 }: DataTableViewProps<T, C>) {
   const onHeaderClick = tableProps.onHeaderClick;
@@ -264,6 +250,7 @@ export function DataTableView<
     scrollRef,
     syncHeaderScroll,
   });
+  const navigation = useKeybindings();
   const [cursorIndex, setCursorIndex] = useState<number | null>(null);
   const pendingCommitRef = useRef(false);
   const pendingCommitTargetRef = useRef<SelectionCommitTarget | null>(null);
@@ -324,9 +311,18 @@ export function DataTableView<
       : defaultCursorIndex;
   const effectiveSelectedIndexRef = useRef(effectiveSelectedIndex);
   effectiveSelectedIndexRef.current = effectiveSelectedIndex;
+  // The row the cursor last reached by a key.
+  const keyboardCursorIndexRef = useRef<number | null>(null);
+  const firstRowShownWithRef = useRef((index: number) => index);
+  firstRowShownWithRef.current = (index) => {
+    if (!isNavigable || index >= tableProps.items.length) return index;
+    let first = index;
+    while (first > 0 && !isNavigable(tableProps.items[first - 1]!, first - 1)) first -= 1;
+    return first;
+  };
   const [selectionScrollVersion, setSelectionScrollVersion] = useState(0);
-  const [selectionScrollTarget, setSelectionScrollTarget] = useState<number | null>(null);
-  const selectionScrollTargetRef = useRef<number | null>(null);
+  const [selectionScrollTarget, setSelectionScrollTarget] = useState<SelectionScrollTarget | null>(null);
+  const selectionScrollTargetRef = useRef<SelectionScrollTarget | null>(null);
   const lastExternalSelectionScrollRef = useRef<{
     kind: DataTableSelection<T>["kind"];
     key: string | number | null;
@@ -341,23 +337,37 @@ export function DataTableView<
       lastControlledScrollRequestRef.current.index !== scrollToIndex
       || lastControlledScrollRequestRef.current.version !== scrollToIndexVersion
     );
-  const effectiveScrollToIndex = controlledScrollRequestChanged
+  const [restoreIndex, setRestoreIndex] = useState(initialScrollIndex ?? null);
+  const restoring = restoreIndex !== null && scrollToIndex == null && selectionScrollTarget === null;
+  const reportVisibleRange = useCallback<NonNullable<DataTableProps<T, C>["onVisibleRangeChange"]>>((range) => {
+    if (restoring) {
+      if (range.end === 0 || (range.start !== restoreIndex && range.end < tableProps.items.length)) return;
+      setRestoreIndex(null);
+    }
+    onVisibleRangeChange?.(range);
+  }, [onVisibleRangeChange, restoreIndex, restoring, tableProps.items.length]);
+  const selectionScrollActive = !restoring && !controlledScrollRequestChanged && selectionScrollTarget !== null;
+  const effectiveScrollToIndex = restoring ? restoreIndex : controlledScrollRequestChanged
     ? scrollToIndex
-    : selectionScrollTarget ?? scrollToIndex;
+    : selectionScrollTarget?.index ?? scrollToIndex;
 
   const requestSelectionScroll = useCallback((index: number) => {
-    if (index < 0 || selectionScrollTargetRef.current === index) return;
+    if (index < 0) return;
+    const from = keyboardCursorIndexRef.current === index ? firstRowShownWithRef.current(index) : index;
+    const pending = selectionScrollTargetRef.current;
+    if (pending?.index === index && pending.from === from) return;
     const scrollBox = effectiveScrollRef.current;
     const viewportHeight = scrollBox?.viewport?.height;
     const scrollTop = scrollBox?.scrollTop;
     if (
       typeof viewportHeight === "number"
       && typeof scrollTop === "number"
-      && index >= Math.floor(scrollTop)
+      && from >= Math.floor(scrollTop)
       && index < Math.floor(scrollTop) + Math.max(1, Math.floor(viewportHeight))
     ) return;
-    selectionScrollTargetRef.current = index;
-    setSelectionScrollTarget(index);
+    const target = { index, from };
+    selectionScrollTargetRef.current = target;
+    setSelectionScrollTarget(target);
     setSelectionScrollVersion((current) => current + 1);
   }, [effectiveScrollRef]);
   const clearSelectionScrollTarget = useCallback(() => {
@@ -434,7 +444,7 @@ export function DataTableView<
       clearSelectionScrollTarget();
       return;
     }
-    if (effectiveSelectedIndex < 0) return;
+    if (restoring || effectiveSelectedIndex < 0) return;
 
     const selectionChanged = !previous
       || previous.kind !== current.kind
@@ -451,6 +461,7 @@ export function DataTableView<
     defaultCursorIndex,
     effectiveSelectedIndex,
     requestSelectionScroll,
+    restoring,
     scrollToIndex,
     selectedIndexFromSelection,
     selection.kind,
@@ -529,7 +540,7 @@ export function DataTableView<
   // under the cursor, so a step still waiting commits before the key reaches
   // a handler, which reads the selection the pane holds.
   useBeforeShortcut((event) => {
-    if (event.defaultPrevented || event.propagationStopped || isCursorStepKey(event)) return;
+    if (event.defaultPrevented || event.propagationStopped || isCursorStepKey(event, navigation)) return;
     flushPendingCommitRef.current();
   });
 
@@ -577,6 +588,7 @@ export function DataTableView<
       return;
     }
     effectiveSelectedIndexRef.current = index;
+    keyboardCursorIndexRef.current = options.commit === "deferred" ? index : null;
     setCursorIndex(index);
     onCursorChange?.(item, index, reason);
     if (options.commit === "deferred") {
@@ -676,12 +688,7 @@ export function DataTableView<
     && (!isNavigable || isNavigable(item, index))
   ), [effectiveSelectedIndex, isNavigable]);
 
-  // The row handlers reach the latest cursor logic through a ref, so their
-  // identity survives a parent render. Most callers build `selection` inline,
-  // which used to give every handler a new identity on each render and made
-  // every visible row re-render its cells, even when nothing in it changed.
-  // The row a pressed line belongs to: itself, or for a line that goes on from
-  // the row above, the first line of that row.
+  // The row handlers reach the latest cursor logic through a ref, so their identity survives a parent render.
   const ownerIndex = (index: number) => {
     let owner = index;
     while (continuesRowAbove && owner > 0 && owner < tableProps.items.length
@@ -737,6 +744,8 @@ export function DataTableView<
   // switch Spaces). Plain arrows stay with tabs. Scoped so it runs before a tab
   // strip in the same pane, which would otherwise read Shift+Left as Left.
   const horizontalScrollScope = `data-table-columns:${useId()}`;
+  // What the table's fit left out for width, and the way back to it (`DataTableProps.columnDropOrder`).
+  const columnFitRef = useRef<DataTableColumnFit | null>(null);
   useShortcut((event) => {
     if (event.defaultPrevented || event.propagationStopped || event.targetEditable) return;
     const direction = horizontalScrollDirection(event);
@@ -745,6 +754,19 @@ export function DataTableView<
     const viewportWidth = body?.viewport?.width ?? 0;
     const currentLeft = body?.scrollLeft ?? 0;
     const maxLeft = Math.max(0, (body?.scrollWidth ?? 0) - viewportWidth);
+    // The step right from a table fitted to its width draws every column as set, scrolled to the first one the
+    // fit had left out; the step left from the start of all its columns fits them again.
+    const fit = columnFitRef.current;
+    if (direction > 0 && fit?.fitted) {
+      stopTableKey(event);
+      fit.showAll();
+      return;
+    }
+    if (direction < 0 && fit?.all && currentLeft <= 0) {
+      stopTableKey(event);
+      fit.fit();
+      return;
+    }
     if (!body || viewportWidth <= 0 || maxLeft <= 0) return;
     // At either edge the key is still the table's, so it never falls through
     // to switch a tab.
@@ -831,13 +853,13 @@ export function DataTableView<
     // free for the pane scroll keys to scroll the rows.
     if (tableProps.items.length === 0 || selection.kind === "none") return;
 
-    if (isPlainKey(event, "j", "down")) {
+    if (matchesNavigationKey(navigation, "down", event)) {
       stopTableKey(event);
       selectByOffset(1);
       return;
     }
 
-    if (isPlainKey(event, "k", "up")) {
+    if (matchesNavigationKey(navigation, "up", event)) {
       stopTableKey(event);
       selectByOffset(-1);
       return;
@@ -871,14 +893,21 @@ export function DataTableView<
       {bodyStatusShown(status) ? <PaneStatusBody {...status} /> : <DataTable<T, C>
         {...tableProps}
         columns={columns}
+        unfittedColumns={tableProps.unfittedColumns ?? columnOrder.unfittedColumns}
+        // The table drawn here gets the columns in order; a pane's own export gets that order to put on its columns.
+        exportCsv={tableProps.exportCsv && (() => tableProps.exportCsv!(columnOrder.order))}
         columnReorder={false}
         onColumnMove={onColumnMove}
         anchoredColumns={anchoredColumns}
+        columnFitRef={columnFitRef}
         headerScrollRef={effectiveHeaderScrollRef}
         scrollRef={effectiveScrollRef}
         syncHeaderScroll={effectiveSyncHeaderScroll}
         onBodyScrollActivity={handleBodyScrollActivity}
+        onVisibleRangeChange={restoring || onVisibleRangeChange ? reportVisibleRange : undefined}
         scrollToIndex={effectiveScrollToIndex}
+        scrollToIndexFrom={selectionScrollActive ? selectionScrollTarget?.from : undefined}
+        scrollToIndexAlign={restoring ? "start" : scrollToIndexAlign}
         scrollToIndexVersion={scrollToIndexVersion + selectionScrollVersion}
         isSelected={isItemSelected}
         onSelect={handleTableSelect}

@@ -1,86 +1,108 @@
 /** @jsxImportSource react */
-import { beforeAll, expect, test } from "bun:test";
-import { act, createRef } from "react";
+import { afterEach, expect, mock, test } from "bun:test";
+import { Window } from "happy-dom";
+import { act, createRef, useState } from "react";
+import { createRoot, type Root } from "react-dom/client";
 import type { MediaSurfaceHandle } from "../../../ui/host";
 import { WebMediaSurface } from "./media-surface";
-import { createDomTestHarness } from "../test-utils";
 
-// Downstream: the YouTube embed's own reports drive the surface's state.
+const origin = "https://www.youtube.com";
+const source = `${origin}/embed/abcdefghijk?autoplay=1&mute=1`;
 
-const { window: testWindow, render } = createDomTestHarness({ withUi: false });
-
-beforeAll(() => {
-  // The frame's page is YouTube's; nothing here needs it loaded.
-  testWindow.happyDOM.settings.disableIframePageLoading = true;
+let activeCleanup: (() => Promise<void>) | null = null;
+afterEach(async () => {
+  await activeCleanup?.();
+  activeCleanup = null;
 });
 
-async function renderEmbed() {
+async function embed(locationUrl: string) {
+  const testWindow = new Window({ url: locationUrl });
+  testWindow.happyDOM.settings.disableIframePageLoading = true;
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  };
+  Object.assign(globalThis, {
+    window: testWindow,
+    document: testWindow.document,
+    HTMLElement: testWindow.HTMLElement,
+    Node: testWindow.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  });
+  const container = testWindow.document.createElement("div");
+  testWindow.document.body.appendChild(container);
+  let root: Root | null = null;
+  activeCleanup = async () => {
+    if (root) await act(async () => root!.unmount());
+    await testWindow.happyDOM.close();
+    Object.assign(globalThis, prev);
+  };
+
   const states: string[] = [];
-  const muted: boolean[] = [];
-  const errors: string[] = [];
-  const handle = createRef<MediaSurfaceHandle | null>() as { current: MediaSurfaceHandle | null };
-  const container = await render(
-    <WebMediaSurface
-      src="https://www.youtube.com/embed/dgqEoriQ4yI?autoplay=1&enablejsapi=1"
-      autoPlay
-      mediaHandleRef={handle}
-      onPlaybackStateChange={(state) => states.push(state)}
-      onMutedChange={(value) => muted.push(value)}
-      onError={(message) => errors.push(message)}
-    />,
-  );
-  const frame = container.querySelector("iframe") as unknown as HTMLIFrameElement;
-  const posted: string[] = [];
-  // Stands in for the player's window: what the surface posts to, and the
-  // source its reports must come from.
-  const frameWindow = { postMessage: (message: string) => { posted.push(JSON.parse(message).func); } };
-  Object.defineProperty(frame, "contentWindow", { configurable: true, get: () => frameWindow });
-  const report = (data: unknown, { source = frameWindow as unknown, origin = "https://www.youtube.com" } = {}) =>
+  const onError = mock();
+  const media = createRef<MediaSurfaceHandle>();
+  function Harness() {
+    const [src] = useState(source);
+    return (
+      <WebMediaSurface
+        src={src}
+        autoPlay
+        muted
+        mediaHandleRef={media}
+        onPlaybackStateChange={(state) => states.push(state)}
+        onError={onError}
+      >
+        <a href="https://www.youtube.com/watch?v=abcdefghijk">Open in browser</a>
+      </WebMediaSurface>
+    );
+  }
+  await act(async () => {
+    root = createRoot(container as unknown as Element);
+    root.render(<Harness />);
+  });
+  const frame = container.querySelector("iframe")!;
+  const postMessage = mock<(message: string, targetOrigin: string) => void>();
+  const frameWindow = { postMessage } as unknown as typeof testWindow;
+  Object.defineProperty(frame, "contentWindow", { value: frameWindow });
+  const send = (
+    event: string,
+    info?: unknown,
+    from = frameWindow,
+    eventOrigin = origin,
+    id = "gloom-media",
+  ) =>
     act(async () => {
-      testWindow.dispatchEvent(new testWindow.MessageEvent("message", {
-        data: JSON.stringify(data),
-        origin,
-        source: source as never,
-      }));
+      testWindow.dispatchEvent(
+        new testWindow.MessageEvent("message", {
+          data: JSON.stringify({ event, info, id, channel: "widget" }),
+          origin: eventOrigin,
+          source: from,
+        }),
+      );
     });
-  return { states, muted, errors, handle, posted, report, container };
+  return { frame, postMessage, send, testWindow, get media() { return media.current!; }, pane: container, states };
 }
 
-test("reports what the player says, not what autoplay hoped for", async () => {
-  const { states, muted, handle, posted, report } = await renderEmbed();
-  expect(states.at(-1)).toBe("playing");
-
-  // The browser refused to start it with sound: the player stays unstarted.
-  await report({ event: "initialDelivery", info: { playerState: -1, muted: false } });
-  expect(states.at(-1)).toBe("paused");
-
-  // So `p` asks it to play, rather than pausing a player that never started.
-  await act(async () => { await handle.current?.toggle(); });
-  expect(posted.at(-1)).toBe("playVideo");
-
-  await report({ event: "onStateChange", info: 1 });
-  expect(states.at(-1)).toBe("playing");
-
-  // Muted with the player's own control.
-  await report({ event: "infoDelivery", info: { muted: true, volume: 100 } });
-  expect(muted.at(-1)).toBe(true);
-  expect(handle.current?.toggleMuted()).toBe(false);
-  expect(posted.at(-1)).toBe("unMute");
-});
-
-test("a refused embed fails with the reason", async () => {
-  const { states, errors, report, container } = await renderEmbed();
-  await report({ event: "onError", info: 150 });
-  expect(errors).toEqual(["The video's owner does not allow it to be played here."]);
-  expect(states.at(-1)).toBe("error");
-  expect(container.querySelector("iframe")).toBeNull();
-});
-
-test("ignores reports from any other window or origin", async () => {
-  const { states, errors, report } = await renderEmbed();
-  const before = [...states];
-  await report({ event: "onError", info: 150 }, { source: testWindow });
-  await report({ event: "onStateChange", info: 2 }, { origin: "https://evil.example" });
-  expect(states).toEqual(before);
-  expect(errors).toEqual([]);
+test("desktop playback accepts the HTTPS bridge only from the current frame with the player id", async () => {
+  const { frame, media, pane, states, send, postMessage, testWindow } = await embed("views://mainview/index.html");
+  const bridge = "https://gloom.sh";
+  expect(frame.src).toBe(`${bridge}/embed/tv/abcdefghijk?autoplay=1&mute=1`);
+  expect(frame.getAttribute("sandbox")).toBe("allow-scripts allow-same-origin");
+  await send("onStateChange", 1);
+  await send("onStateChange", 1, testWindow, bridge);
+  await send("onStateChange", 1, undefined, bridge, "wrong-player");
+  expect(states).toEqual(["loading"]);
+  await send("onReady", undefined, undefined, bridge);
+  await send("onStateChange", 1, undefined, bridge);
+  await act(async () => media.toggle());
+  const [message, target] = postMessage.mock.calls.at(-1)!;
+  expect(target).toBe(bridge);
+  expect(JSON.parse(message)).toMatchObject({ func: "pauseVideo", id: "gloom-media", channel: "widget" });
+  await send("onStateChange", 2, undefined, bridge);
+  await send("onError", 153, undefined, bridge);
+  expect(states).toEqual(["loading", "playing", "paused", "error"]);
+  expect(pane.querySelector("a")?.textContent).toBe("Open in browser");
 });

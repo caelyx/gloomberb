@@ -12,6 +12,7 @@ import type {
   BrokerInstanceCreateOptions,
   BrokerInstanceUpdateOptions,
   PaneSettingField,
+  NavigateTickerOptions,
   PaneTemplateCreateOptions,
   PinTickerOptions,
 } from "../../types/plugin";
@@ -19,11 +20,7 @@ import type { TickerRecord } from "../../types/ticker";
 
 export type WindowEditMode = "move" | "resize";
 
-/**
- * What the app does on behalf of plugins and the host UI. The registry starts
- * with the no-op defaults below; the app, its shell and each window bind the
- * real actions with `PluginRegistry.bindHost` as they mount.
- */
+/** What the app does on behalf of plugins and the host UI. */
 export interface PluginHostActions {
   getTicker(symbol: string): TickerRecord | null;
   getData(symbol: string): TickerFinancials | null;
@@ -66,11 +63,12 @@ export interface PluginHostActions {
   showPane(paneId: string): void;
   createPaneFromTemplate(templateId: string, options?: PaneTemplateCreateOptions): void;
   createPaneFromTemplateAsync(templateId: string, options?: PaneTemplateCreateOptions): Promise<void>;
-  openPortablePaneShareAsync(layout: LayoutMarketplacePayload): Promise<void>;
+  /** `docked` puts the pane in the layout's grid; a share link's pane floats. */
+  openPortablePaneShareAsync(layout: LayoutMarketplacePayload, options?: { placement?: "floating" | "docked" }): Promise<void>;
   hidePane(paneId: string): void;
   focusPane(paneId: string, layout?: LayoutConfig): void;
   pinTicker(symbol: string, options?: PinTickerOptions): void;
-  navigateTicker(symbol: string, options?: { sourcePaneId?: string | null }): void;
+  navigateTicker(symbol: string, options?: NavigateTickerOptions): void;
 
   getLayout(): LayoutConfig;
   updateLayout(layout: LayoutConfig): void;
@@ -82,11 +80,7 @@ export interface PluginHostActions {
   notify(notification: AppNotificationRequest): AppNotificationDelivery | void;
   /** Switches a plugin on or off the way the Plugins pane does. Not on the plugin API. */
   setPluginEnabled(pluginId: string, enabled: boolean): void;
-  /**
-   * Switches several plugins on or off as one change: one config write and
-   * one save. A switched-off plugin's panes are hidden, never removed, so
-   * switching it back on shows them where they were. Not on the plugin API.
-   */
+  /** Switches several plugins on or off as one change: one config write and one save. */
   setPluginsEnabled(changes: Readonly<Record<string, boolean>>): void;
   getPaneRuntimeState(paneId: string): PaneRuntimeState | null;
   updatePaneRuntimeState(paneId: string, patch: Partial<PaneRuntimeState>): void;
@@ -97,10 +91,7 @@ export interface PluginHostActions {
   deletePluginConfigValue(pluginId: string, key: string): Promise<void>;
 }
 
-/**
- * Stand-ins for actions nothing has bound. Pass `current` so the default
- * plugin config lookup reads whatever config the host binds later.
- */
+/** Stand-ins for actions nothing has bound. */
 export function createDefaultHostActions(current?: () => Pick<PluginHostActions, "getConfig">): PluginHostActions {
   const defaults: PluginHostActions = {
     getTicker: () => null,
@@ -191,11 +182,7 @@ export function pickPluginRuntimeHostActions(actions: PluginHostActions): Plugin
 
 type HostAction<K extends keyof PluginHostActions> = PluginHostActions[K];
 
-/**
- * The registry's old one-slot-per-action API. Reading a slot returns the bound
- * action and assigning one binds it. Kept for one release so code outside this
- * repository that still sets them keeps working.
- */
+/** The registry's old one-slot-per-action API. */
 export interface DeprecatedHostActionSlots {
   /** @deprecated Call `getTicker`; bind it with `bindHost`. */
   getTickerFn: HostAction<"getTicker">;

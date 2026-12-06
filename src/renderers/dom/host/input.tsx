@@ -4,9 +4,10 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
+  useReducer,
   useRef,
   useState,
-  type ChangeEvent,
   type ClipboardEvent,
   type CSSProperties,
   type FormEvent,
@@ -17,6 +18,7 @@ import {
 import { editableTextContextMenuItems } from "../../../ui/context-menu";
 import { useRendererHost, useUiCapabilities, type InputRenderable, type TextareaRenderable } from "../../../ui/host";
 import { toKeyEventLike } from "../input-host";
+import { isImeComposing } from "../key-event";
 import { cellHeight, cellWidth, cleanDomProps, commonStyle } from "./style";
 import { joinPastedLines } from "../../../utils/pasted-lines";
 
@@ -33,10 +35,7 @@ function textInputStyle(props: Record<string, unknown>, multiline: boolean): CSS
 
   return {
     ...base,
-    // Flush unless the caller insets the text. Longhands, never the `padding`
-    // shorthand: React writes style keys in order, and a shorthand here landed
-    // after a caller's `paddingLeft` and wiped it, so every bordered field's
-    // text sat on its border.
+    // Flush unless the caller insets the text.
     ...(overrides?.padding === undefined ? {
       paddingTop: base.paddingTop ?? 0,
       paddingRight: base.paddingRight ?? 0,
@@ -62,14 +61,6 @@ function textInputStyle(props: Record<string, unknown>, multiline: boolean): CSS
   } as CSSProperties;
 }
 
-/**
- * The Enter that confirms an IME conversion (Japanese, Chinese, Korean) must
- * not submit. WebKit already clears `isComposing` on that key, hence 229.
- */
-function isImeComposing(event: { nativeEvent: { isComposing: boolean }; keyCode: number }): boolean {
-  return event.nativeEvent.isComposing || event.keyCode === 229;
-}
-
 function getStringProp(props: Record<string, unknown>, key: string): string | undefined {
   const value = props[key];
   return typeof value === "string" ? value : undefined;
@@ -81,12 +72,7 @@ function callTextHandler(handler: unknown, value: string): void {
   }
 }
 
-/**
- * A press on a field must focus it, even when the owner's controlled flag never
- * changed. Panes and charts consume their own mousedown, which suppresses the
- * default focus move, and a field that lost focus externally would otherwise
- * stay dead until its flag happened to toggle.
- */
+/** A press on a field must focus it, even when the owner's controlled flag never changed. */
 function focusOnPress(element: HTMLInputElement | HTMLTextAreaElement | null): void {
   if (!element || document.activeElement === element) return;
   element.focus();
@@ -111,14 +97,24 @@ function useEditableValue(props: Record<string, unknown>) {
   const valueRef = useRef(value);
   valueRef.current = value;
 
-  const setValue = (nextValue: string) => {
+  const controlled = controlledValue != null;
+  const setValue = useCallback((nextValue: string) => {
     valueRef.current = nextValue;
-    if (controlledValue == null) {
-      setInternalValue(nextValue);
-    }
-  };
+    if (!controlled) setInternalValue(nextValue);
+  }, [controlled]);
 
-  return { value, valueRef, setValue };
+  return { value, controlledValue, valueRef, setValue };
+}
+
+/** Text the person typed into a field its owner controls, and the owner's value it was typed over. */
+interface TypedText {
+  text: string;
+  over: string;
+}
+
+/** What a field the owner controls shows: the owner's value, except while the text just typed waits for its answer. */
+function shownFieldValue(owner: string, typed: TypedText | null): string {
+  return typed && typed.over === owner ? typed.text : owner;
 }
 
 function useLatestRef<T>(value: T): RefObject<T> {
@@ -127,48 +123,11 @@ function useLatestRef<T>(value: T): RefObject<T> {
   return ref;
 }
 
-function useSyncedEditableElement<T extends HTMLInputElement | HTMLTextAreaElement>({
-  elementRef,
-  valueRef,
-  handleValueChange,
-  active,
-}: {
-  elementRef: RefObject<T | null>;
-  valueRef: RefObject<string>;
-  handleValueChange: (nextValue: string) => void;
-  active: boolean;
-}): () => string {
-  const syncElementValue = useCallback(() => {
-    const nextValue = elementRef.current?.value;
-    if (typeof nextValue !== "string") return valueRef.current;
-    if (nextValue !== valueRef.current) {
-      handleValueChange(nextValue);
-    }
-    return nextValue;
-  }, [elementRef, handleValueChange, valueRef]);
-
-  useEffect(() => {
-    if (!active) return;
-    let animationFrame: number | null = null;
-    const syncDomValue = () => {
-      syncElementValue();
-      animationFrame = globalThis.requestAnimationFrame?.(syncDomValue) ?? null;
-    };
-    animationFrame = globalThis.requestAnimationFrame?.(syncDomValue) ?? null;
-    return () => {
-      if (animationFrame !== null) globalThis.cancelAnimationFrame?.(animationFrame);
-    };
-  }, [active, syncElementValue]);
-
-  return syncElementValue;
-}
-
 type WebVisualCursor = TextareaRenderable["visualCursor"];
 
 /**
- * How many characters a line of the field holds before it wraps: its text
- * box over the advance of one character of its own font, as the browser lays
- * them out. A character is narrower than a terminal cell.
+ * How many characters a line of the field holds before it wraps: its text box over the advance of one
+ * character of its own font, as the browser lays them out.
  */
 function textareaColumnCount(props: Record<string, unknown>, element: HTMLTextAreaElement | null): number {
   if (typeof props.width === "number") return Math.max(1, Math.floor(props.width));
@@ -270,9 +229,22 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
   const { nativeContextMenu } = useUiCapabilities();
   const elementRef = useRef<T | null>(null);
   const propsRef = useLatestRef(props);
-  const { value, valueRef, setValue } = useEditableValue(props);
+  const { value, controlledValue, valueRef, setValue } = useEditableValue(props);
+  const controlledValueRef = useLatestRef(controlledValue);
   const [cursorOffset, setCursorOffset] = useState(value.length);
+  const typedRef = useRef<TypedText | null>(null);
+  const [, settleTyped] = useReducer((count: number) => count + 1, 0);
+  // The owner answered the edit with a value of its own: that is the field's text now.
+  useLayoutEffect(() => {
+    if (typedRef.current && typedRef.current.over !== controlledValue) typedRef.current = null;
+  }, [controlledValue]);
   const [domFocused, setDomFocused] = useState(false);
+  // While an input method composes (pinyin, kana, hangul), the field holds
+  // text the person has not chosen yet. Handing it to the owner re-renders the
+  // field mid-composition, which commits each fragment as typed text, so the
+  // field shows its own text until the composition ends.
+  const composingRef = useRef(false);
+  const [composingValue, setComposingValue] = useState<string | null>(null);
   const applyCursorOffset = (offset: number) => {
     setCursorOffset(offset);
     queueMicrotask(() => applyDomCursorOffset(elementRef.current, offset));
@@ -288,21 +260,94 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
   }, [props.focused]);
 
   const handleValueChange = useCallback((nextValue: string) => {
+    const owner = controlledValueRef.current;
+    const typed = owner == null ? null : { text: nextValue, over: owner };
+    typedRef.current = typed;
     setValue(nextValue);
     setCursorOffset(elementRef.current?.selectionStart ?? nextValue.length);
     callTextHandler(propsRef.current.onInput, nextValue);
     callTextHandler(propsRef.current.onChange, nextValue);
     callTextHandler(propsRef.current.onCursorChange, nextValue);
-  }, [propsRef, setValue]);
-  const syncElementValue = useSyncedEditableElement({
-    elementRef,
-    valueRef,
-    handleValueChange,
-    active: props.focused === true || domFocused,
-  });
+    if (!typed) return;
+    // Once the owner has had the edit, its value counts again: one that kept
+    // its old value refused the edit (a number field drops a letter), and
+    // the field shows what the owner kept.
+    queueMicrotask(() => {
+      if (typedRef.current !== typed) return;
+      typedRef.current = null;
+      settleTyped();
+    });
+  }, [controlledValueRef, propsRef, setValue]);
+  const syncElementValue = useCallback(() => {
+    if (composingRef.current) return valueRef.current;
+    const nextValue = elementRef.current?.value ?? valueRef.current;
+    if (nextValue !== valueRef.current) handleValueChange(nextValue);
+    return nextValue;
+  }, [handleValueChange, valueRef]);
+
+  const finishComposition = useCallback(() => {
+    if (!composingRef.current) return false;
+    composingRef.current = false;
+    setComposingValue(null);
+    return true;
+  }, []);
+
+  const discardComposition = useCallback(() => {
+    if (finishComposition() && elementRef.current) elementRef.current.value = valueRef.current;
+  }, [finishComposition, valueRef]);
+
+  useLayoutEffect(() => {
+    discardComposition();
+  }, [discardComposition, value]);
+
+  useLayoutEffect(() => {
+    const element = elementRef.current;
+    if (!element) return;
+    const start = () => {
+      composingRef.current = true;
+      setComposingValue(element.value);
+    };
+    const end = () => {
+      if (finishComposition()) syncElementValue();
+    };
+    element.addEventListener("compositionstart", start);
+    element.addEventListener("compositionend", end);
+    return () => {
+      element.removeEventListener("compositionstart", start);
+      element.removeEventListener("compositionend", end);
+    };
+  }, [finishComposition, syncElementValue]);
+
+  const active = props.focused === true || domFocused;
+  useEffect(() => {
+    if (!active) return;
+    let animationFrame: number | null = null;
+    const syncDomValue = () => {
+      const element = elementRef.current;
+      if (element && element.ownerDocument.activeElement !== element) discardComposition();
+      syncElementValue();
+      animationFrame = globalThis.requestAnimationFrame?.(syncDomValue) ?? null;
+    };
+    animationFrame = globalThis.requestAnimationFrame?.(syncDomValue) ?? null;
+    return () => {
+      if (animationFrame !== null) globalThis.cancelAnimationFrame?.(animationFrame);
+    };
+  }, [active, discardComposition, syncElementValue]);
+
+  const handleDomInput = (event: FormEvent<T>) => {
+    if (composingRef.current) {
+      const native = event.nativeEvent as InputEvent;
+      if (native.type !== "input" || native.isComposing !== false || native.inputType === "insertCompositionText") {
+        setComposingValue(event.currentTarget.value);
+        return;
+      }
+      finishComposition();
+    }
+    syncElementValue();
+  };
 
   const handleKeyDown = (event: KeyboardEvent<T>) => {
-    if (isImeComposing(event)) return;
+    if (isImeComposing(event.nativeEvent) || composingRef.current) return;
     const keyEvent = toKeyEventLike(event.nativeEvent);
     if (typeof propsRef.current.onKeyDown === "function") propsRef.current.onKeyDown(keyEvent);
     if (keyEvent.defaultPrevented) return;
@@ -321,10 +366,18 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
 
   const handle: InputRenderable = {
     editBuffer: {
-      getText: () => elementRef.current?.value ?? valueRef.current,
+      getText: () => composingRef.current ? valueRef.current : elementRef.current?.value ?? valueRef.current,
       setText: (nextText: string) => setValue(nextText),
     },
-    cursorOffset,
+    // The caret the person sees, read when asked: a key handled before the
+    // field re-renders (the command bar's Ctrl+W) edits where it is now.
+    get cursorOffset() {
+      const element = elementRef.current;
+      return element && !composingRef.current ? element.selectionStart ?? cursorOffset : cursorOffset;
+    },
+    set cursorOffset(offset: number) {
+      applyCursorOffset(offset);
+    },
     setCursorOffset: applyCursorOffset,
     focus: () => elementRef.current?.focus(),
     blur: () => elementRef.current?.blur(),
@@ -337,14 +390,14 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
   const elementProps = {
     ...cleanDomProps(props),
     ref: elementRef,
-    value,
+    value: composingValue ?? (controlledValue == null ? value : shownFieldValue(controlledValue, typedRef.current)),
     autoCorrect: "off",
     autoCapitalize: "off",
     autoComplete: getStringProp(props, "autoComplete") ?? "off",
     spellCheck: false,
     placeholder: getStringProp(props, "placeholder"),
-    onInput: (event: FormEvent<T>) => handleValueChange(event.currentTarget.value),
-    onChange: (event: ChangeEvent<T>) => handleValueChange(event.currentTarget.value),
+    onInput: handleDomInput,
+    onChange: handleDomInput,
     onMouseDown: () => focusOnPress(elementRef.current),
     onFocus: () => {
       setDomFocused(true);
@@ -352,6 +405,7 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
     },
     onBlur: () => {
       setDomFocused(false);
+      discardComposition();
       callTextHandler(propsRef.current.onBlur, syncElementValue());
     },
     onKeyDown: handleKeyDown,
@@ -360,7 +414,7 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
       onPaste: (event: ClipboardEvent<T>) => {
         const element = elementRef.current;
         const text = event.clipboardData?.getData("text/plain");
-        if (!element || !text || !/[\t\r\n]/.test(text)) return;
+        if (!element || composingRef.current || !text || !/[\t\r\n]/.test(text)) return;
         event.preventDefault();
         element.setRangeText(joinPastedLines(text, "list"), element.selectionStart ?? element.value.length, element.selectionEnd ?? element.value.length, "end");
         handleValueChange(element.value);
@@ -374,6 +428,7 @@ function useWebEditable<T extends HTMLInputElement | HTMLTextAreaElement>(
       void renderer.showContextMenu(editableTextContextMenuItems());
     },
     onSelect: () => {
+      if (composingRef.current) return;
       setCursorOffset(elementRef.current?.selectionStart ?? valueRef.current.length);
       callTextHandler(propsRef.current.onCursorChange, valueRef.current);
     },
@@ -400,8 +455,7 @@ export const WebTextarea = forwardRef<TextareaRenderable, Record<string, unknown
       textareaColumnCount(props, elementRef.current),
       props.wrapText === true || props.wrapMode === "word" || props.wrapMode === "char",
     );
-    return {
-      ...field.handle,
+    const textarea = {
       get virtualLineCount() {
         return metrics().virtualLineCount;
       },
@@ -417,6 +471,8 @@ export const WebTextarea = forwardRef<TextareaRenderable, Record<string, unknown
       addHighlight: () => {},
       clearLineHighlights: () => {},
     };
+    // The field's own getters (its caret, its focus) stay live: a spread would keep what they read now.
+    return Object.defineProperties(textarea, Object.getOwnPropertyDescriptors(field.handle)) as typeof textarea & InputRenderable;
   });
 
   return <textarea {...field.elementProps} />;

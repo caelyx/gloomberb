@@ -1,15 +1,4 @@
-/**
- * The account gates panes share.
- *
- * `SignInWall` is the one wall a pane shows when it cannot load anything until
- * the account is right: same headline grammar, same explanation slot, same two
- * actions, wherever it appears. A pane only supplies the phrase that finishes
- * "Sign in to ...", so the copy stays in one voice instead of drifting per pane.
- * `InlineAuthActions` is the other shape: the same actions, drawn the same
- * way, in a surface that still shows something without them, such as the
- * chat composer of a saved login or an unverified account.
- * `ProWall` is the signed-in counterpart for a pane body that needs Pro.
- */
+/** The account gates panes share. */
 import { useId } from "react";
 import { Box, Text, useUiCapabilities } from "../../../ui";
 import { Button, EmptyState, PaneStatusBody, usePaneMenuItems } from "../../../components";
@@ -17,11 +6,12 @@ import { NATIVE_STATE_INSET } from "../../../components/ui/status";
 import { usePluginAppActions } from "../../runtime";
 import { colors } from "../../../theme/colors";
 import { t, tf } from "../../../i18n";
-import { useCloudPlanAction, useCloudUpgradeAction } from "../shared/cloud-upgrade";
-import { requestAuthDialog } from "../../../account/auth-dialog";
+import { useCloudPlanAction, useCloudUpgradeAction, type InlineAuthActionsProps, type ProWallProps, type SignInWallProps } from "../../cloud-ui";
+import { requestAuthDialog, requestEmailConfirmation } from "../../../account/auth-dialog";
 import type { AccountMode } from "../../../account/auth-model";
 import { recordWallCtaClicked } from "../../../api-client/research-activity";
-import { WallTeaser } from "../shared/wall-teaser";
+import { useLockWall } from "./lock-wall";
+import { useCloudPromptsActive } from "../../cloud-prompts";
 
 function openAuth(
   openCommandBar: (query?: string) => void,
@@ -35,15 +25,14 @@ function openAuth(
 const RESEND_VERIFICATION = "Resend Verification Email";
 
 /**
- * The account actions as buttons: Sign up free and Log in, or the resend for
- * an unconfirmed address. One look for the wall and for the inline copy, so
- * the same action never reads as two different controls.
- *
- * Where both show, Sign up free leads and is the primary: most people who
- * meet a wall have no account yet, and a Log in form is a dead end for them.
- * Log in stays beside it. A surface that offers Log in alone (a saved login)
- * keeps it as its primary.
+ * What every "Resend Verification Email" button does: sends the link and opens the confirmation
+ * dialog, which names the address and carries on once the link is opened.
  */
+function resendVerification(openCommandBar: (query?: string) => void) {
+  if (!requestEmailConfirmation()) openCommandBar(RESEND_VERIFICATION);
+}
+
+/** The account actions as buttons: Sign up free and Log in, or the resend for an unconfirmed address. */
 function AuthButtons({ showSignup, needsVerification, onAuth, onResend, stopPropagation = false }: {
   showSignup: boolean;
   needsVerification: boolean;
@@ -61,32 +50,25 @@ function AuthButtons({ showSignup, needsVerification, onAuth, onResend, stopProp
   );
 }
 
-export interface InlineAuthActionsProps {
-  showSignup?: boolean;
-  /** The session exists but the address is unconfirmed: the resend replaces the sign-in buttons. */
-  needsVerification?: boolean;
-  /**
-   * `buttons` is the wall's buttons in the wall's row, for a surface such as
-   * the chat composer where the actions must read as controls. `plain` is
-   * clickable text, for chrome that is itself a row of text (a status bar).
-   */
-  variant?: "buttons" | "plain";
-}
-
-export function InlineAuthActions({ showSignup = true, needsVerification = false, variant = "buttons" }: InlineAuthActionsProps) {
+export function CloudInlineAuthActions({ showSignup = true, needsVerification = false, variant = "buttons" }: InlineAuthActionsProps) {
+  const cloudPrompts = useCloudPromptsActive();
   const { openCommandBar } = usePluginAppActions();
   const authenticate = (mode: AccountMode) => openAuth(openCommandBar, mode);
   const logIn = () => authenticate("login");
   const signUp = () => authenticate("signup");
-  const resend = () => openCommandBar(RESEND_VERIFICATION);
+  const resend = () => resendVerification(openCommandBar);
   // Inside a pane (the chat composer) the pane menu lists them, so they need
   // no mouse; the status bar copy has the Log In command instead.
-  usePaneMenuItems(`inline-auth:${useId()}`, () => needsVerification
-    ? [{ id: "resend-verification", label: t(RESEND_VERIFICATION), onSelect: resend }]
-    : [
-      ...(showSignup ? [{ id: "sign-up", label: t("Sign up free"), onSelect: signUp }] : []),
-      { id: "log-in", label: t("Log in"), onSelect: logIn },
-    ], [openCommandBar, needsVerification, showSignup]);
+  usePaneMenuItems(`inline-auth:${useId()}`, () => {
+    if (!cloudPrompts) return null;
+    return needsVerification
+      ? [{ id: "resend-verification", label: t(RESEND_VERIFICATION), onSelect: resend }]
+      : [
+        ...(showSignup ? [{ id: "sign-up", label: t("Sign up free"), onSelect: signUp }] : []),
+        { id: "log-in", label: t("Log in"), onSelect: logIn },
+      ];
+  }, [cloudPrompts, openCommandBar, needsVerification, showSignup]);
+  if (!cloudPrompts) return null;
   if (variant === "plain") {
     return (
       <Box flexDirection="row">
@@ -106,86 +88,87 @@ export function InlineAuthActions({ showSignup = true, needsVerification = false
   );
 }
 
-export interface SignInWallProps {
-  /** A fixed, content-free id for this wall, ending in -signin. */
-  placement: string;
-  width?: number;
-  height?: number;
-  symbol?: string | null;
-  exchange?: string;
-  /**
-   * Finishes the headline: "Sign in to {action}." / "Verify your email to
-   * {action}.". A lowercase verb phrase, no trailing period.
-   */
-  action: string;
-  /** The session exists but the address is unconfirmed, so signing in again solves nothing. */
-  needsVerification?: boolean;
-  /** One line for anything the pane still has to explain; most panes need none. */
-  hint?: string;
+/**
+ * What stands in for a wall while its lock asks its routes, and for good when
+ * no plan reads anything for the ticker: the pane's loading state, then the
+ * one sentence, with nothing to sign up for or buy.
+ */
+function LockState({ none }: { none?: string }) {
+  return none ? <PaneStatusBody empty emptyTitle={none} /> : <PaneStatusBody loading align="center" />;
 }
 
 /** The account wall for a pane body that cannot render until the account is right. */
-export function SignInWall({ placement, action, needsVerification = false, hint, width = 0, height = 0, symbol, exchange }: SignInWallProps) {
+export function CloudSignInWall({ placement, action, needsVerification = false, pro = false, hint: paneHint, lock, symbol, exchange }: SignInWallProps) {
+  const cloudPrompts = useCloudPromptsActive();
   const { openCommandBar } = usePluginAppActions();
   const { nativePaneChrome } = useUiCapabilities();
+  const offer = useLockWall(cloudPrompts ? lock : undefined, "sign-in", symbol, exchange);
+  if (!cloudPrompts) {
+    return (
+      <PaneStatusBody
+        empty
+        emptyTitle={t("Gloom Cloud is disabled.")}
+        emptyMessage={t("Enable the Gloom Cloud plugin to sign in.")}
+      />
+    );
+  }
+  if (offer.pending || offer.none) return <LockState none={offer.none} />;
+  const hint = [paneHint, offer.free].filter(Boolean).join(" ") || undefined;
   const title = needsVerification
     ? tf("Verify your email to {action}.", { action: t(action) })
-    : tf("Sign in to {action}.", { action: t(action) });
+    : pro ? tf("Gloom Cloud Pro: Sign in to {action}.", { action: t(action) })
+      : tf("Sign in to {action}.", { action: t(action) });
   const authenticate = (mode: AccountMode) => {
     recordWallCtaClicked(placement, mode);
     openAuth(openCommandBar, mode);
   };
 
   return (
-    <WallTeaser experiment="wall_teaser_signin" placement={placement} title={title} message={hint}
-      width={width} height={height} symbol={symbol} exchange={exchange}>
-      <Box flexDirection="column" paddingX={1} paddingY={1} data-gloom-ui="sign-in-wall" style={nativePaneChrome ? NATIVE_STATE_INSET : undefined}>
-        <EmptyState
-          title={title}
-          hint={hint}
-          actions={(
-            <AuthButtons
-              showSignup
-              needsVerification={needsVerification}
-              onAuth={authenticate}
-              onResend={() => openCommandBar(RESEND_VERIFICATION)}
-            />
-          )}
-        />
-      </Box>
-    </WallTeaser>
+    <Box flexDirection="column" paddingX={1} paddingY={1} data-gloom-ui="sign-in-wall"
+      data-gloom-sign-in={needsVerification ? "verify-email" : pro ? "pro" : "free"} style={nativePaneChrome ? NATIVE_STATE_INSET : undefined}>
+      <EmptyState
+        title={title}
+        hint={hint}
+        actions={(
+          <AuthButtons
+            showSignup
+            needsVerification={needsVerification}
+            onAuth={authenticate}
+            onResend={() => resendVerification(openCommandBar)}
+          />
+        )}
+      />
+    </Box>
   );
 }
 
-export interface ProWallProps {
-  width: number;
-  height: number;
-  symbol?: string | null;
-  exchange?: string;
-  /** The upgrade intent's placement id, e.g. "jobs-wall"; see `CloudUpgradeOptions.placement`. */
-  placement: string;
-  /** The headline, e.g. "Hiring data is part of Gloom Cloud Pro." */
-  title: string;
-  /** What Pro unlocks here. */
-  message: string;
-}
-
 /** The upgrade wall for a pane body that needs Pro; Manage account covers a plan the account already has. */
-export function ProWall({ placement, title, message, width, height, symbol, exchange }: ProWallProps) {
+export function CloudProWall({ placement, title, message, lock, symbol, exchange }: ProWallProps) {
+  const cloudPrompts = useCloudPromptsActive();
   const openUpgrade = useCloudUpgradeAction(placement);
   const openPlan = useCloudPlanAction();
-  // The status body carries the pane inset that a bare EmptyState lacks.
-  return (
-    <WallTeaser placement={placement} title={title} message={message} width={width} height={height} symbol={symbol} exchange={exchange}>
+  const offer = useLockWall(cloudPrompts ? lock : undefined, "pro", symbol, exchange);
+  if (!cloudPrompts) {
+    return (
       <PaneStatusBody
         empty
-        emptyTitle={title}
-        emptyMessage={message}
-        actions={<>
-          <Button label={t("Upgrade to Pro")} onPress={openUpgrade} />
-          <Button label={t("Manage account")} variant="secondary" onPress={openPlan} />
-        </>}
+        emptyTitle={t("Gloom Cloud is disabled.")}
+        emptyMessage={t("Enable the Gloom Cloud plugin to access this dataset.")}
       />
-    </WallTeaser>
+    );
+  }
+  if (offer.pending || offer.none) return <LockState none={offer.none} />;
+  // The status body carries the pane inset that a bare EmptyState lacks.
+  return (
+    <PaneStatusBody
+      empty
+      emptyTitle={title}
+      emptyMessage={message}
+      emptyHint={offer.free}
+      actions={<>
+        <Button label={t("Upgrade to Pro")} onPress={openUpgrade} />
+        <Button label={t("Manage account")} variant="secondary" onPress={openPlan} />
+      </>}
+    />
   );
 }

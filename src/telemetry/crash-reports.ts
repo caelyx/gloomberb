@@ -1,4 +1,5 @@
 import { logFailure } from "../utils/log-failure";
+import { escapeRegExp } from "../utils/format";
 import {
   apiClient,
   type CrashReportError,
@@ -7,28 +8,12 @@ import {
   type CrashReportsPayload,
   type UpdateFailureReport,
 } from "../api-client";
+import { redactText } from "../feedback/redact";
 import type { TelemetryConfig } from "../types/config";
 import { isSleepRpcTimeout, RpcTimeoutError } from "../utils/rpc-timeout-error";
 import { VERSION } from "../version";
 
-/**
- * Automatic crash reports.
- *
- * Uncaught errors, unhandled rejections, render crashes and plugin load
- * failures are posted to Gloom's API, which forwards them to error tracking;
- * the app never talks to an analytics service itself. What leaves the
- * machine is the error (type, message, stack), the surface, the app version
- * and the OS. A plugin load failure can add a line of state about the
- * plugin's files to the message (see `CrashReportContext.detail`). Nothing
- * from the workspace goes along: no portfolio, config,
- * query, ticker list or layout. The user's home directory is replaced by `~`
- * before sending.
- *
- * The renderer installs a host that says which surface this is and where the
- * off switch lives; until then reports are held in memory, so a failure
- * during startup is still sent once the app is up. Reporting never throws
- * and never blocks: errors are batched, deduplicated per session and capped.
- */
+/** Automatic crash reports. */
 
 const FLUSH_DELAY_MS = 2_000;
 const MAX_ERRORS_PER_REQUEST = 10;
@@ -50,10 +35,7 @@ export interface CrashReporterHost {
   isEnabled(): boolean;
   /** Random and stable per install. Null means nothing can be sent yet. */
   getInstallId(): Promise<string | null> | string | null;
-  /**
-   * Keeps a batch on disk synchronously, for a process that is about to die
-   * before a request could complete. Cleared once a send succeeds.
-   */
+  /** Keeps a batch on disk synchronously, for a process that is about to die before a request could complete. */
   spool?(payload: SpooledCrashReport): void;
   clearSpool?(): void;
   /** Batches left behind by a previous session, sent once at startup. */
@@ -73,11 +55,7 @@ export interface CrashReportContext {
   componentStack?: string | null;
   /** A failed update step (update-failures.ts), sent as it is: it holds no free text. */
   update?: UpdateFailureReport;
-  /**
-   * State that explains the failure, appended to the message in brackets.
-   * The message, not the stack: error tracking keeps only frames from the
-   * stack, and an import error has none.
-   */
+  /** State that explains the failure, appended to the message in brackets. */
   detail?: string;
 }
 
@@ -129,10 +107,6 @@ export function stripHomeDir(text: string, homeDir: string | null | undefined): 
   return result;
 }
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function clip(value: string, maxLength: number): string {
   return value.length > maxLength ? value.slice(0, maxLength) : value;
 }
@@ -154,11 +128,7 @@ function describeError(error: unknown): { type: string; message: string; stack?:
   return { type: "Error", message: String(error) };
 }
 
-/**
- * The top frame, so two errors with the same type, message and origin count
- * once. V8 and Bun write `at fn (file:line:col)` under the message line;
- * WebKit writes `fn@file:line:col` with no message line at all.
- */
+/** The top frame, so two errors with the same type, message and origin count once. */
 function topFrame(stack: string | undefined, type: string): string {
   if (!stack) return "";
   const lines = stack.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -335,8 +305,8 @@ function takeBatch(queue: PendingError[], current: CrashReporterHost): PendingEr
 function scrub(error: CrashReportError, homeDir: string | null | undefined): CrashReportError {
   return {
     ...error,
-    message: stripHomeDir(error.message, homeDir),
-    ...(error.stack ? { stack: stripHomeDir(error.stack, homeDir) } : {}),
+    message: redactText(stripHomeDir(error.message, homeDir)),
+    ...(error.stack ? { stack: redactText(stripHomeDir(error.stack, homeDir)) } : {}),
   };
 }
 

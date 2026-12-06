@@ -26,15 +26,19 @@ name: UI benchmark
 # is kept, and the base is pictured in the same step as the head.
 #
 # Eight shards, split by a hash of each function's token like the UI tokens
-# workflow's four: shard i holds half of UI tokens shard (i - 1) % 4 + 1 and
-# reads its snapshot. A pull request runs all eight at once, about ten
-# minutes each. Main runs four at a time and one commit at a time, so a burst
-# of merges pictures the newest; a pull request from a commit in between
-# pictures its base itself.
+# workflow's two: shard i holds a quarter of UI tokens shard (i - 1) % 2 + 1
+# and reads its snapshot. On pull requests it runs on demand when the
+# `ui-benchmark` label is present (or via manual dispatch), so day-to-day merges
+# do not spend eight runner slots on an informational diff. A nightly schedule
+# pictures main's head to keep base pictures warm.
 on:
   pull_request:
     branches:
       - main
+    types:
+      - labeled
+      - synchronize
+      - reopened
     paths:
       - "src/renderers/dom/**"
       - "src/renderers/browser/**"
@@ -50,10 +54,9 @@ on:
       - "scripts/pane-chrome/tab-visits.ts"
       - "scripts/build-web.ts"
       - ".github/workflows/ui-benchmark.yml"
-  # Any commit on main can be where a pull request leaves it.
-  push:
-    branches:
-      - main
+  schedule:
+    # 03:30 UTC nightly, warming main's base pictures off-peak.
+    - cron: "30 3 * * *"
   workflow_dispatch:
     inputs:
       base:
@@ -68,11 +71,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request cancels its older run. Main never cancels a
-# run half done: a push waits for the one running and replaces any waiting.
+# A newer push to a pull request cancels its older run. Scheduled main warmups
+# run one at a time.
 concurrency:
-  group: ui-benchmark-${{ github.event_name == 'push' && 'main' || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: ui-benchmark-${{ github.event_name == 'schedule' && 'main' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 env:
   GLOOMBERB_NO_TELEMETRY: "1"
@@ -80,18 +83,19 @@ env:
 
 jobs:
   shoot:
-    name: ${{ github.event_name == 'push' && 'Picture main' || 'Picture base and head' }}, shard ${{ matrix.shard }} of 8
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ui-benchmark')
+    name: ${{ github.event_name == 'schedule' && 'Picture main' || 'Picture base and head' }}, shard ${{ matrix.shard }} of 8
     runs-on: ubuntu-latest
     timeout-minutes: 45
     continue-on-error: true
     strategy:
       fail-fast: false
-      max-parallel: ${{ github.event_name == 'push' && 4 || 8 }}
+      max-parallel: 4
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       # A pull request's own commit, not its merge with main: its base is where it left main.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -101,7 +105,7 @@ jobs:
 
       # Before the fonts are read for the key: it installs some.
       - name: Install ImageMagick
-        run: command -v compare >/dev/null || (sudo apt-get update && sudo apt-get install -y imagemagick)
+        run: command -v compare >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends imagemagick)
 
       # The base ref comes in through the environment, never into the script's text.
       - id: keys
@@ -113,8 +117,8 @@ jobs:
         run: |
           echo "chrome=$(sed -n 's/^const CHROME_VERSION = "\(.*\)";$/\1/p' scripts/pane-chrome/browser.ts)" >> "$GITHUB_OUTPUT"
           echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
-          echo "snapshot=$(( (SHARD - 1) % 4 + 1 ))" >> "$GITHUB_OUTPUT"
-          if [ "$EVENT" = push ]; then
+          echo "snapshot=$(( (SHARD - 1) % 2 + 1 ))" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = schedule ]; then
             base=$(git rev-parse HEAD)
           elif [ -n "$BASE_REF" ]; then
             base=$(git rev-parse --verify --end-of-options "$BASE_REF^{commit}")
@@ -123,12 +127,12 @@ jobs:
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/gloomberb-pane-chrome/chrome-headless-shell-${{ steps.keys.outputs.chrome }}
           key: chrome-headless-shell-${{ steps.keys.outputs.chrome }}-${{ runner.os }}-${{ runner.arch }}
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/gloomberb-pane-chrome/ui-audit-plugins
           key: ui-audit-plugins-${{ steps.keys.outputs.week }}
@@ -136,11 +140,11 @@ jobs:
 
       - id: snapshot
         name: Restore the data snapshot
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/gloomberb-pane-chrome/ui-replay
-          key: ui-replay-v2-${{ steps.keys.outputs.snapshot }}of4-${{ steps.keys.outputs.week }}
-          restore-keys: ui-replay-v2-${{ steps.keys.outputs.snapshot }}of4-
+          key: ui-replay-v2-${{ steps.keys.outputs.snapshot }}of2-${{ steps.keys.outputs.week }}
+          restore-keys: ui-replay-v2-${{ steps.keys.outputs.snapshot }}of2-
 
       - id: base-key
         name: Key the base's pictures
@@ -152,15 +156,15 @@ jobs:
           echo "key=$(bun scripts/pane-chrome/ui-benchmark.ts base-key --base "$BASE" --shard "$((SHARD - 1))/8"
           --replay "$HOME/.cache/gloomberb-pane-chrome/ui-replay")" >> "$GITHUB_OUTPUT"
 
-      # Main only asks whether its commit is pictured already (a rerun).
+      # Scheduled main warmups only ask whether the commit is pictured already.
       - id: kept
         name: Restore the base's pictures
         if: steps.base-key.outputs.key != ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/ui-benchmark-base
           key: ${{ steps.base-key.outputs.key }}
-          lookup-only: ${{ github.event_name == 'push' }}
+          lookup-only: ${{ github.event_name == 'schedule' }}
 
       - id: base
         name: Picture the base
@@ -176,13 +180,13 @@ jobs:
       # Saved before the head is pictured, so a run cancelled by a newer push still leaves them.
       - name: Keep the base's pictures
         if: steps.base.outputs.kept == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/ui-benchmark-base
           key: ${{ steps.base-key.outputs.key }}
 
       - name: Picture the head
-        if: github.event_name != 'push'
+        if: github.event_name != 'schedule'
         env:
           BASE: ${{ steps.keys.outputs.base }}
           SHARD: ${{ matrix.shard }}
@@ -194,8 +198,8 @@ jobs:
           if [ -n "$KEY" ]; then args+=(--base-cache "$HOME/ui-benchmark-base"); fi
           bun run ui:benchmark shoot "${args[@]}"
 
-      - if: github.event_name != 'push'
-        uses: actions/upload-artifact@v4
+      - if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ui-benchmark-shard-${{ matrix.shard }}
           path: ~/ui-benchmark-shard
@@ -205,8 +209,8 @@ jobs:
   report:
     name: Report the blast radius
     needs: shoot
-    # After failed shards too (the report says the count is incomplete), not after a cancel.
-    if: ${{ !cancelled() && github.event_name != 'push' }}
+    # After failed shards too (the report says the count is incomplete), not after a cancel or skipped PR.
+    if: ${{ !cancelled() && github.event_name != 'schedule' && needs.shoot.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     continue-on-error: true
@@ -217,16 +221,16 @@ jobs:
     steps:
       # The only job here with a write token: no token on disk, and no Actions
       # cache restored (the shards run plugins' code, which could save one).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - uses: ./.github/actions/setup-bun
 
       - name: Install ImageMagick
-        run: command -v compare >/dev/null || (sudo apt-get update && sudo apt-get install -y imagemagick)
+        run: command -v compare >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends imagemagick)
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: ui-benchmark-shard-*
           path: ~/ui-benchmark/shards
@@ -239,7 +243,7 @@ jobs:
           bun run ui:benchmark report --shards ~/ui-benchmark/shards --out ~/ui-benchmark --expect-shards 8
           ${PR:+--comment "$PR"}
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ui-benchmark
           path: |

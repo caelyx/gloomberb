@@ -1,6 +1,7 @@
 import type { CliCommandContext } from "../../types/plugin";
 import { currencyNameStop } from "../currency-name-hint";
 import { tickerShapedWord } from "../symbol-args";
+import { errorMessage } from "../../utils/errors";
 
 export function takeOption(args: string[], name: string): string | undefined {
   const equalsPrefix = `${name}=`;
@@ -25,12 +26,18 @@ export function takeFlag(args: string[], name: string): boolean {
   return true;
 }
 
+/** Reports whether an option flag (`--name` or `--name=...`) was passed and removes its value when present. */
+export function takeFlagOption(args: string[], name: string): { given: boolean; value: string | undefined } {
+  const given = args.some((arg) => arg === name || arg.startsWith(`${name}=`));
+  return { given, value: given ? takeOption(args, name) : undefined };
+}
+
 export function parseJsonPayload(value: string | undefined, ctx: CliCommandContext): unknown {
   if (!value) return {};
   try {
     return JSON.parse(value);
   } catch (error) {
-    ctx.fail("Payload must be valid JSON.", error instanceof Error ? error.message : String(error));
+    ctx.fail("Payload must be valid JSON.", errorMessage(error));
   }
 }
 

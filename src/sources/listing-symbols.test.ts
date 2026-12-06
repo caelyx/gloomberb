@@ -1,7 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { getListingSymbol, getListingSymbolsToTry, listingSuffixExchange, listingSuffixVenue } from "./listing-symbols";
+import {
+  getListingSymbol,
+  getListingSymbolsToTry,
+  listingSuffixConflictsWithExchange,
+  listingSuffixExchange,
+  listingSuffixVenue,
+} from "./listing-symbols";
 
 describe("Listing symbol aliases", () => {
+  test("Hanoi uses the local symbol and the Vietnamese suffix identifies Ho Chi Minh City", () => {
+    expect(getListingSymbolsToTry("PVS", "XHNX", { exactExchange: true })).toEqual(["PVS"]);
+    expect(getListingSymbolsToTry("FPT", "XSTC", { exactExchange: true })).toEqual(["FPT.VN"]);
+    expect(listingSuffixVenue("FPT.VN")).toEqual({ symbol: "FPT", exchange: "HOSE" });
+    expect(listingSuffixVenue("FPT.VN", "HNX")).toBeNull();
+  });
+
   test("canonicalizes MIC aliases before applying exchange suffixes", () => {
     expect(getListingSymbol("VOD", "XLON")).toBe("VOD.L");
     expect(getListingSymbol("VOD:XLON", "LSE")).toBe("VOD.L");
@@ -25,6 +38,31 @@ describe("Listing symbol aliases", () => {
       expect(listingSuffixExchange(listed!)).toBe(venue!);
     }
     expect(getListingSymbol("REP", "MCE")).toBe("REP.MC");
+  });
+
+  test("a Prague listing takes .PR, never the Philippine .PS the PSE code once stood for", () => {
+    for (const venue of ["PSE", "XPRA", "PRA"]) {
+      expect(getListingSymbol("CEZ", venue), venue).toBe("CEZ.PR");
+      expect(getListingSymbolsToTry("CEZ", venue), venue).toEqual(["CEZ.PR"]);
+      expect(getListingSymbolsToTry("CEZ", venue, { exactExchange: true }), venue).toEqual(["CEZ.PR"]);
+    }
+    expect(listingSuffixVenue("CEZ.PR")).toEqual({ symbol: "CEZ", exchange: "PSE" });
+    expect(listingSuffixConflictsWithExchange("CEZ.PR", "PSE")).toBe(false);
+    // A Philippine symbol stays whole, naming no venue.
+    expect(getListingSymbol("AC.PS", "")).toBe("AC.PS");
+    expect(listingSuffixVenue("AC.PS")).toBeNull();
+  });
+
+  test("Pakistan Stock Exchange and Nigerian Exchange listings take .KA and .LG, and each suffix names its venue back", () => {
+    expect(getListingSymbol("OGDC", "PSX")).toBe("OGDC.KA");
+    expect(getListingSymbolsToTry("OGDC", "PSX", { exactExchange: true })).toEqual(["OGDC.KA"]);
+    expect(listingSuffixVenue("OGDC.KA")).toEqual({ symbol: "OGDC", exchange: "PSX" });
+    expect(listingSuffixVenue("LUCK.KA", "PSX")).toEqual({ symbol: "LUCK", exchange: "PSX" });
+    expect(listingSuffixConflictsWithExchange("OGDC.KA", "PSX")).toBe(false);
+    // A pasted DANGCEM.LG was "not a ticker" before: the suffix named no venue.
+    expect(getListingSymbol("DANGCEM", "NGX")).toBe("DANGCEM.LG");
+    expect(listingSuffixVenue("DANGCEM.LG")).toEqual({ symbol: "DANGCEM", exchange: "NGX" });
+    expect(listingSuffixVenue("MTNN.LG", "XNSA")).toEqual({ symbol: "MTNN", exchange: "NGX" });
   });
 
   test("a TSX Venture listing takes .V now that VENTURE reads as TSXV, and .V names it back", () => {

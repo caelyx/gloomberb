@@ -19,6 +19,7 @@ import { desktopBootFramePath, saveDesktopBootFrame } from "../window/boot-frame
 import { saveDesktopViewIds } from "./view-ids";
 import type { DesktopBackend, DesktopRpc } from "./backend";
 import { logFailure } from "../../../../utils/log-failure";
+import { errorMessage } from "../../../../utils/errors";
 
 function normalizeText(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
@@ -34,7 +35,7 @@ function playNotificationSound(sound: string | undefined): void {
   } catch (error) {
     console.warn("notification sound failed", {
       command: command.command,
-      message: error instanceof Error ? error.message : String(error),
+      message: errorMessage(error),
     });
   }
 }
@@ -43,11 +44,7 @@ function windowForRpcKey(backend: DesktopBackend, windowKey: string | undefined)
   return backend.nativeWindow(windowKey);
 }
 
-/**
- * Electrobun has no fullscreen event, so the view asks after every resize.
- * A runtime whose native library cannot answer reports windowed, which is the
- * layout the header held before it could ask at all.
- */
+/** Electrobun has no fullscreen event, so the view asks after every resize. */
 function isWindowFullscreen(backend: DesktopBackend, windowKey: string | undefined): boolean {
   try {
     return windowForRpcKey(backend, windowKey)?.isFullScreen?.() === true;
@@ -178,10 +175,7 @@ export async function handleDesktopHostRequest(
       if (menu.length === 0) return false;
       const requestId = getContextMenuRequestId(menu);
       if (requestId) backend.trackContextMenuRequest(requestId, rpc);
-      // On Windows the menu opens on a thread of its own (context-menu-thread.ts)
-      // and this returns at once. Where that thread failed, the menu holds
-      // this thread until it closes, the freeze the thread removes: a stall.
-      // Elsewhere a menu that holds the thread waits on the person.
+      // On Windows the menu opens on a thread of its own (context-menu-thread.ts) and this returns at once.
       measureNativeCall("context-menu.show", () => ContextMenu.showContextMenu(menu as never), {
         waitsOnPerson: process.platform !== "win32",
       });

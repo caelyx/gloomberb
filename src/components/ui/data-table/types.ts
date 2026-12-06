@@ -6,89 +6,50 @@ export type DataTableColumn = Pick<
   ColumnConfig,
   "id" | "label" | "width" | "align"
 > & {
+  /** Opts the drawn header into a plugin translation. The raw `label` remains the fallback and export/report label. */
+  labelTranslation?: { pluginId: string; key: string };
   headerColor?: string;
   headerBackgroundColor?: string;
-  /**
-   * Artwork drawn before the header label on the desktop and the web, such as
-   * a flag. It is decoration: the terminal does not draw it, and exports,
-   * automation and screen readers read only `label`.
-   */
+  /** Desktop/web decoration before the header label (e.g., flag). Ignored in terminal, exports, and screen readers. */
   headerLeading?: ReactNode;
-  /**
-   * The plain words behind a short label ("Impact" for IMP), shown on hover on
-   * the desktop and the web. The terminal has no hover and shows `label` only.
-   */
+  /** Desktop/web hover tooltip expanding a short header label (e.g., "Impact" for IMP). */
   title?: string;
   flexGrow?: number;
-  /**
-   * Every row can leave this column blank with nothing missing: its value
-   * comes after an event the row is still waiting on (an earnings move, an
-   * IPO's first-day return, a halt's resumption). `shot --strict` counts a
-   * column blank in every row as data the pane lost, except this one.
-   */
+  /** Minimum cell width when fitting a `flexGrow` column; defaults to half its width, floor 12 (`tableColumnFitFloor`). */
+  fitFloor?: number;
+  /** Marks a non-leading column that identifies the row (e.g., option chain strike) so width-fitting never drops it. */
+  identifiesRow?: boolean;
+  /** Exempts the whole column from `shot --strict` blank-column checks (e.g., controls or pending-event outcomes). Use `DataTableCell.mayBeBlank` for row-specific blanks. */
   mayBeBlank?: boolean;
-  /**
-   * Leave this column out of the pane while every data row renders an empty
-   * cell or MISSING_VALUE. Use for unavailable coverage, not a pending event
-   * (mayBeBlank). "visible" checks just the rows wholly in view, for a
-   * chronological history whose older rows have coverage its recent rows
-   * lack. Scrolling restores the column when a row has a value. Reports and
-   * CSV exports keep the column and its raw cells.
-   */
+  /** Hides the column while all rows (or all visible rows with `"visible"`) are blank/MISSING_VALUE. Preserved in reports and CSV exports. */
   omitWhenEmpty?: boolean | "visible";
+  /** Hides the column when 2+ rows render identical text (set only when all rows are loaded or query-fixed). Preserved in reports and CSV exports. */
+  omitWhenSame?: boolean;
 };
 
 export interface DataTableCell {
   text: string;
-  /** Muted context after `text`, shown whole only when both fit on one line. Does not change the exported value. */
+  /** Text used by reports/exports/captures when drawn `text` omits pane context (e.g., FDA drug column). */
+  reportText?: string;
+  /** Muted suffix after `text`, shown only when both fit on one line. Ignored in exports. */
   note?: string;
-  /**
-   * The end of `text` a column too narrow for it keeps whole, with the space
-   * before it: the cut shortens what comes first, so a contract's month
-   * always shows ("Brent Crude Oil Last Day… Jan 2027"). Exports and reports
-   * read `text` whole.
-   */
+  /** Trailing substring of `text` kept intact during truncation (e.g., contract month). Exports keep `text` whole. */
   keepEnd?: string;
-  /**
-   * What CSV export writes instead of `text`: the full-precision number behind
-   * it (3.45 for +3.45%, 1234567890 for 1.23B), or a date as an ISO string or
-   * Date. `null` exports an empty cell. Without it, a right-aligned column of
-   * numbers exports them read back from `text`.
-   */
+  /** Raw numeric/ISO/Date value for CSV export (`null` exports empty); defaults to parsing right-aligned `text`. */
   value?: number | string | Date | null;
-  /**
-   * The unit `value` is in where `text` does not say it (USD for a market cap
-   * shown as 72.26B). A column whose values share one names it in its export
-   * header: MCAP (USD).
-   */
+  /** Export unit appended to the CSV header (`MCAP (USD)`) when `text` omits it. */
   valueUnit?: string;
-  /**
-   * This row has no value here yet, with nothing missing: it comes after an
-   * event the row is still waiting on (an economic release not yet out). The
-   * column-wide form is DataTableColumn.mayBeBlank; this one is for a column
-   * whose other rows must have the value. `shot --strict` counts a column
-   * blank in every other row as data the pane lost, and leaves this row out.
-   */
+  /** Unit for numeric rendered-view reports and CSV export instead of parsing `text`. */
+  reportValueUnit?: string;
+  /** Exempts this cell from `shot --strict` blank checks when the row owes no value (pending release, in-talks deal). */
   mayBeBlank?: boolean;
   content?: ReactNode;
-  /**
-   * The cells `content` takes to show whole in the terminal, where a table
-   * fits its columns to what they hold before it cuts one or pushes one out of
-   * view. Without it a drawn cell's column keeps the width the pane set.
-   */
+  /** Display width of `content` in terminal cells for column auto-sizing and edge clipping. */
   contentWidth?: number;
-  /**
-   * Artwork drawn before `text` on the desktop and the web, such as a flag.
-   * It is decoration: the terminal does not draw it, and exports, automation
-   * and screen readers read only `text`. Unlike `content`, the text itself
-   * keeps its clipping, alignment and selection color.
-   */
+  /** Desktop/web decoration before `text` (e.g., flag). Ignored in terminal/exports; preserves text clipping and selection color. */
   leading?: ReactNode;
   color?: string;
-  /**
-   * Keeps `color` on the selected row of a table with
-   * `selectedTextOverridesCellColor`, for a tone the selection must not hide.
-   */
+  /** Keeps cell `color` on selected rows when `selectedTextOverridesCellColor` is set. */
   keepColorWhenSelected?: boolean;
   backgroundColor?: string;
   attributes?: number;
@@ -102,82 +63,70 @@ export interface DataTableSectionHeader {
   attributes?: number;
   /** Makes the header itself clickable, e.g. to collapse its group. */
   onMouseDown?: (event: any) => void;
-  /**
-   * Set on a collapsible group: the renderer draws the disclosure marker, and
-   * when `isNavigable` lets the cursor onto the header, Enter calls
-   * `onMouseDown` instead of `onActivate`.
-   */
+  /** Collapsible group state; draws a disclosure marker and routes Enter on navigable headers to `onMouseDown`. */
   expanded?: boolean;
-  /**
-   * A quiet control at the right end of the header that acts on the whole
-   * group, such as the preset its rows are set to. A header is not a stop for
-   * the cursor, so the pane gives the same action a key (a footer hint).
-   */
+  /** Right-aligned group action control; pair with a pane footer shortcut since headers are not cursor stops. */
   action?: {
-    /** What the control says, already translated: the group's current setting. */
+    /** Translated label showing the group's current setting. */
     label: string;
-    /** Desktop tooltip: what pressing it does. */
+    /** Desktop hover tooltip. */
     title?: string;
     onPress: () => void;
   };
 }
 
-/** How a table's columns move when the reader drags a header (`DataTableProps.columnReorder`). */
+/** Column drag-reorder configuration (`DataTableProps.columnReorder`). */
 export interface DataTableColumnReorder {
-  /** How many leading columns stay first. Unset, the first column and the narrow marks before it (`rowAnchorColumnCount`). */
+  /** Leading anchored columns kept first; defaults to `rowAnchorColumnCount`. */
   anchored?: number;
-  /**
-   * Names this table's remembered order, for a pane that shows several
-   * tables naming their rows with the same column whose other columns
-   * differ. Unset, the id of the column that names the row (the last
-   * anchored one).
-   */
+  /** Persistence key when a pane renders multiple tables sharing the same anchor column id. */
   key?: string;
-  /**
-   * The pane's own ordered list of the columns it shows, for a pane whose
-   * settings choose and order them (an ordered-multi-select): a drag rewrites
-   * that list instead of keeping an order of its own, so Settings and the
-   * table agree.
-   */
+  /** Controlled column order synced with pane settings (replaces internal `pane.columnOrder` storage). */
   control?: {
     order: readonly string[];
-    /**
-     * The list the pane shows while its setting is unset. Reset Columns puts
-     * the list back in this order (without it the pane menu offers none),
-     * and a list that comes out the same is `undefined` to `onChange`.
-     */
+    /** Baseline order for Reset Columns; matching `defaultOrder` emits `undefined` to `onChange`. */
     defaultOrder?: readonly string[];
-    /** The list to keep, or undefined to remove the setting, so columns later added to the defaults reach the pane. */
+    /** Persists the new order, or `undefined` to reset to defaults. */
     onChange: (order: string[] | undefined) => void;
   };
 }
 
-/** Where `scrollToIndex` puts its row: the nearest edge, the middle, or the top of the viewport. */
+/** Column width-fit state exposed by `DataTable` via `columnFitRef` for keyboard horizontal navigation. */
+export interface DataTableColumnFit {
+  hidden: number;
+  fitted: boolean;
+  all: boolean;
+  showAll: () => void;
+  fit: () => void;
+}
+
+/** Row alignment for `scrollToIndex`. */
 export type DataTableScrollAlign = "nearest" | "center" | "start";
 
 interface DataTableRowState {
   selected: boolean;
-  /**
-   * Terminal: the selected row's pane does not have the keys, so the row sits
-   * on the quieter fill (`inactiveSelectedBg`) in its own colours. A colour a
-   * cell picks for the selection is picked for that fill
-   * (`inactiveSelectedText`).
-   */
+  /** Terminal: pane is unfocused, so the selected row uses `inactiveSelectedBg` and `inactiveSelectedText`. */
   inactive?: boolean;
 }
 
 export interface DataTableVisibleRange {
-  /** First visible row index. */
   start: number;
-  /** Exclusive end of the visible row range. */
   end: number;
-  /**
-   * The rows wholly in view, without the buffer, where they are not
-   * start/end: a row the viewport cuts at an edge, drawn in part, is left
-   * out. A capture that ends on a whole row draws exactly these.
-   */
+  /** Fully visible row range excluding partially clipped edge rows and overscan buffer. */
   wholeStart?: number;
   wholeEnd?: number;
+}
+
+/**
+ * A row can follow independent external data without invalidating its table.
+ * `version` is stable between notifications and changes when the row does.
+ * `read` is pure and keeps the row key, order and geometry; change `items`
+ * when those or omitWhenEmpty columns change.
+ */
+export interface DataTableRowSource<T> {
+  subscribe(item: T, listener: () => void): () => void;
+  version(item: T): number;
+  read(item: T): T;
 }
 
 export interface DataTableProps<
@@ -190,19 +139,29 @@ export interface DataTableProps<
   sortDirection: "asc" | "desc";
   /** Sorts by a column. Without it the header is plain labels and ignores clicks. */
   onHeaderClick?: (columnId: string) => void;
-  /**
-   * Dragging a header moves its column (once the press moves a few pixels or
-   * two cells; a click still sorts, on the release rather than the press),
-   * and the pane remembers the order under `pane.columnOrder`: Reset
-   * Columns in the pane menu puts the pane's own back. The columns that name
-   * the row stay first. `false` keeps the pane's order, for columns that are
-   * one ordered axis (periods, tenors, strikes) or a fixed format.
-   */
+  /** Enables header drag-reordering persisted under `pane.columnOrder`; `false` locks fixed axes (periods, strikes). */
   columnReorder?: false | DataTableColumnReorder;
-  /** Set by `DataTable` from `columnReorder` for the renderer: moves a column to an index. Absent where the order is fixed. */
+  /** Internal: injected by `DataTable` from `columnReorder` for the renderer. */
   onColumnMove?: (columnId: string, toIndex: number) => void;
-  /** Set by `DataTable` with `onColumnMove`: the leading columns a drag neither moves nor drops before. */
+  /** Internal: leading columns excluded from drag/drop. */
   anchoredColumns?: number;
+  /**
+   * Columns to hide first when narrow (least needed first; string[] entries drop/keep as an atomic
+   * group, and overlapping groups merge).
+   */
+  columnDropOrder?: readonly (string | readonly string[])[];
+  /** Internal: reports measured body width in cells. */
+  onViewportWidthChange?: (cells: number) => void;
+  /** Internal: reveals all width-hidden columns. */
+  onShowAllColumns?: () => void;
+  /** Scrolls a column horizontally into view whenever `version` changes. */
+  scrollToColumn?: { id: string; version: number };
+  /** Internal: omitted columns whose cells still carry `reportText`, emitted via `data-gloom-row-report-cells` for captures. */
+  reportTextColumns?: ReadonlyArray<{ column: C; at: number }>;
+  /** Internal: semantic tree node id (`data-gloom-ui-node`) binding rendered columns to this specific table. */
+  semanticNodeId?: string | null;
+  /** Internal: exposes width-fit state to `DataTableView` horizontal navigation keys. */
+  columnFitRef?: RefObject<DataTableColumnFit | null>;
   headerScrollRef: RefObject<ScrollBoxRenderable | null>;
   scrollRef: RefObject<ScrollBoxRenderable | null>;
   syncHeaderScroll: () => void;
@@ -229,22 +188,12 @@ export interface DataTableProps<
     index: number,
     rowState: DataTableRowState,
   ) => DataTableCell;
-  /**
-   * Draws every text cell of the selected row in the selection text color,
-   * over the cell's own `color` unless it sets `keepColorWhenSelected` or the
-   * color is the theme's up or down tone, which every table keeps on the
-   * selected row (selectedRowCellColor). Without it only cells that leave
-   * `color` unset turn to that color.
-   */
+  /** Overrides cell `color` with selection text color on selected rows (except positive/negative tones and `keepColorWhenSelected`). */
   selectedTextOverridesCellColor?: boolean;
-  /**
-   * What a row's cells were drawn from, compared by identity. Visible rows are
-   * memoized: one re-renders when its item, selection, version or `renderCell`
-   * changes. A table whose cells read fast-changing data (quotes) keeps
-   * `renderCell` stable and returns a version that changes with that row's
-   * data, so one symbol's tick redraws one row instead of every visible cell.
-   */
+  /** Per-row cache key so fast updates (e.g., quotes) re-render only the changed row while keeping `renderCell` stable. */
   getRowVersion?: (item: T, index: number) => unknown;
+  /** Independent updates for visible rows; `read` also supplies exports and reports. */
+  rowSource?: DataTableRowSource<T>;
   renderSectionHeader?: (
     item: T,
     index: number,
@@ -254,72 +203,47 @@ export interface DataTableProps<
     index: number,
     rowState: DataTableRowState,
   ) => string | undefined;
+  /** Renders the entire row (including value colors and badges) in `textMuted` while keeping it selectable. */
+  isRowMuted?: (item: T, index: number) => boolean;
   emptyContent?: ReactNode;
   bodyAfter?: ReactNode;
   emptyStateTitle: string;
   emptyStateHint?: string;
-  /** Buttons under the empty state's title, for what the reader can do about it (Clear search). */
+  /** Action buttons rendered under `emptyStateTitle` (e.g., Clear search). */
   emptyStateActions?: ReactNode;
   virtualize?: boolean;
-  /**
-   * Every row shows and nothing scrolls: a table set inline in a page, such as
-   * a list of shortcuts. The terminal gives it the rows of the box it sits in;
-   * the desktop and the web make it exactly as tall as its header and rows,
-   * which a count of rows cannot, the header being a taller bar there.
-   */
+  /** Sizes the table to fit all rows inline without internal scrolling (e.g., shortcut tables). */
   fitRows?: boolean;
   overscan?: number;
   columnGap?: number;
   horizontalPadding?: number;
   fillAvailableWidth?: boolean;
   showHorizontalScrollbar?: boolean;
-  /**
-   * Keep the row identifier visible during horizontal scrolling. Unset, the
-   * first column is pinned while the table is too wide for its viewport and
-   * that column leaves the rest at least half of it (`tableFreezesFirstColumn`);
-   * `false` lets it scroll away.
-   */
+  /** Pins the first column during horizontal scroll when it leaves >=50% viewport width (`tableFreezesFirstColumn`); `false` disables pinning. */
   freezeFirstColumn?: boolean;
   /** Append export-only source records after the displayed table. */
   getExportMetadata?: () => readonly (readonly unknown[])[];
-  /** What the table is of, which names its exported file (`Asia shock-2026-…csv`) in place of the pane's title. */
+  exportEnabled?: boolean;
+  /** Base filename for CSV export instead of the pane title. */
   exportName?: string;
-  /**
-   * Columns an export adds after the table's own, naming what each row is, as
-   * `quote --csv` ends its rows (`QUOTE_EXPORT_IDENTITY_HEADERS`): their
-   * headers, and each row's cells, or null for a row that is no record (a
-   * summary line), which exports them empty.
-   */
+  /** Extra identity columns appended to CSV exports (`QUOTE_EXPORT_IDENTITY_HEADERS`); return `null` for non-record rows. */
   exportIdentity?: {
     headers: readonly string[];
     cells: (item: T) => readonly unknown[] | null;
   };
-  /**
-   * What Export CSV writes in place of the rows drawn, for a pane whose
-   * export is the data behind its view rather than one table: the backtest
-   * writes its daily curve, as `fn BT --csv --equity` prints it.
-   */
-  exportCsv?: () => string;
-  /**
-   * The rows Export CSV writes in place of `items`, for a table that draws
-   * fewer rows than it holds: a watchlist writes the rows of a collapsed group too.
-   */
+  /** Custom CSV generator replacing table rows (e.g., backtest equity curve); `inReaderOrder` applies the user's column drag order. */
+  exportCsv?: (inReaderOrder: (columns: readonly C[]) => C[]) => string;
+  /** Eligible columns in reader order before width-fitting. */
+  unfittedColumns?: readonly C[];
+  /** Full row list for CSV export when `items` omits collapsed or filtered rows. */
   exportItems?: T[];
-  /**
-   * A rendered-view report (`gloom fn`) reads every row, not only those
-   * the viewport shows. For a bounded table a reader needs whole, such as an
-   * option chain's strike window; leave it off for long or paged lists.
-   */
+  /** Includes all rows in rendered-view `gloom fn` reports instead of only visible rows (use only for bounded tables). */
   reportEveryRow?: boolean;
-  /**
-   * Columns a rendered-view report's JSON and CSV carry after the drawn ones,
-   * which the table never draws and its text report leaves out: figures a
-   * script reads that the view has no room for (FUT's 3M, 6M and 1Y
-   * returns). `renderCell` renders them like any column. Read only with
-   * `reportEveryRow`.
-   */
+  /** Hidden columns rendered via `renderCell` for CSV export and `reportEveryRow` JSON/CSV reports (omitted from text reports). */
   reportColumns?: readonly C[];
   scrollToIndex?: number | null;
+  /** Secondary anchor row above `scrollToIndex` brought into view together if space permits (ignored when centered). */
+  scrollToIndexFrom?: number | null;
   scrollToIndexAlign?: DataTableScrollAlign;
   scrollToIndexVersion?: number;
 }

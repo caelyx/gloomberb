@@ -3,6 +3,7 @@ import { cashInMajorUnits } from "../utils/dividend-cash";
 import { resolveCurrencyUnit } from "../utils/currency-units";
 import { logFailure } from "../utils/log-failure";
 import { dividendReferencePrice } from "../utils/trailing-dividend";
+import { scalePricePoint } from "./currency-conversion";
 import { observationDate } from "./price-comparison";
 import { CHART_RESOLUTION_STEP_MS, chartBarSizeStepMs } from "./resolution";
 import type { ResolvedSeries, TimeSeriesPoint } from "./types";
@@ -16,16 +17,11 @@ export interface CashDistribution {
 export interface TotalReturnOptions {
   /** The session day a bar belongs to, `YYYY-MM-DD`. */
   dayOf: (point: TimeSeriesPoint) => string;
-  /**
-   * A bar's price in the distributions' currency unit, or null when the two
-   * currencies differ (nothing is converted).
-   */
+  /** A bar's price in the distributions' currency unit, or null when the two currencies differ (nothing is converted). */
   cashPrice: (price: number) => number | null;
   /**
-   * Bars longer than a session (weekly, monthly) are dated at their start, so a
-   * distribution belongs to the bar that holds its ex-date, not the first one
-   * dated on or after it. This is how many days a bar holds; the last bar holds
-   * that many from its own date, and a distribution after that precedes no bar.
+   * Bars longer than a session (weekly, monthly) are dated at their start, so a distribution belongs to
+   * the bar that holds its ex-date, not the first one dated on or after it.
    */
   barDays?: number;
   /** Today, `YYYY-MM-DD`: a distribution dated after it has not gone ex. */
@@ -44,10 +40,6 @@ function barEnd(day: string, barDays: number): string {
   if (barDays >= 28 && barDays % 30 === 0) end.setUTCMonth(end.getUTCMonth() + barDays / 30);
   else end.setUTCDate(end.getUTCDate() + barDays);
   return end.toISOString().slice(0, 10);
-}
-
-function scaled(value: number | null | undefined, factor: number): number | null | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value * factor : value;
 }
 
 /**
@@ -91,16 +83,7 @@ export function reinvestDistributions(
       }
       next += 1;
     }
-    if (factor === 1) return point;
-    return {
-      ...point,
-      value: scaled(point.value, factor) ?? null,
-      ...point.rawValue !== undefined ? { rawValue: scaled(point.rawValue, factor) ?? null } : {},
-      ...point.open !== undefined ? { open: scaled(point.open, factor) } : {},
-      ...point.high !== undefined ? { high: scaled(point.high, factor) } : {},
-      ...point.low !== undefined ? { low: scaled(point.low, factor) } : {},
-      ...point.close !== undefined ? { close: scaled(point.close, factor) } : {},
-    };
+    return factor === 1 ? point : scalePricePoint(point, factor);
   });
   return { points: adjusted, applied };
 }
@@ -132,6 +115,7 @@ export async function totalReturnSeries(
   loadActions: () => Promise<CorporateActionsData | null>,
   priceCurrency: string | undefined,
   asOf: Date,
+  unavailableDays?: ReadonlySet<string>,
 ): Promise<TotalReturnOutcome> {
   const priceOnly = (notice: string): TotalReturnOutcome => ({ series: { ...series, returnBasis: "price" }, notice });
   const actions = await loadActions().catch(logFailure("total-return", "Loading distribution history failed", null));
@@ -149,12 +133,33 @@ export async function totalReturnSeries(
   if (dividends.length > 0 && dividendReferencePrice(1, priceCurrency, currency) === null) {
     return priceOnly(`distributions are in ${currency}, not the price currency; showing the price return.`);
   }
-  const { points } = reinvestDistributions(series.points, dividends, {
-    dayOf: (point) => observationDate(point.date.getTime(), series),
+  const dayOf = (point: TimeSeriesPoint) => observationDate(point.date.getTime(), series);
+  const asOfDay = asOf.toISOString().slice(0, 10);
+  let eligible = series.points;
+  const rejected: TimeSeriesPoint[] = [];
+  if (unavailableDays?.size) {
+    eligible = series.points.filter((point) => {
+      if (!unavailableDays.has(dayOf(point))) return true;
+      rejected.push(point);
+      return false;
+    });
+    const days = eligible.map(dayOf).sort();
+    const first = days[0];
+    const last = days.at(-1);
+    const missing = first && last && dividends.find(({ exDate, amount }) => Number.isFinite(amount) && amount > 0
+      && exDate > first && exDate <= last && exDate <= asOfDay && unavailableDays.has(exDate));
+    if (missing) {
+      const reason = `ex-date close unavailable (${missing.exDate})`;
+      return { series: { ...series, returnBasis: "price", returnBasisReason: reason }, notice: `${reason}; showing the price return.` };
+    }
+  }
+  const { points } = reinvestDistributions(eligible, dividends, {
+    dayOf,
     cashPrice: (price) => dividendReferencePrice(price, priceCurrency, currency),
     barDays: barDaysLongerThanSession(series),
-    asOf: asOf.toISOString().slice(0, 10),
+    asOf: asOfDay,
   });
   // "ECC Close" is its price: a label the chart wrote from the field says what the series is now.
-  return { series: { ...series, points, returnBasis: "total", label: series.label.replace(/ (?:Close|Price|Open|High|Low)$/, " Total return") } };
+  return { series: { ...series, points: rejected.length ? [...points, ...rejected].sort((left, right) => +left.date - +right.date) : points,
+    returnBasis: "total", label: series.label.replace(/ (?:Close|Price|Open|High|Low)$/, " Total return") } };
 }

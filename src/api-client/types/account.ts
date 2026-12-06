@@ -2,11 +2,13 @@ export interface AccountProfile {
   id: string;
   email: string;
   emailVerified: boolean;
-  plan: "free" | "pro";
-  /** ISO timestamp when the free Pro trial ends; null once it has lapsed or was never started. */
+  plan: "free" | "plus" | "pro";
+  /** ISO timestamp when the free trial ends; null once it has lapsed or was never started. */
   trialEndsAt?: string | null;
-  /** Plan the server actually entitles right now, i.e. `plan` upgraded to "pro" while a trial is running. */
+  /** What servers from before Plus sent: "pro" for any plan in force, Plus included. */
   effectivePlan?: "free" | "pro";
+  /** The plan in force right now, a trial or a team's plan included. Older servers leave it out. */
+  tier?: "free" | "plus" | "pro";
   username: string | null;
   name: string;
   company: string | null;
@@ -41,16 +43,12 @@ export interface PublicPortfolioAnalytics {
 }
 
 /**
- * What an MCP key reaches beyond market data: `data` is market and filing
- * tools only, `read` adds notes, teams and collections, `write` lets the agent
- * save notes and change collection items.
+ * What an MCP key reaches beyond market data: `data` is market and filing tools only, `read` adds
+ * notes, teams and collections, `write` lets the agent save notes and change collection items.
  */
 export type McpKeyScope = "data" | "read" | "write";
 
-/**
- * A key just created with `POST /account/mcp/keys`. `token` is the secret,
- * which the server never returns again: show it once, never store it.
- */
+/** A key just created with `POST /account/mcp/keys`. */
 export interface CreatedMcpKey {
   token: string;
   apiKey: { id: string; name: string; scope: McpKeyScope };

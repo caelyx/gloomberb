@@ -66,39 +66,33 @@ export function CommandBar({
   onRunSetupAgain,
   onNativeOccluderChange,
 }: CommandBarProps) {
+  const env = useCommandBarEnvironment();
   const {
     activeCollectionId,
-    activeFinancials,
-    activePortfolio,
-    activeTickerData,
     activeTickerSymbol,
     availableCommands: allAvailableCommands,
-    cellHeightPx,
-    cellWidthPx,
     dispatch,
     getCommittedThemeId,
-    nativeListScrollRef,
-    nativePaneChrome,
-    nativeWindowChrome,
     persistConfig,
-    skipTickerSearchDebounceRef,
     state,
     stateRef,
-    termHeight,
-    termWidth,
     themePickerRef,
-    titleBarOverlay,
     visibleListStateRef,
-  } = useCommandBarEnvironment();
-  const canExit = useRendererHost().canExit !== false;
+  } = env;
+  const rendererHost = useRendererHost();
+  const canExit = rendererHost.canExit !== false;
+  const planAccess = usePlanAccess();
+  // Only the web app on a computer whose desktop app opens links (a Mac) can hand one to it, and only an account has one to continue in.
+  const handsOffToDesktopApp = !!rendererHost.openInDesktopApp && planAccess.signedIn;
   // Without an updater (the web terminal) neither checking nor a channel means anything.
   const availableCommands = useMemo(() => allAvailableCommands.filter((command) => {
     if (command.id === "check-for-updates" || command.id === "release-channel") return !!onCheckForUpdates;
     if (command.id === "run-setup-again") return !!onRunSetupAgain;
     // A browser tab is closed by the browser; the page cannot quit.
     if (command.id === "quit") return canExit;
+    if (command.id === "open-in-desktop-app") return handsOffToDesktopApp;
     return true;
-  }), [allAvailableCommands, canExit, onCheckForUpdates, onRunSetupAgain]);
+  }), [allAvailableCommands, canExit, handsOffToDesktopApp, onCheckForUpdates, onRunSetupAgain]);
   const {
     applyThemePreview,
     clearThemePreview,
@@ -110,39 +104,28 @@ export function CommandBar({
     getCommittedThemeId,
     themePickerRef,
   });
-  const {
-    closeAll,
-    currentRoute,
-    currentRouteRef,
-    dismissCommandBar,
-    isAutomationQuery,
-    lastMainBrowseRef,
-    openingQuery,
-    markRootSelectionNavigated,
-    popRoute,
-    pushRoute,
-    rootHoveredIdx,
-    rootModeInfo,
-    rootModeKindRef,
-    rootQuery,
-    rootQueryRef,
-    rootSelectionNavigatedRef,
-    rootSelectedIdx,
-    setRootHoveredIdx,
-    setRootQuery,
-    setRootSelectedIdx,
-    setRouteStack,
-    updateTopRoute,
-  } = useCommandBarNavigationState({
+  const nav = useCommandBarNavigationState({
     availableCommands,
     dispatch,
     initialQuery: state.commandBarQuery,
     restoreThemePreview,
   });
+  const {
+    closeAll,
+    currentRoute,
+    currentRouteRef,
+    isAutomationQuery,
+    lastMainBrowseRef,
+    openingQuery,
+    rootHoveredIdx,
+    rootModeInfo,
+    rootQuery,
+    rootQueryRef,
+    rootSelectedIdx,
+    setRootQuery,
+  } = nav;
 
-  // Searches follow the Usage setting, both what the AI may keep and the
-  // report. Read from the live store: turning Usage off from the bar must
-  // count at once, not at the bar's next render (it may never render again).
+  // Searches follow the Usage setting, both what the AI may keep and the report.
   const liveStateRef = useAppStateRef();
   const searchLoggingAllowed = useCallback(() => usageTelemetryAllowed(liveStateRef.current.config), [liveStateRef]);
   // Filled in below, once the assist runtime has run.
@@ -163,9 +146,7 @@ export function CommandBar({
     routeOpen: currentRoute !== null,
     searchIdFor,
   });
-  // Every close that follows something running goes through here, so the
-  // search report sends what ran rather than a dismissal. Esc, a click outside
-  // the bar and the bar's own key close without it.
+  // Every close that follows something running goes through here, so the search report sends what ran rather than a dismissal.
   const closeAfterRun = useCallback((options?: { revertThemePreview?: boolean }) => {
     finishSearchReport();
     closeAll(options);
@@ -176,59 +157,28 @@ export function CommandBar({
     closeAll();
   }, [closeAll, dismissSearchReport]);
 
+  const actions = useCommandBarActionRuntime({
+    env,
+    nav,
+    closeAll: closeAfterRun,
+    dataProvider,
+    onCheckForUpdates,
+    onRunSetupAgain,
+    pluginRegistry,
+    quitApp,
+    rootThemeBaseIdRef,
+    tickerRepository,
+  });
   const {
     adaptTickerSearchRouteResult,
     buildLayoutItems,
-    buildPaneSettingItems,
-    buildTickerSearchResultItems,
-    buildWindowModeItems,
-    collectionWorkflowActions,
-    createPaneTemplateItem,
     createPluginCommandItem,
-    executeCollectionCommand,
     getAvailablePaneShortcutTemplates,
     getAvailablePaneTemplates,
     getAvailablePluginCommands,
-    localTickerSearchResultItems,
     mapTickerSearchCandidateToResultItem,
-    nonShortcutPaneTemplateItems,
     openInlineConfirm,
-    openModeRoute,
-    openPaneTemplateWorkflow,
-    paneShortcutItems,
-    persistLayoutChange,
-    pluginCommandItems,
-    pluginCommandResultItems,
-    readTickerSearchCache,
-    runDirectCommand,
-    runSecurityDescriptionShortcut,
-    tickerActionItems,
-    writeTickerSearchCache,
-  } = useCommandBarActionRuntime({
-    activeCollectionId,
-    activeFinancials,
-    activeTickerData,
-    activeTickerSymbol,
-    closeAll: closeAfterRun,
-    config: state.config,
-    dataProvider,
-    dispatch,
-    focusedPaneId: state.focusedPaneId,
-    onCheckForUpdates,
-    onRunSetupAgain,
-    persistConfig,
-    pluginRegistry,
-    pushRoute,
-    quitApp,
-    rootThemeBaseIdRef,
-    setRootQuery,
-    skipTickerSearchDebounceRef,
-    state,
-    stateRef,
-    themePickerRef,
-    tickerRepository,
-    tickers: state.tickers,
-  });
+  } = actions;
 
   const getTickerSearchTickers = useCallback(() => stateRef.current.tickers, []);
   const hasPaneSettings = useCallback((paneId: string) => pluginRegistry.hasPaneSettings(paneId), [pluginRegistry]);
@@ -272,9 +222,7 @@ export function CommandBar({
     ? listingChoiceQuery(rootQuery)
     : null;
 
-  // Runs the typed text again once a plugin installed from the bar is in, the
-  // way a key bound to it would. Not over a dialog opened since: the bar would
-  // sit over it without its keys, and close a form the user is filling in.
+  // Runs the typed text again once a plugin installed from the bar is in, the way a key bound to it would.
   const rerunQuery = useCallback((query: string) => {
     if (isDialogOpen()) return;
     dispatch({ type: "SET_COMMAND_BAR", open: true, query, launch: { kind: "run-query", query } });
@@ -299,7 +247,6 @@ export function CommandBar({
     closeBar,
   });
 
-  const planAccess = usePlanAccess();
   const buildAssistInventory = useCallback(() => buildAssistCommandInventory({
     commands: availableCommands,
     pluginCommands: getAvailablePluginCommands(),
@@ -328,12 +275,7 @@ export function CommandBar({
   const runRootQueryRef = useRef<
     ((query: string, options?: { fallbackPrefix?: string }) => boolean) | null
   >(null);
-  /**
-   * Query whose answer the user is already waiting on, set by activating the
-   * "Thinking…" row. The row leads the list and holds the default selection, so
-   * Enter has to mean something even before the answer is back: it claims the
-   * answer, and the best candidate runs the moment it lands.
-   */
+  /** Query whose answer the user is already waiting on, set by activating the "Thinking…" row. */
   const assistPendingRunRef = useRef<string | null>(null);
   const askAssistNow = useCallback(() => {
     assistPendingRunRef.current = rootQueryRef.current.trim();
@@ -454,53 +396,24 @@ export function CommandBar({
     tickerSearchPending,
     tickerSearchResults,
   } = useCommandBarRootRuntime({
-    activeCollectionId,
-    activePortfolio,
-    activeTickerData,
-    activeTickerSymbol,
+    env,
+    nav,
+    actions,
     assist,
     availableCommands,
     bindKey,
-    buildLayoutItems,
-    buildPaneSettingItems,
     buildRecentTickerItem,
-    buildTickerSearchResultItems,
-    buildWindowModeItems,
-    createPaneTemplateItem,
-    createPluginCommandItem,
-    currentRoute,
     dataProvider,
-    executeCollectionCommand,
-    getAvailablePaneShortcutTemplates,
     getRecentPaneTemplate,
-    leadingShortcutCode: leadingCode,
     getTickers: getTickerSearchTickers,
     hasPaneSettings,
-    localTickerSearchResultItems,
-    nativeListScrollRef,
-    nonShortcutPaneTemplateItems,
-    openModeRoute,
-    paneShortcutItems,
-    pluginCommandItems,
-    pluginCommandResultItems,
+    leadingShortcutCode: leadingCode,
     pluginInstallItem: pluginTurnOnItem ?? pluginInstallItem,
-    providerResultItems,
-    providerMatchItems,
     providerCategoryPriorities,
+    providerMatchItems,
+    providerResultItems,
     providerSearching,
-    readTickerSearchCache,
-    rootModeKind: rootModeInfo.kind,
-    rootQuery,
-    rootSelectionNavigatedRef,
     rootShortcutIntent,
-    runDirectCommand,
-    runSecurityDescriptionShortcut,
-    setRootHoveredIdx,
-    setRootSelectedIdx,
-    skipTickerSearchDebounceRef,
-    state,
-    tickerActionItems,
-    writeTickerSearchCache,
   });
   // The row plain Enter runs: the best match while the list is untouched. Not
   // the stand-in rows shown while the search for the typed query is out.
@@ -533,41 +446,18 @@ export function CommandBar({
     setActiveListQuery,
     typedTickerRow,
   } = useCommandBarSelectionRuntime({
-    activeTickerSymbol,
-    promptTickerSymbol,
+    env,
+    nav,
+    actions,
     availableCommands,
     clearThemePreview,
     closeAll: closeAfterRun,
-    collectionWorkflowActions,
-    createPaneTemplateItem,
-    createPluginCommandItem,
-    currentRoute,
-    currentRouteRef,
-    executeCollectionCommand,
-    getAvailablePaneShortcutTemplates,
-    getAvailablePluginCommands,
-    openInlineConfirm,
-    openModeRoute,
-    openPaneTemplateWorkflow,
-    persistLayoutChange,
-    pluginCommandResultItems,
     pluginRegistry,
-    rootModeKindRef,
-    rootQuery,
-    rootQueryRef,
-    rootSelectedIdx,
-    rootSelectionNavigatedRef,
+    promptTickerSymbol,
     rootShortcutIntent,
     rootThemeBaseIdRef,
-    runDirectCommand,
     runRootRow,
-    runSecurityDescriptionShortcut,
     searchPending: rootSearching || !rootResultsCurrent,
-    setRootQuery,
-    stateConfigLayout: state.config.layout,
-    stateRef,
-    updateTopRoute,
-    visibleListStateRef,
   });
   runRootQueryRef.current = runRootQuery;
 
@@ -595,6 +485,7 @@ export function CommandBar({
     notify: notifyFromPicker,
     persistConfig,
   });
+  const paneTemplateLabel = useCallback((templateId: string) => pluginRegistry.paneTemplates.get(templateId)?.label ?? null, [pluginRegistry]);
   const routeListState = useRouteListState({
     activeMatch,
     adaptHeaderMarketResult,
@@ -603,6 +494,7 @@ export function CommandBar({
     buildLayoutItems,
     currentRoute,
     orderedRootResults,
+    paneTemplateLabel,
     rootCategoryPriorities,
     rootHoveredIdx,
     rootModeKind: rootModeInfo.kind,
@@ -625,44 +517,23 @@ export function CommandBar({
   });
 
   const panelProps = useCommandBarPanelRuntime({
+    env,
+    nav,
     acceptRootShortcutTab,
     acceptSelectedShortcutTab,
     activateListSelection,
     applyThemePreview,
-    cellHeightPx,
-    cellWidthPx,
     closeAll: closeAfterRun,
     commitTheme: commitRootTheme,
-    committedThemeId: state.config.theme,
-    currentRoute,
-    currentRouteRef,
-    dismissCommandBar,
     dismissOverlay,
-    markRootSelectionNavigated,
-    nativeListScrollRef,
-    nativePaneChrome,
-    nativeWindowChrome,
     onNativeOccluderChange,
-    persistConfig,
-    popRoute,
     resetAssist,
-    rootModeKind: rootModeInfo.kind,
     rootGhostSuffix,
     rootShortcutFeedback,
     routeListState,
     setActiveListQuery,
-    setRootHoveredIdx,
-    setRootSelectedIdx,
-    setRouteStack,
-    stateRef,
-    termHeight,
-    termWidth,
     themePickerActive,
     themePickerFilter,
-    themePickerRef,
-    titleBarOverlay,
-    updateTopRoute,
-    visibleListStateRef,
   });
 
   // Plain ticker search changes the focused pane's ticker when it shows one; DES's own search opens DES.

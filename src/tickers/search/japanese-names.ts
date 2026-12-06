@@ -35,10 +35,8 @@ function nameKey(text: string): string {
 }
 
 /**
- * What a word typed in Japanese was read as: the listings it names (at most
- * `MAX_NAME_MATCHES`, the major companies first), how many companies it names
- * in all, and how: a market's word, a company's whole name, the start of the
- * names, or a word within them.
+ * What a word typed in Japanese was read as: the listings it names (at most `MAX_NAME_MATCHES`, the
+ * major companies first), how many companies it names in all, and how: a market's word, a company's whole name, the start of the names, or a word within them.
  */
 export interface JapaneseNameReading {
   listings: JapaneseNameListing[];
@@ -63,12 +61,11 @@ function majorTokyoCodes(): Promise<ReadonlySet<string>> {
 }
 
 /**
- * The Tokyo listings' Japanese names (`bun run japanese-names:snapshot`), each
- * with the form it is compared in, read and folded once, the first time a name
- * in Japanese is.
+ * The Tokyo listings' Japanese names (`bun run japanese-names:snapshot`), each with the form it is
+ * compared in, read and folded once, the first time a name in Japanese is.
  */
 function japaneseNames(): Promise<readonly ListedName[]> {
-  names ??= import("./japanese-names.json").then((snapshot) => (snapshot.default.names as unknown as ReadonlyArray<readonly [string, string]>)
+  names ??= import("./japanese-names.chunk.js").then(({ JAPANESE_NAMES }) => JAPANESE_NAMES
     .map(([code, name]) => ({ key: `${code}:JPX`, name, folded: nameKey(name) })));
   return names;
 }
@@ -109,6 +106,16 @@ export async function readJapaneseName(typed: string): Promise<JapaneseNameReadi
   return await reading(listed.filter((entry) => entry.folded === word), "name")
     ?? await reading(listed.filter((entry) => entry.folded.startsWith(word)), "start")
     ?? await reading(listed.filter((entry) => entry.folded.includes(word)), "within");
+}
+
+/** An exact Latin-script name of a major Tokyo listing, not a prefix or a transliteration guess. */
+export async function readMajorJapaneseName(typed: string): Promise<JapaneseNameReading | null> {
+  const word = foldTypedText(typed).trim().toUpperCase();
+  if (!/^[A-Z][A-Z0-9]{1,14}$/.test(word)) return null;
+  const exact = (await japaneseNames()).filter((entry) => entry.folded === word);
+  if (exact.length !== 1) return null;
+  const majors = await majorTokyoCodes();
+  return majors.has(exact[0]!.key.slice(0, -":JPX".length)) ? await reading(exact, "name") : null;
 }
 
 /**

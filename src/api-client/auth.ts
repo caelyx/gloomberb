@@ -4,11 +4,8 @@ import type {
   AccountProfile,
   AccountProfileUpdate,
   AuthUser,
-  BuildoutAccountResponse,
-  BuildoutTokenResponse,
   CalendarFeed,
   CloudAccountPlan,
-  CloudBrowserHandoffResponse,
   CloudPricing,
   CloudVerificationResponse,
   CreatedMcpKey,
@@ -25,9 +22,10 @@ interface CloudAuthApiOptions {
   getCurrentUser(): AuthUser | null;
   getSessionToken(): string | null;
   hasSessionCredential(): boolean;
+  isCookieSessionMode(): boolean;
   request: CloudApiRequest;
   requireCapturedSession(message: string): void;
-  setCurrentUser(user: AuthUser | null): void;
+  setCurrentUser(user: AuthUser | null, confirmSession?: boolean): void;
   setSessionToken(token: string | null): void;
   updateCurrentUser(updater: (user: AuthUser) => AuthUser): void;
 }
@@ -35,9 +33,9 @@ interface CloudAuthApiOptions {
 export class CloudAuthApi {
   constructor(private readonly options: CloudAuthApiOptions) {}
 
-  restoreCachedUser(user: PersistedAuthUser | null): void {
+  restoreCachedUser(user: PersistedAuthUser | null, confirmSession = true): void {
     if (!this.options.hasSessionCredential() || !user?.id) {
-      this.options.setCurrentUser(null);
+      this.options.setCurrentUser(null, confirmSession);
       return;
     }
     this.options.setCurrentUser({
@@ -54,6 +52,7 @@ export class CloudAuthApi {
       trialEndsAt:
         typeof user.trialEndsAt === "string" ? user.trialEndsAt : null,
       effectivePlan: user.effectivePlan,
+      tier: user.tier,
       syncEnabled: user.syncEnabled === false ? false : true,
       weeklyRoundupEnabled: user.weeklyRoundupEnabled === false ? false : true,
       positionAlertsEnabled:
@@ -67,7 +66,7 @@ export class CloudAuthApi {
           : null,
       createdAt: typeof user.createdAt === "string" ? user.createdAt : "",
       updatedAt: typeof user.updatedAt === "string" ? user.updatedAt : "",
-    });
+    }, confirmSession);
   }
 
   async signUp(
@@ -110,33 +109,6 @@ export class CloudAuthApi {
     return result.user;
   }
 
-  /**
-   * Signs in, or up, with the ID token Google One Tap handed the web
-   * terminal. The server checks it against its Google client and answers the
-   * way an email login does: the user, and the session in a cookie.
-   */
-  async signInWithGoogle(idToken: string, isCurrent: () => boolean = () => true): Promise<AuthUser> {
-    const result = await this.options.request<{ user: AuthUser }>(
-      "/auth/one-tap/callback",
-      {
-        method: "POST",
-        body: JSON.stringify({ idToken }),
-      },
-      isCurrent,
-    );
-    if (!isCurrent()) throw new Error("Another sign-in replaced this request.");
-    this.options.requireCapturedSession(
-      "Signed in with Google, but Gloom could not save the login session. Please try again.",
-    );
-    this.options.setCurrentUser(result.user);
-    return result.user;
-  }
-
-  /** The Google client One Tap runs on; fails while the server has One Tap off. */
-  async getOneTapConfig(): Promise<{ clientId: string }> {
-    return this.options.request<{ clientId: string }>("/cloud/one-tap", { method: "GET" });
-  }
-
   /** Starts a QR / device sign-in; the mobile app approves the returned user code. */
   async startDeviceSignIn(body: {
     clientName?: string;
@@ -148,11 +120,7 @@ export class CloudAuthApi {
     });
   }
 
-  /**
-   * Polls a pending device sign-in. Unlike the email flow, approval hands back
-   * a raw session token in the body instead of a Set-Cookie header; the caller
-   * installs it through the same path boot restoration uses.
-   */
+  /** Polls a pending device sign-in. */
   async pollDeviceSignIn(deviceCode: string): Promise<DeviceAuthTokenResponse> {
     return this.options.request<DeviceAuthTokenResponse>("/auth/device/token", {
       method: "POST",
@@ -169,12 +137,7 @@ export class CloudAuthApi {
   }
 
   async getSession(isCurrent: () => boolean): Promise<{ user: AuthUser | null; validated: boolean }> {
-    // The answer describes whichever credential was on the wire when the
-    // request left. On boot a check can go out before the persisted token is
-    // installed; by the time "no session" comes back, the token and the cached
-    // user are in place, and applying that answer wiped them. Re-check with the
-    // credential that exists now instead of trusting an answer about one that
-    // no longer does.
+    // The answer describes whichever credential was on the wire when the request left.
     const credential = this.options.getSessionToken();
     const previousUser = this.options.getCurrentUser();
     const retainedSession = () => ({ user: this.options.getCurrentUser(), validated: false });
@@ -200,7 +163,7 @@ export class CloudAuthApi {
       if (this.options.getCurrentUser() !== previousUser) return retainedSession();
       if (
         error instanceof ApiRequestError &&
-        isHardSessionInvalidMessage(error.message)
+        ((error.status === 401 && this.options.isCookieSessionMode()) || isHardSessionInvalidMessage(error.message))
       ) {
         this.options.setSessionToken(null);
         return { user: null, validated: true };
@@ -209,11 +172,7 @@ export class CloudAuthApi {
     }
   }
 
-  /**
-   * Emails a password reset link. The reset itself completes on the gloom.sh
-   * site, so the app only ever sends the email. The server answers the same
-   * way whether or not the address exists.
-   */
+  /** Emails a password reset link. */
   async requestPasswordReset(email: string): Promise<void> {
     await this.options.request("/auth/request-password-reset", {
       method: "POST",
@@ -230,20 +189,6 @@ export class CloudAuthApi {
           returnTo:
             getCurrentPluginTarget() === "web" ? location.href : undefined,
         }),
-      },
-    );
-  }
-
-  /**
-   * Creates a short-lived browser handoff for the captured native session.
-   * The server deliberately returns an opaque one-time URL, never the session cookie.
-   */
-  async createBrowserHandoff(): Promise<CloudBrowserHandoffResponse> {
-    return this.options.request<CloudBrowserHandoffResponse>(
-      "/cloud/auth/browser-handoff",
-      {
-        method: "POST",
-        body: JSON.stringify({}),
       },
     );
   }
@@ -268,22 +213,6 @@ export class CloudAuthApi {
   /** The signed-in account's plan, trial eligibility and billing state. */
   async getCloudAccountPlan(): Promise<CloudAccountPlan> {
     return this.options.request<CloudAccountPlan>("/account/cloud", { method: "GET" });
-  }
-
-  async getBuildoutAccount(): Promise<BuildoutAccountResponse> {
-    return this.options.request<BuildoutAccountResponse>("/account/buildout", {
-      method: "GET",
-    });
-  }
-
-  async getBuildoutToken(): Promise<BuildoutTokenResponse> {
-    return this.options.request<BuildoutTokenResponse>(
-      "/account/buildout/token",
-      {
-        method: "POST",
-        body: JSON.stringify({}),
-      },
-    );
   }
 
   /** The account's invite link and the free months it has earned. */
@@ -383,11 +312,7 @@ export class CloudAuthApi {
     });
   }
 
-  /**
-   * A session signed in more than a day ago sends the account's password;
-   * without it the server refuses with 403 and says in `confirm` whether to
-   * ask for the password or to log in again (see deleteAccountRefusal).
-   */
+  /** A session signed in more than a day ago sends the account's password. */
   async deleteAccount(password?: string): Promise<void> {
     await this.options.request("/account", {
       method: "DELETE",

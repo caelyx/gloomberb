@@ -2,13 +2,10 @@ import { parseReportTime } from "../../utils/utc-time";
 import { seriesNotOnFred, type FredSeriesData } from "./fred-series";
 
 /**
- * When FRED last updated a series, its `last_updated` (`2026-10-09 08:08:04-05`),
- * as an ISO instant in UTC: the publication time an export cites. Only when
- * that update covers the newest observation shown (`observationEnd` reaches
- * it): metadata from before it says nothing about when it was published.
- * Null when it does not, or when FRED's metadata does not say.
+ * When FRED last updated a series, its `last_updated` (`2026-10-09 08:08:04-05`), as an ISO instant in
+ * UTC, distinct from the publisher's release.
  */
-export function fredPublicationTime(
+export function fredUpdateTime(
   info: { lastUpdated?: string | null; observationEnd?: string | null } | null | undefined,
   newestDate: string | null | undefined,
 ): string | null {
@@ -23,14 +20,12 @@ export interface FredProvenance {
   source: string;
   publisher?: string;
   publishedAt?: string;
+  fredUpdatedAt?: string;
 }
 
 /**
- * Where the newest of these observations comes from: FRED, unless Gloom
- * Cloud carried a value FRED does not list yet and named its publisher. Then
- * the source line names that publisher and when it published, so a reader
- * looking for the figure in FRED's own data knows it is not there yet:
- * `U.S. Treasury via FRED, published 2026-10-09`. Null for FRED's own.
+ * Where the newest of these observations comes from: FRED, unless Gloom Cloud carried a value FRED
+ * does not list yet and named its publisher.
  */
 export function fredProvenance(
   observations: ReadonlyArray<{ date: string; publisher?: string; publishedAt?: string }>,
@@ -41,13 +36,14 @@ export function fredProvenance(
   const publishers = [...new Set(ahead.map((observation) => observation.publisher!.trim()))];
   const times = ahead.flatMap((observation) => {
     const time = parseReportTime(observation.publishedAt);
-    return time ? [new Date(time.time).toISOString()] : [];
+    return time ? [new Date(time.time).toISOString().slice(0, time.dateOnly ? 10 : undefined)] : [];
   }).sort();
   const publishedAt = times.at(-1);
   const publisher = publishers.join(" and ");
+  const via = seriesId ? seriesNotOnFred(seriesId)?.via : null;
   return {
     // A series FRED does not carry names whose publication it is read from instead (TurkStat via the CBRT).
-    source: `${publisher} via ${(seriesId ? seriesNotOnFred(seriesId)?.via : null) ?? "FRED"}${publishedAt ? `, published ${publishedAt.slice(0, 10)}` : ""}`,
+    source: `${publisher}${via ? ` via ${via}` : ""}${publishedAt ? `, published ${publishedAt.slice(0, 10)}` : ""}`,
     publisher,
     ...(publishedAt ? { publishedAt } : {}),
   };
@@ -77,10 +73,10 @@ export function fredSeriesAttribution(
   const ahead = fredProvenance(data.observations.filter((observation) => observation.date === newestDate), seriesId);
   if (ahead) return ahead;
   const publisher = data.info?.source?.trim();
-  const publishedAt = fredPublicationTime(data.info, newestDate);
+  const fredUpdatedAt = fredUpdateTime(data.info, newestDate);
   return {
     source: notOnFredSource(seriesId) ?? "FRED",
     ...(publisher ? { publisher } : {}),
-    ...(publishedAt ? { publishedAt } : {}),
+    ...(fredUpdatedAt ? { fredUpdatedAt } : {}),
   };
 }

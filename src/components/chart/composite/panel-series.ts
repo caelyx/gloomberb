@@ -36,6 +36,7 @@ function sameSeriesMeta(left: ResolvedSeries, right: ResolvedSeries): boolean {
     && left.dataShape === right.dataShape
     && left.style === right.style
     && left.transform === right.transform
+    && left.latestChangeBasisPoints === right.latestChangeBasisPoints
     && left.axis === right.axis
     && left.panelId === right.panelId
     && left.interpolation === right.interpolation
@@ -57,12 +58,10 @@ function prefixPointsEqual(left: readonly TimeSeriesPoint[], right: readonly Tim
 }
 
 /**
- * Reuses a previous ResolvedSeries object when a parent allocated a new wrapper
- * for the same data, including live ticks that only change the last bar's
- * close/time. Bitmap dirty detection keys off object identity, so this keeps
- * an otherwise-stable plot from full-rerastering on every quote.
+ * Reuses a previous ResolvedSeries object when a parent allocated a new wrapper for the same data,
+ * including live ticks that only change the last bar's close/time.
  */
-export function reuseResolvedSeriesIdentity(
+function reuseResolvedSeriesIdentity(
   previous: ResolvedSeries | undefined,
   next: ResolvedSeries,
 ): ResolvedSeries {

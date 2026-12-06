@@ -13,9 +13,11 @@ export interface MetricTreemapItem<T = unknown> {
   /** Second level inside `group` (an industry). */
   subgroup?: string | null;
   /** Hover lines on the desktop heat map, the first one emphasised. */
-  tooltip?: readonly string[];
+  tooltip?: readonly MetricTreemapTooltipLine[];
   data: T;
 }
+
+type MetricTreemapTooltipLine = string | { text: string; keepEnd: string };
 
 export interface MetricTreemapTile<T = unknown> {
   item: MetricTreemapItem<T>;
@@ -441,7 +443,7 @@ function isCenterCandidate(
 }
 
 export function findMetricTreemapNeighbor<T>(
-  tiles: Array<MetricTreemapTile<T> | FloatMetricTreemapTile<T>>,
+  tiles: ReadonlyArray<MetricTreemapTile<T> | FloatMetricTreemapTile<T>>,
   selectedId: string | null,
   direction: MetricTreemapDirection,
 ): MetricTreemapTile<T> | FloatMetricTreemapTile<T> | null {

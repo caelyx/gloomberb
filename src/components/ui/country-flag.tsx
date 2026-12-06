@@ -20,11 +20,7 @@ const FLAG_STYLE = {
   height: "calc(var(--cell-w, 8px) * 1.5)",
 } as const;
 
-/**
- * A small flag, 2.25 grid cells wide, for the desktop and the web. Decoration
- * only: it is hidden from assistive technology, so the label beside it stays
- * the name. The terminal draws nothing.
- */
+/** A small flag, 2.25 grid cells wide, for the desktop and the web. */
 export function CountryFlag({ region, reserve = false }: CountryFlagProps) {
   const desktop = useUiCapabilities().nativePaneChrome === true;
   return desktop ? flagArt(region, reserve, FLAG_STYLE) : null;
@@ -126,7 +122,7 @@ function namedRegions(): Map<string, string> {
  * "Euro area"), or the country's English name ("United Kingdom", "Korea").
  * Null for anything with no flag: a region, a city, several countries.
  */
-export function flagRegion(value: string | null | undefined): string | null {
+function flagRegion(value: string | null | undefined): string | null {
   const key = value?.trim().toUpperCase();
   if (!key) return null;
   if (EURO_AREA.has(key)) return "EU";

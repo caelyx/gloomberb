@@ -1,5 +1,5 @@
 import type { ScannerCapture } from "../plugins/builtin/shared/scanner-capture";
-import type { TapeCapture } from "../plugins/builtin/time-sales/snapshot-client";
+import type { TapeCapture } from "../plugins/builtin/equities/time-sales/snapshot-client";
 import { randomBytes, timingSafeEqual } from "crypto";
 import { join } from "path";
 import { withShotTempDir } from "./shot-temp-dir";
@@ -14,13 +14,16 @@ import type { TickerRecord } from "../types/ticker";
 import type { BrokerAccount } from "../types/trading";
 import type { PaneRuntimeState } from "../core/state/app/state";
 import type { RemoteUiNodeSnapshot } from "../remote/types";
-import type { DatedObservation } from "../plugins/builtin/market-valuation/series";
+import type { DatedObservation } from "../plugins/builtin/macro/market-valuation/series";
 import type { DesktopExternalPluginBundle } from "../renderers/electrobun/shared/protocol";
 import type { HttpProxyRequestEnvelope, HttpProxyResponseEnvelope } from "../utils/http-proxy-response";
 import type { PaneAccessGate } from "./pane-functions/access-gate";
 import { countContentFigures } from "./content-figures";
+import { retrievedAtOf, savedCopyAt, savedCopyShownAt } from "../data/saved-copies";
 import { readVisibleKeyValues } from "./visible-key-values";
-import { rowViewportVisibility, scrollTruncationReasons } from "./scroll-truncation";
+import { readReaderLines } from "./reader-lines";
+import { readRenderedTableRows, semanticTableFor } from "./rendered-table-rows";
+import { bottomEdgeCuts, chartRowsAboveEdge, MIN_CAPTURE_CHART_ROWS, rowViewportVisibility, scrollTruncationReasons } from "./scroll-truncation";
 import {
   SHOT_API_PROXY_PREFIX,
   SHOT_API_SOCKET_PATH,
@@ -30,7 +33,7 @@ import {
   type ShotApiSocketReply,
   type ShotMarketSocketCall,
 } from "./desktop-pane-shot-routes";
-import { SHOT_REQUEST_REFUSED } from "../api-client/errors";
+import { ApiRequestError, SHOT_REQUEST_REFUSED } from "../api-client/errors";
 import {
   dataServiceAnswerCount, dataServiceReachEpoch, dataServiceUnreachable, isProxyRefusal, MARKET_REQUEST_TIMEOUT_MS, noteDataServiceReach,
   SHOT_SERVICE_UNREACHABLE_HEADER, UNREACHABLE_REQUEST_TIMEOUT_MS,
@@ -43,7 +46,7 @@ import { isShotApiRequestAllowed, isShotSessionPath } from "./desktop-pane-shot-
 import { renderElectrobunViewHtml } from "../renderers/dom/build-assets";
 import { loadShotView, SHOT_VIEW_SCRIPT, SHOT_VIEW_STYLESHEET, type ShotViewFiles } from "./desktop-pane-shot-view";
 import { errorMessage } from "../utils/errors";
-import { findChromeExecutable, launchShotBrowser, type CdpPage } from "./desktop-pane-shot-browser";
+import { openShotPage, type CdpPage, type ShotBrowser } from "./desktop-pane-shot-browser";
 
 export interface DesktopPaneShotIntradayHistory {
   target?: InstrumentRef;
@@ -62,6 +65,7 @@ export interface DesktopPaneShotIntradayHistory {
 
 export interface DesktopPaneShotPayload {
   config: AppConfig;
+  deviceState?: Array<{ pluginId: string; key: string; value: unknown }>;
   /** Identity of the host provider serving bridged market requests. */
   marketDataProviderId?: string;
   paneId: string;
@@ -73,23 +77,42 @@ export interface DesktopPaneShotPayload {
   deviceScaleFactor?: number;
   /** Label drawn at the right edge of the pane title bar; null draws nothing. */
   watermark?: string | null;
-  /**
-   * The pane footer keeps a row for the capture's dated status line, filled
-   * once the pane has loaded. Absent for `--no-status` and for reports.
-   */
+  /** The pane footer keeps a row for the capture's dated status line, filled once the pane has loaded. */
   statusLine?: boolean;
+  /** A DES overview report tracks its deferred snapshot explicitly, rather than settling like a screenshot. */
+  readTickerReport?: boolean;
   /**
-   * The tallest the capture may grow, in cells, to show every row its tables
-   * scroll past or all the text its reader scrolls past; absent keeps the
-   * requested height (`--height`, most panes).
+   * The zone a report's text shows the reader's clock in beside each UTC time (`config set timezone`),
+   * as the CLI's own text does.
+   */
+  readerTimeZone?: string;
+  /**
+   * The zone the reader set, UTC included (`readerClockSetting`), for a
+   * picture too: news and footer times read on it while UTC times stay alone.
+   */
+  readerClockZone?: string;
+  /**
+   * A report reads every column of a table, the ones past its right edge too: no table leaves a column
+   * out for width, as a picture's does (`DataTableProps.columnDropOrder`).
+   */
+  everyColumn?: boolean;
+  /**
+   * The tallest the capture may grow, in cells, to show every row its tables scroll past or all the text
+   * its reader scrolls past.
    */
   maxHeightCells?: number;
   /** The `data-gloom-role`s of the scrolling boxes the capture grows to fit; the tables' bodies when absent. */
   fitRoles?: string[];
+  /**
+   * The tallest the capture may grow, in cells, to show a chart the bottom edge of a scrolling body cuts
+   * (growToShowCutCharts).
+   */
+  fitChartsHeightCells?: number;
   tickers: TickerRecord[];
   /** Broker accounts as last synced, by profile, so a broker portfolio shows its equity and cash. */
   brokerAccounts?: Record<string, BrokerAccount[]>;
   financials: Array<[string, TickerFinancials]>;
+  valuationFx?: Array<{ currency: string; first: string; asOf: string; closes: Array<[string, number]> }>;
   instrumentFinancials?: SnapshotMarketData["instrumentFinancials"];
   historyVariants?: SnapshotMarketData["historyVariants"];
   intradayHistories: DesktopPaneShotIntradayHistory[];
@@ -105,11 +128,7 @@ export interface DesktopPaneShotPayload {
   statSeries: Array<[string, DatedObservation[]]>;
   chartModel?: ChartResolutionResult;
   paneState: Record<string, PaneRuntimeState>;
-  /**
-   * Installed plugins compiled for the browser, the same way the desktop view
-   * receives them. Without these a pane from the plugins folder resolves in
-   * the CLI but is unknown to the page that renders it.
-   */
+  /** Installed plugins compiled for the browser, the same way the desktop view receives them. */
   externalPlugins?: DesktopExternalPluginBundle[];
 }
 
@@ -118,18 +137,15 @@ export interface DesktopPaneShotApiProxy {
   baseUrl: string;
   sessionToken: string | null;
   /**
-   * Called with when a copy was saved (ms) each time the proxy answers a
-   * read the data service did not answer from a copy saved earlier, so the
-   * report dates what it shows as saved (`SHOT_SAVED_COPY_READS`).
+   * Called with when a copy was saved (ms) each time the proxy answers a read the data service did not
+   * answer from a copy saved earlier, so the report dates what it shows as saved (`SHOT_SAVED_COPY_READS`).
    */
   onSavedCopy?: (savedAt: number) => void;
 }
 
 /**
- * The reads the proxy keeps a copy of and answers from it when the data
- * service does not answer: a futures symbol's contract terms, which a pane's
- * settle line and Contract block are drawn from beside the bridged quote's
- * saved copy. Offline, DES GC=F kept the saved price and lost both.
+ * The reads the proxy keeps a copy of and answers from it when the data service does not answer: a
+ * futures symbol's contract terms, which a pane's settle line and Contract block are drawn from beside the bridged quote's saved copy.
  */
 const SHOT_SAVED_COPY_READS: ReadonlyArray<{
   path: RegExp;
@@ -160,13 +176,7 @@ function savedCopyRead(method: string, path: string): { read: typeof SHOT_SAVED_
   return null;
 }
 
-/**
- * The page renders panes that fetch their own data. Left alone it can only
- * reach the cloud API, so a pane whose values come from a provider the router
- * merges in (analyst price targets, cash dividends) rendered thinner than the
- * same pane in the terminal. The bridge lets the page ask the Bun process to
- * run those requests through the real provider router instead.
- */
+/** The page renders panes that fetch their own data. */
 export interface DesktopPaneShotBridge {
   marketData(operation: string, args: unknown[]): Promise<unknown>;
   /** `signal` ends the read when the page gives up on it (its own deadline), so it holds nothing past that. */
@@ -175,9 +185,8 @@ export interface DesktopPaneShotBridge {
 
 interface DesktopPaneShotRenderedCell {
   /**
-   * The cell can be blank with nothing missing: its whole column can
-   * (DataTableColumn.mayBeBlank), or its row is still waiting on the value
-   * (DataTableCell.mayBeBlank).
+   * The cell can be blank with nothing missing: its whole column can (DataTableColumn.mayBeBlank), or
+   * its row owes no value here (DataTableCell.mayBeBlank).
    */
   mayBeBlank?: true;
   columnId?: string;
@@ -186,7 +195,8 @@ interface DesktopPaneShotRenderedCell {
   /** The ISO instant behind a cell whose text shortens a time ("Wed 11:27"), from the table cell's export value. */
   instant?: string;
   /** The full-precision number behind a cell whose text rounds it (a trade of -9.4596), from the same export value. */
-  value?: number;
+  value?: number | null;
+  unit?: string;
   /** A column only the JSON and CSV carry (DataTable `reportColumns`): the text report leaves it out. Only in `reportRows`. */
   reportOnly?: true;
 }
@@ -209,27 +219,28 @@ interface DesktopPaneShotSurface {
 export interface DesktopPaneShotRenderResult {
   visibleText: string;
   /**
-   * What the visible text fields hold (OVME's Underlying, a search box), which
-   * `visibleText` leaves out: an input's value is not its text. A password
-   * field is never read. Absent when no field holds anything.
+   * What the visible text fields hold (OVME's Underlying, a search box), which `visibleText` leaves out:
+   * an input's value is not its text.
    */
   fieldValues?: string[];
   /**
-   * The visible text a line per block of the page, as the browser lays it out,
-   * where `visibleText` has run them together: the words of a pane that is prose
-   * and not a table, to be read as paragraphs. Absent in a capture that did not read it.
+   * The visible text a line per block of the page, as the browser lays it out, where `visibleText` has
+   * run them together: the words of a pane that is prose and not a table, to be read as paragraphs.
    */
   visibleLines?: string[];
   /**
-   * The rows a report reads, when a table reports every row (an option chain's
-   * strike window) rather than those in the viewport; `rows` stays what the
-   * capture shows. Absent when every table is read from the viewport.
+   * The words a reader takes from the pane, a line each, without its chrome (readReaderLines): a
+   * rendered-view report of a pane that is not a table prints these.
+   */
+  readerLines?: string[];
+  /**
+   * The rows a report reads, when a table reports every row (an option chain's strike window) rather
+   * than those in the viewport.
    */
   reportRows?: DesktopPaneShotRenderedRow[];
   /**
-   * The rows each visible table holds, by `tableIndex`, drawn or not (the
-   * table's `rowCount`); null for a table that does not say. With `rows`, what
-   * a capture that cuts a list says it shows: "36 of 76 rows".
+   * The rows each visible table holds, by `tableIndex`, drawn or not (the table's `rowCount`); null for
+   * a table that does not say.
    */
   tableRowTotals?: Array<number | null>;
   /** `truncationReasons` without the cuts of tables whose every row is in `reportRows`. */
@@ -238,7 +249,7 @@ export interface DesktopPaneShotRenderResult {
   footerText?: string;
   /** How each 3D surface in the view was drawn: `webgl`, `software` (a CPU raster) or `grid` (the 2D stand-in), and its last frame's state. */
   surfaces?: DesktopPaneShotSurface[];
-  visibleKeyValues?: Array<{ label: string; text: string }>;
+  visibleKeyValues?: Array<{ label: string; text: string; value?: string; detail?: string }>;
   rows: DesktopPaneShotRenderedRow[];
   truncated: boolean;
   truncationReasons: string[];
@@ -248,31 +259,33 @@ export interface DesktopPaneShotRenderResult {
   emptyStateDetected: boolean;
   emptyStateMarkers: string[];
   /**
-   * The words of the one empty or failed state a pane body shows with
-   * nothing else but its chrome (query bar, tabs, a table's header): its
-   * title, message and hint, a line each, without its buttons. Absent when
-   * the body shows anything more.
+   * The words of the one empty or failed state a pane body shows with nothing else but its chrome (query
+   * bar, tabs, a table's header): its title, message and hint, a line each, without its buttons.
    */
   emptyStateText?: string[];
   /**
-   * What each visible error and empty state says, its title and message
-   * without its buttons, a line each: the words a `--strict` Reason quotes.
-   * Absent when no state shows, or in a capture that did not read them.
+   * What each visible error and empty state says, its title and message without its buttons, a line
+   * each: the words a `--strict` Reason quotes.
    */
   stateText?: { error?: string[]; empty?: string[] };
   /**
-   * The headers of the table columns the capture cut: drawn past the edge of
-   * their table's viewport (a table too wide for the pane scrolls sideways),
-   * whole or in part. Absent when none is, or in a capture that did not read them.
+   * The headers of the table columns the capture cut: drawn past the edge of their table's viewport (a
+   * table too wide for the pane scrolls sideways), whole or in part.
    */
   cutColumns?: string[];
   /** A wall that needs an account, or a Pro lock on part of the pane. */
   accessGate?: PaneAccessGate | null;
   /**
-   * The blocks of text with a figure in them that the pane's body shows
-   * outside its controls, chrome, notices, charts and labels
-   * (`countContentFigures`): what a pane that marks no rows (DIAG's prose,
-   * CORR's matrix) is read by. Absent in a capture that did not count them.
+   * A Pro lock that is a partner's own plan (TheBuildout Pro), one Gloom Pro does not include: the plan
+   * every visible lock names, and what each says.
+   */
+  partnerLock?: { plan: string; text: string[] };
+  signInGate?: "verify-email" | "pro" | "free";
+  /** What the sign-in wall itself says, its buttons included, without the title and tabs drawn above it. */
+  signInWallText?: string;
+  /**
+   * The blocks of text with a figure in them that the pane's body shows outside its controls, chrome,
+   * notices, charts and labels (`countContentFigures`): what a pane that marks no rows (DIAG's prose, CORR's matrix) is read by.
    */
   contentFigures?: number;
   semanticUi: RemoteUiNodeSnapshot[];
@@ -281,17 +294,14 @@ export interface DesktopPaneShotRenderResult {
   statusLineClipped?: boolean;
 }
 
-/**
- * The status line variants for a capture, longest first, worked out from what
- * the pane rendered; null gives the footer row back to the pane, for a capture
- * with nothing loaded to date (a wall, an empty state). `dates` says what the
- * line dates (`CaptureStatusLine`): the pane's own data, whose `as of` text is
- * then left out rather than repeat the date, or the quotes on screen.
- */
+/** The status line variants for a capture, longest first, worked out from what the pane rendered. */
 interface ShotStatusLineVariants {
   variants: readonly string[];
   dates?: "data" | "quotes" | null;
   dateEvidence?: readonly (readonly string[])[];
+  delay?: { detail: string; delay?: string } | null;
+  /** The view dates its data in its own footer, which the capture keeps beside the line. */
+  ownStatus?: boolean;
 }
 type ShotStatusLine = (rendered: DesktopPaneShotRenderResult) => ShotStatusLineVariants | null | Promise<ShotStatusLineVariants | null>;
 
@@ -308,9 +318,7 @@ const SHOT_MODE_CSS = [
   "[data-gloom-role='pane-close']",
   "[data-gloom-role='resize-handle']",
 ].join(", ") + " { display: none !important; }\n"
-  // The pane fills the viewport and has rounded corners. With the page painted
-  // in the theme background, the PNG carried square theme-coloured corners
-  // that showed on any other backdrop; a transparent page keeps only the pane.
+  // The pane fills the viewport and has rounded corners.
   + "html, body, #root { background: transparent !important; }\n"
   + "[data-gloom-role='pane-window'][data-floating='true'] { box-shadow: none !important; }\n"
   // Sits where the hidden close button was: one cell high, right-aligned in the title bar.
@@ -322,9 +330,8 @@ const SHOT_READY_TIMEOUT_MS = 45_000;
 const DEFAULT_DEVICE_SCALE_FACTOR = 2;
 
 /**
- * Starts building the capture's page while its data is read: the build is
- * the same for every capture, and `renderDesktopPaneScreenshot` waits on it.
- * A build that fails is retried there, and reported.
+ * Starts building the capture's page while its data is read: the build is the same for every capture,
+ * and `renderDesktopPaneScreenshot` waits on it.
  */
 export function prepareDesktopPaneShotView(): void {
   loadShotView().catch(() => { /* Intentional ignore: the render loads the view again and reports its failure. */ });
@@ -335,30 +342,47 @@ export async function renderDesktopPaneScreenshot(
   apiProxy: DesktopPaneShotApiProxy,
   options: { captureImage?: boolean; bridge?: DesktopPaneShotBridge; statusLine?: ShotStatusLine } = {},
 ): Promise<DesktopPaneShotRenderResult & { image?: Uint8Array }> {
-  const chrome = await findChromeExecutable();
-  const view = await loadShotView();
+  const captureImage = options.captureImage !== false;
   return withShotTempDir("gloom-pane-shot-", async (tempDir) => {
-    const server = serveShotPage(view, shotPageHtml(view, payload), apiProxy, options.bridge ?? null);
+    const view = loadShotView();
+    if (captureImage) await view;
+    const opening = openShotPage({
+      widthPx: payload.widthPx,
+      heightPx: payload.heightPx,
+      userDataDir: join(tempDir, "chrome-profile"),
+      useStartupPage: !captureImage,
+    });
+    const [prepared, opened] = await Promise.allSettled([view, opening]);
+    if (opened.status === "rejected") throw prepared.status === "rejected" ? prepared.reason : opened.reason;
+    const browser = opened.value;
     try {
-      return await capturePageScreenshot({
-        chrome,
-        url: server.url,
-        widthPx: payload.widthPx,
-        heightPx: payload.heightPx,
-        deviceScaleFactor: payload.deviceScaleFactor ?? DEFAULT_DEVICE_SCALE_FACTOR,
-        userDataDir: join(tempDir, "chrome-profile"),
-        captureImage: options.captureImage !== false,
-        statusLine: payload.statusLine ? options.statusLine : undefined,
-        ...(payload.maxHeightCells ? {
-          fitRows: {
-            heightCells: payload.heightCells,
-            maxHeightCells: payload.maxHeightCells,
-            roles: payload.fitRoles ?? ["data-table-body-scroll"],
-          },
-        } : {}),
-      });
+      if (prepared.status === "rejected") throw prepared.reason;
+      const files = prepared.value;
+      const server = serveShotPage(files, shotPageHtml(files, payload), apiProxy, options.bridge ?? null);
+      try {
+        return await capturePageScreenshot(browser, {
+          url: server.url,
+          widthPx: payload.widthPx,
+          heightPx: payload.heightPx,
+          heightCells: payload.heightCells,
+          deviceScaleFactor: payload.deviceScaleFactor ?? DEFAULT_DEVICE_SCALE_FACTOR,
+          captureImage,
+          readTickerReport: payload.readTickerReport,
+          statusLine: payload.statusLine ? options.statusLine : undefined,
+          ...(payload.maxHeightCells ? {
+            fitRows: {
+              heightCells: payload.heightCells,
+              maxHeightCells: payload.maxHeightCells,
+              roles: payload.fitRoles ?? ["data-table-body-scroll"],
+            },
+          } : {}),
+          ...(payload.fitChartsHeightCells ? { fitCharts: { heightCells: payload.heightCells, maxHeightCells: payload.fitChartsHeightCells } } : {}),
+        });
+      } finally {
+        server.stop();
+      }
     } finally {
-      server.stop();
+      await browser.close();
     }
   });
 }
@@ -397,6 +421,19 @@ function shotPageHtml(view: ShotViewFiles, payload: DesktopPaneShotPayload): str
       });
 `,
   });
+}
+
+/** Set once a capture ended with bridged reads still running (`shotLeftReadsBehind`). */
+let readsLeftBehind = false;
+
+/**
+ * Whether a capture in this process ended while reads its page had stopped
+ * waiting for still ran (the quotes a pane streams, past their wait): the
+ * command exits once its report is out rather than when the last of them
+ * answers, which held a slow `fn OMON` open long after it printed.
+ */
+export function shotLeftReadsBehind(): boolean {
+  return readsLeftBehind;
 }
 
 /** A capture's page server: `url` is the page Chrome opens, the only way in. */
@@ -446,6 +483,15 @@ export function serveShotPage(
   // Every read the page has the proxy make ends when the capture does, answered or not: a read through a proxy that
   // never answers must not hold the command's process open after its report is printed.
   const upstream = new AbortController();
+  // The bridge's reads run here, and go on when the page stops waiting for one: counted, so the end of the capture knows.
+  let bridging = 0;
+  const counted: DesktopPaneShotBridge | null = bridge && {
+    marketData: (operation, args) => {
+      bridging += 1;
+      return bridge.marketData(operation, args).finally(() => { bridging -= 1; });
+    },
+    httpFetch: (request, signal) => bridge.httpFetch(request, signal),
+  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -464,20 +510,21 @@ export function serveShotPage(
       }
       if (url.pathname === SHOT_MARKET_BRIDGE_PATH || url.pathname === SHOT_HTTP_BRIDGE_PATH) {
         if (request.method !== "POST") return new Response("Method not allowed", { status: 405 });
-        return url.pathname === SHOT_MARKET_BRIDGE_PATH ? runShotMarketBridge(request, bridge) : runShotHttpBridge(request, bridge);
+        return url.pathname === SHOT_MARKET_BRIDGE_PATH ? runShotMarketBridge(request, counted) : runShotHttpBridge(request, counted);
       }
       if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405 });
       return serveShotAsset(url, view, html);
     },
     websocket: {
       message(socket, message) {
-        void answerShotApiCall(String(message), apiProxy, bridge, upstream.signal).then((reply) => replyOverShotSocket(socket, reply));
+        void answerShotApiCall(String(message), apiProxy, counted, upstream.signal).then((reply) => replyOverShotSocket(socket, reply));
       },
     },
   });
   return {
     url: `http://127.0.0.1:${server.port}/${secret}/`,
     stop: () => {
+      if (bridging > 0) readsLeftBehind = true;
       upstream.abort();
       return server.stop(true);
     },
@@ -495,10 +542,8 @@ export function replyOverShotSocket(socket: { send(data: string): number; close(
 }
 
 /**
- * One call the page sent over its API socket (`SHOT_API_SOCKET_PATH`): a read
- * made as the proxy makes it, with the session the page never holds, or an
- * asset-data operation answered as the market bridge answers it. The reply's
- * JSON, its body in base64. A call that is neither answers why.
+ * One call the page sent over its API socket (`SHOT_API_SOCKET_PATH`): a read made as the proxy makes
+ * it, with the session the page never holds, or an asset-data operation answered as the market bridge answers it.
  */
 export async function answerShotApiCall(
   message: string,
@@ -554,9 +599,15 @@ async function answerShotMarketCall(
     const operation = typeof payload.operation === "string" ? payload.operation : "";
     const args = Array.isArray(payload.args) ? payload.args : [];
     const data = await bridge.marketData(operation, args);
-    return Response.json({ ok: true, data });
+    // JSON drops the marks of a copy served again: the page is told when it was saved or read, and marks it back.
+    const savedAt = savedCopyAt(data) ?? savedCopyShownAt(data);
+    const retrievedAt = savedAt == null ? retrievedAtOf(data) : null;
+    return Response.json({ ok: true, data, ...(savedAt != null ? { savedAt } : {}), ...(retrievedAt != null ? { retrievedAt } : {}) });
   } catch (error) {
-    return Response.json({ ok: false, error: errorMessage(error) });
+    // The service's status goes with its message, as the desktop's bridge sends it: the page tells a 404 (nothing
+    // under the key) from a 503 or an auth wall the way the terminal does.
+    const answer = error instanceof ApiRequestError && error.status != null ? { status: error.status, retryAfterMs: error.retryAfterMs } : {};
+    return Response.json({ ok: false, error: errorMessage(error), ...answer });
   }
 }
 
@@ -771,28 +822,30 @@ async function shotApiResponse(response: Response, path: string): Promise<Respon
   return new Response(JSON.stringify({ user }), { status: response.status, statusText: response.statusText, headers });
 }
 
-async function capturePageScreenshot({
-  chrome,
+async function capturePageScreenshot(browser: ShotBrowser, {
   url,
   widthPx,
   heightPx,
   deviceScaleFactor,
-  userDataDir,
   captureImage,
+  readTickerReport = false,
   statusLine,
+  heightCells,
   fitRows,
+  fitCharts,
 }: {
-  chrome: string;
   url: string;
   widthPx: number;
   heightPx: number;
+  /** The rows `heightPx` lays out. */
+  heightCells: number;
   deviceScaleFactor: number;
-  userDataDir: string;
   captureImage: boolean;
+  readTickerReport?: boolean;
   statusLine?: ShotStatusLine;
   fitRows?: { heightCells: number; maxHeightCells: number; roles: readonly string[] };
+  fitCharts?: { heightCells: number; maxHeightCells: number };
 }): Promise<DesktopPaneShotRenderResult & { image?: Uint8Array }> {
-  const browser = await launchShotBrowser(chrome, { widthPx, heightPx, userDataDir });
   const session = browser.page;
   try {
     await session.send("Runtime.enable");
@@ -806,15 +859,25 @@ async function capturePageScreenshot({
       color: { r: 0, g: 0, b: 0, a: 0 },
     });
     await browser.open(url);
-    await waitForShotReady(session);
-    if (fitRows) await growToFitRows(session, { widthPx, heightPx, deviceScaleFactor, ...fitRows });
-    if (captureImage) await hideCutRows(session);
+    await waitForShotReady(session, readTickerReport ? 20 : 100);
+    const grownCells = fitRows ? await growToFitRows(session, { widthPx, heightPx, deviceScaleFactor, ...fitRows }) : undefined;
+    if (captureImage && fitCharts) {
+      // From the rows a growth to fit the tables left.
+      await growToShowCutCharts(session, {
+        widthPx, deviceScaleFactor, cellPx: heightPx / fitCharts.heightCells,
+        heightCells: grownCells ?? fitCharts.heightCells, maxHeightCells: fitCharts.maxHeightCells,
+      });
+    }
+    if (captureImage) {
+      await fitCutCharts(session, heightPx / heightCells);
+      await hideCutRows(session);
+    }
     let rendered = await readRenderedPaneState(session);
     if (captureImage && statusLine) {
       const line = await statusLine(rendered);
       const statusText = (await fitShotStatusLine(session, line ?? { variants: [] })) || null;
       await hideCutRows(session);
-      rendered = await readRenderedPaneState(session);
+      rendered = await readRenderedPaneState(session, statusText);
       rendered.statusLine = statusText;
       rendered.statusLineClipped = shotStatusDateClipped(line, statusText);
     }
@@ -829,10 +892,8 @@ async function capturePageScreenshot({
     }
     return rendered;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     throw new Error(message);
-  } finally {
-    await browser.close();
   }
 }
 
@@ -849,7 +910,7 @@ async function growToFitRows(session: CdpPage, size: {
   heightCells: number;
   maxHeightCells: number;
   roles: readonly string[];
-}): Promise<void> {
+}): Promise<number> {
   const selector = size.roles.map((role) => `[data-gloom-role="${role}"]`).join(", ");
   const result = await session.send("Runtime.evaluate", {
     expression: `Math.max(0, ...[...document.querySelectorAll(${JSON.stringify(selector)})]
@@ -858,10 +919,85 @@ async function growToFitRows(session: CdpPage, size: {
   }) as { result?: { value?: unknown } };
   const overflowPx = Number(result.result?.value);
   // One pixel is subpixel layout, not a hidden row.
-  if (!Number.isFinite(overflowPx) || overflowPx <= 1) return;
+  if (!Number.isFinite(overflowPx) || overflowPx <= 1) return size.heightCells;
   const cellPx = size.heightPx / size.heightCells;
   const heightCells = Math.min(size.maxHeightCells, size.heightCells + Math.ceil(overflowPx / cellPx));
-  if (heightCells <= size.heightCells) return;
+  if (heightCells <= size.heightCells) return size.heightCells;
+  await resizeCapture(session, size, cellPx, heightCells);
+  return heightCells;
+}
+
+/**
+ * Grows the viewport and the pane by the rows a chart that the bottom edge of
+ * a scrolling body cuts needs to show whole, when that stays within
+ * `maxHeightCells`. A capture draws a chart whole or not at all
+ * (bottomEdgeCuts), so without this a pane whose chart starts near the bottom
+ * (DES at a large text scale) showed a blank band where the chart stood.
+ */
+async function growToShowCutCharts(session: CdpPage, size: {
+  widthPx: number;
+  deviceScaleFactor: number;
+  cellPx: number;
+  heightCells: number;
+  maxHeightCells: number;
+}): Promise<void> {
+  const result = await session.send("Runtime.evaluate", {
+    expression: `(() => {
+      const root = document.getElementById("root") || document.body;
+      const cutsOf = (${bottomEdgeCuts.toString()});
+      return Math.max(0, ...cutsOf(root)
+        .filter(({ element, keep }) => keep === 0 && element.matches('[data-gloom-role="composite-chart"]'))
+        .map(({ over }) => over));
+    })()`,
+    returnByValue: true,
+  }) as { result?: { value?: unknown } };
+  const overflowPx = Number(result.result?.value);
+  if (!Number.isFinite(overflowPx) || overflowPx <= 1) return;
+  const heightCells = size.heightCells + Math.ceil(overflowPx / size.cellPx);
+  // Short of the rows it needs the chart stays cut, so the capture keeps its height.
+  if (heightCells > size.maxHeightCells) return;
+  await resizeCapture(session, size, size.cellPx, heightCells);
+}
+
+/**
+ * Draws a chart that the bottom edge of a scrolling body still cuts in the
+ * rows above the edge, when those are enough for a chart to read in
+ * (chartRowsAboveEdge), then waits for it to settle. A capture of a set
+ * height cannot grow to show the chart whole (growToShowCutCharts) and draws
+ * no top slice of one, so before this DES at `--scale 1.5` ended after its
+ * header: the overview's chart ran 13px past the edge and went, with the
+ * whole body under it.
+ */
+async function fitCutCharts(session: CdpPage, cellPx: number): Promise<void> {
+  const result = await session.send("Runtime.evaluate", {
+    expression: `(() => {
+      const root = document.getElementById("root") || document.body;
+      const fit = window.__GLOOM_CLI_SHOT_FIT_CHARTS__;
+      if (!fit) return 0;
+      const cutsOf = (${bottomEdgeCuts.toString()});
+      const rowsAbove = (${chartRowsAboveEdge.toString()});
+      const rowsByChart = {};
+      for (const { element, over, keep } of cutsOf(root)) {
+        const id = element.getAttribute("data-gloom-capture-chart");
+        const rows = id && keep === 0 ? rowsAbove(element.getBoundingClientRect().height, over, ${cellPx}, ${MIN_CAPTURE_CHART_ROWS}) : null;
+        if (rows !== null) rowsByChart[id] = rows;
+      }
+      const fitted = Object.keys(rowsByChart).length;
+      if (fitted > 0) fit(rowsByChart);
+      return fitted;
+    })()`,
+    returnByValue: true,
+  }) as { result?: { value?: unknown } };
+  if (Number(result.result?.value) > 0) await waitForShotReady(session);
+}
+
+/** Sets the capture's viewport and its pane to `heightCells` rows and waits for the pane to settle. */
+async function resizeCapture(
+  session: CdpPage,
+  size: { widthPx: number; deviceScaleFactor: number },
+  cellPx: number,
+  heightCells: number,
+): Promise<void> {
   await session.send("Emulation.setDeviceMetricsOverride", {
     width: size.widthPx,
     height: Math.round(heightCells * cellPx),
@@ -879,11 +1015,18 @@ async function growToFitRows(session: CdpPage, size: {
  * A capture draws whole rows beneath the sticky header and above the bottom
  * edge. It also draws the table's vertical scrollbar when rows scroll past
  * those edges. The live table keeps smooth scrolling and its partial rows.
+ * A scrolling body's bottom edge cuts no line of text in two and no chart
+ * (bottomEdgeCuts): a capture cannot scroll to the rest.
  */
 async function hideCutRows(session: CdpPage): Promise<void> {
   await session.send("Runtime.evaluate", {
     expression: `(() => {
       const root = document.getElementById("root") || document.body;
+      // A body the frame resized since the last pass cuts elsewhere: what that pass hid shows again first.
+      for (const element of root.querySelectorAll('[data-gloom-shot-cut-block]')) {
+        element.style.removeProperty('clip-path');
+        element.removeAttribute('data-gloom-shot-cut-block');
+      }
       const visibilityOf = (${rowViewportVisibility.toString()});
       const bodyRole = 'data-table-body-scroll';
       for (const body of root.querySelectorAll('[data-gloom-role="' + bodyRole + '"]')) {
@@ -935,6 +1078,13 @@ async function hideCutRows(session: CdpPage): Promise<void> {
           row.setAttribute('data-gloom-shot-cut-row', '');
         }
       }
+      // What the bottom edge of a scrolling body cuts: a text box keeps its whole lines, a chart or a row shows whole or not at all.
+      // A clip, not visibility: a chart's watermark sets its own visibility and would show through a hidden chart.
+      const cutsOf = (${bottomEdgeCuts.toString()});
+      for (const { element, keep } of cutsOf(root)) {
+        element.setAttribute('data-gloom-shot-cut-block', '');
+        element.style.clipPath = 'inset(0 0 ' + (element.getBoundingClientRect().height - keep) + 'px 0)';
+      }
     })()`,
     returnByValue: true,
   });
@@ -977,7 +1127,9 @@ const EMPTY_STATE_PATTERNS = [
   /\bNothing to show yet\b/gi,
   /\bNo transcribed calls(?: for [^.]+)? yet\b/gi,
   /\bNo short interest (?:data|found)\b/gi,
-  /\bNo (?:House PTR |insider )?(?:trades|members|transactions|filings)\b/gi,
+  /\bNo (?:House PTR |insider )?(?:members|transactions|filings)\b/gi,
+  // Not the quote's NO TRADES state (a fund counter priced at its nominal close), which heads a full pane.
+  /\b[Nn]o (?:House PTR |[Ii]nsider )?[Tt]rades\b/g,
   // OMON on an expiry the chain does not list, with the dates nearest it.
   /\bNo (?:option contracts returned for )?expiry \d{4}-\d{2}-\d{2}(?:; (?:available|nearest others): \d{4}-\d{2}-\d{2}(?:, \d{4}-\d{2}-\d{2})*(?: \(\+\d+ more\))?|; the chain lists no expiries)?/gi,
 ];
@@ -1014,10 +1166,23 @@ function stateMarkers(text: string, patterns: RegExp[]): string[] {
   )))];
 }
 
-async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotRenderResult> {
+/** Omit decorative placeholders from text extraction without changing the screenshot or layout. */
+function withoutReportDecorations<T>(root: HTMLElement, read: (root: HTMLElement) => T): T {
+  const selector = '[data-gloom-report-ignore="true"]';
+  if (!root.querySelector(selector)) return read(root);
+  const style = root.ownerDocument.createElement("style");
+  style.textContent = `${selector}, ${selector} * { visibility: hidden !important; }`;
+  root.ownerDocument.head.appendChild(style);
+  try {
+    return read(root);
+  } finally {
+    style.remove();
+  }
+}
+
+export async function readRenderedPaneState(session: CdpPage, captureStatus?: string | null): Promise<DesktopPaneShotRenderResult> {
   const result = await session.send("Runtime.evaluate", {
-    expression: `(() => {
-      const root = document.getElementById("root") || document.body;
+    expression: `(${withoutReportDecorations.toString()})(document.getElementById("root") || document.body, (root) => {
       const semanticUi = window.__GLOOM_CLI_SHOT_SEMANTIC_UI__ || [];
       const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
       const isVisible = (element) => {
@@ -1047,13 +1212,18 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
       const rows = [];
       const truncationReasons = new Set();
       const scrollReasons = (${scrollTruncationReasons.toString()});
+      const readTableRows = (${readRenderedTableRows.toString()});
+      const semanticTableFor = (${semanticTableFor.toString()});
       const visibleTables = [...root.querySelectorAll('[data-gloom-role="data-table"]')].filter(isVisible);
+      // Each drawn table's own node: never another table's at the same index.
+      const semanticTableOf = (table) => semanticTableFor(table.getAttribute("data-gloom-ui-node"), visibleTables.indexOf(table), semanticTables);
       // A table that publishes every row has nothing cut from a report, whatever the viewport shows.
-      const reportedRowsOf = (tableIndex) => {
-        const metadata = semanticTables[tableIndex] && semanticTables[tableIndex].metadata;
+      const reportedRowsOf = (table) => {
+        const node = semanticTableOf(table);
+        const metadata = node && node.metadata;
         return metadata && Array.isArray(metadata.rows) ? metadata.rows : null;
       };
-      const reportedTables = new Set(visibleTables.filter((_table, tableIndex) => reportedRowsOf(tableIndex)));
+      const reportedTables = new Set(visibleTables.filter((table) => reportedRowsOf(table)));
       const reportRows = [];
       const reportTruncationReasons = new Set();
       const inReportedTable = (element) => {
@@ -1076,7 +1246,7 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
           scrollbarX: managesRows(element) && element.getAttribute("data-gloom-scrollbar-x") === "visible",
         };
         const table = element.closest('[data-gloom-role="data-table"]');
-        const total = semanticTables[visibleTables.indexOf(table)]?.metadata?.rowCount;
+        const total = table ? semanticTableOf(table)?.metadata?.rowCount : undefined;
         const rowCountAnnouncesCut = typeof total === 'number' && total > [...element.querySelectorAll('[data-gloom-role="data-table-row"]')].filter(isVisible).length;
         const rowsAnnounced = managesRows(element) && (element.hasAttribute('data-gloom-shot-table-overflow') || rowCountAnnouncesCut);
         scrollReasons(metrics, rowsAnnounced).forEach((reason) => truncationReasons.add(reason));
@@ -1088,10 +1258,11 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
       const cutColumns = [];
       visibleTables
         .forEach((table, tableIndex) => {
-          const tableMetadata = semanticTables[tableIndex] && semanticTables[tableIndex].metadata || {};
+          const tableNode = semanticTableOf(table);
+          const tableMetadata = tableNode && tableNode.metadata || {};
           const semanticColumns = Array.isArray(tableMetadata.columns) ? tableMetadata.columns : [];
           const headerCells = [...table.querySelectorAll('[data-gloom-role="data-table-header-cell"]')];
-          const headers = headerCells.map((cell) => normalize(cell.innerText || cell.textContent));
+          const headers = headerCells.map((cell) => normalize(cell.innerText));
           // A column drawn past the edge of the table's viewport, whole or in part, is one the picture cut.
           const scroller = table.querySelector('[data-gloom-role="data-table-body-scroll"]');
           if (scroller instanceof HTMLElement) {
@@ -1106,53 +1277,16 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
               if (!cutColumns.includes(label)) cutColumns.push(label);
             });
           }
-          const rowElements = [...table.querySelectorAll(
-            '[data-gloom-role="data-table-row"], [data-gloom-role="data-table-section-header"]',
-          )].filter(isVisible);
-          rowElements.forEach((row, rowIndex) => {
-            const cellElements = [...row.querySelectorAll('[data-gloom-role="data-table-cell"]')];
-            const values = cellElements.length > 0 ? cellElements : [row];
-            const rowKey = row.getAttribute("data-gloom-row-key");
-            const cells = values.map((cell, cellIndex) => {
-              const semanticColumn = semanticColumns[cellIndex] || {};
-              const text = normalize(cell.innerText || cell.textContent);
-              const textNodes = [cell, ...cell.querySelectorAll('*')];
-              if (
-                /\\u2026|\\.\\.\\./.test(text)
-                || textNodes.some((node) => (
-                  node instanceof HTMLElement
-                  && isVisible(node)
-                  && node.scrollWidth > node.clientWidth + 1
-                ))
-              ) {
-                truncationReasons.add("one or more cells are visibly clipped");
-                if (!reportedTables.has(table)) reportTruncationReasons.add("one or more cells are visibly clipped");
-              }
-              const instant = cell.getAttribute("data-gloom-cell-instant");
-              const exact = Number(cell.getAttribute("data-gloom-cell-value") || "NaN");
-              return {
-                ...(typeof semanticColumn.id === "string" ? { columnId: semanticColumn.id } : {}),
-                ...(semanticColumn.mayBeBlank === true || cell.getAttribute("data-gloom-cell-may-be-blank") === "true" ? { mayBeBlank: true } : {}),
-                columnLabel: typeof semanticColumn.label === "string"
-                  ? semanticColumn.label
-                  : headers[cellIndex] || (values.length === 1 ? "Row" : String(cellIndex + 1)),
-                text,
-                ...(instant ? { instant } : {}),
-                ...(Number.isFinite(exact) ? { value: exact } : {}),
-              };
-            }).filter((cell) => cell.text.length > 0);
-            if (cells.length === 0) return;
-            const captured = {
-              tableIndex,
-              rowIndex,
-              ...(rowKey ? { key: rowKey } : {}),
-              selected: row.getAttribute("data-selected") === "true",
-              cells,
-            };
+          const drawn = readTableRows(table, tableIndex, semanticColumns, isVisible);
+          if (drawn.clipped) {
+            truncationReasons.add("one or more cells are visibly clipped");
+            if (!reportedTables.has(table)) reportTruncationReasons.add("one or more cells are visibly clipped");
+          }
+          drawn.rows.forEach((captured) => {
             rows.push(captured);
             if (!reportedTables.has(table)) reportRows.push(captured);
           });
-          const reported = reportedRowsOf(tableIndex);
+          const reported = reportedRowsOf(table);
           if (!reported) return;
           reported.forEach((row, rowIndex) => {
             const cells = Array.isArray(row && row.cells) ? row.cells.filter((cell) => cell && cell.text) : [];
@@ -1173,7 +1307,7 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
         [...root.querySelectorAll('[data-gloom-role="desktop-list-row"], [data-gloom-row="true"]')]
           .filter(isVisible)
           .forEach((row, rowIndex) => {
-            const text = normalize(row.innerText || row.textContent);
+            const text = normalize(row.innerText);
             if (!text) return;
             rows.push({
               tableIndex: 0,
@@ -1184,20 +1318,21 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
           });
       }
       return {
-        visibleText: root.innerText || root.textContent || "",
+        visibleText: root.innerText || "",
         // What the visible text fields hold, which innerText leaves out: OVME's Underlying is one.
         fieldValues: [...root.querySelectorAll("input, textarea")]
           .filter((field) => isVisible(field) && field.type !== "password" && field.type !== "hidden")
           .map((field) => normalize(field.value))
           .filter(Boolean),
         footerText: [...root.querySelectorAll('[data-gloom-role="pane-footer"]')]
-          .map((footer) => normalize(footer.innerText || footer.textContent))
+          .map((footer) => normalize(footer.innerText))
           .filter(Boolean)
           .join(" "),
         footerNotes: [...root.querySelectorAll('[data-gloom-role="pane-footer-notes"]')]
-          .map((note) => normalize(note.innerText || note.textContent))
+          .map((note) => normalize(note.innerText))
           .filter(Boolean),
         visibleKeyValues: (${readVisibleKeyValues.toString()})(root),
+        readerLines: (${readReaderLines.toString()})(root),
         surfaces: [...root.querySelectorAll('[data-gloom-surface-renderer]')].filter(isVisible).map((element) => ({
           renderer: element.getAttribute("data-gloom-surface-renderer") || "",
           state: element.getAttribute("data-gloom-surface-state") || "",
@@ -1214,7 +1349,7 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
           const body = root.querySelector('[data-gloom-role="pane-body"]') || root;
           const states = [...body.querySelectorAll('[data-gloom-ui="empty-state"]')].filter(isVisible);
           if (states.length !== 1) return [];
-          const chrome = '[data-gloom-role="query-bar"], [data-gloom-role="data-table-header-row"], [data-gloom-role="tab-list"], [data-gloom-role="page-stack-header"], [data-gloom-role="pane-footer"], [data-gloom-ui="empty-state"]';
+          const chrome = '[data-gloom-role="query-bar"], [data-gloom-role="data-table-header-row"], [data-gloom-role="tab-list"], [data-gloom-role="page-stack-header"], [data-gloom-role="pane-footer"], [data-gloom-role="pane-footer-notes"], [data-gloom-ui="empty-state"]';
           const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
           for (let node = walker.nextNode(); node; node = walker.nextNode()) {
             const parent = node.parentElement;
@@ -1223,7 +1358,7 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
           }
           return [...states[0].children]
             .filter((child) => isVisible(child) && !child.querySelector('button, [role="button"]'))
-            .map((child) => normalize(child.innerText || child.textContent))
+            .map((child) => normalize(child.innerText))
             .filter(Boolean);
         })(),
         // What each visible error and empty state says, for the Reason a strict capture gives.
@@ -1235,7 +1370,7 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
               const parts = state.children.length > 0 ? [...state.children] : [state];
               return parts
                 .filter((part) => isVisible(part) && !part.matches('button, [role="button"]') && !part.querySelector('button, [role="button"]'))
-                .map((part) => normalize(part.innerText || part.textContent))
+                .map((part) => normalize(part.innerText))
                 .filter(Boolean)
                 // A title and its message read as two sentences.
                 .reduce((text, part) => !text ? part : /[.!?:]$/.test(text) ? text + " " + part : text + ". " + part, "");
@@ -1250,17 +1385,26 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
         // The shared sign-in wall and the Pro lock prompt every gated pane draws.
         accessGate: [...root.querySelectorAll('[data-gloom-ui="sign-in-wall"]')].some(isVisible) ? "sign-in"
           : [...root.querySelectorAll('[data-gloom-ui="pro-lock"]')].some(isVisible) ? "pro" : "",
+        // The partner's plan the locks name (data-gloom-lock-plan), when every visible one names the same.
+        partnerLock: (() => {
+          const locks = [...root.querySelectorAll('[data-gloom-ui="pro-lock"]')].filter(isVisible);
+          const plans = [...new Set(locks.map((lock) => lock.getAttribute("data-gloom-lock-plan") || ""))];
+          return locks.length > 0 && plans.length === 1 && plans[0] ? { plan: plans[0], text: locks.map((lock) => normalize(lock.innerText)) } : null;
+        })(),
+        signInGate: [...root.querySelectorAll('[data-gloom-sign-in]')].find(isVisible)?.getAttribute("data-gloom-sign-in"),
+        signInWallText: normalize([...root.querySelectorAll('[data-gloom-ui="sign-in-wall"]')].find(isVisible)?.innerText ?? ""),
         rows,
         truncated: truncationReasons.size > 0,
         truncationReasons: [...truncationReasons],
         ...(reportedTables.size > 0 ? { reportRows, reportTruncationReasons: [...reportTruncationReasons] } : {}),
-        tableRowTotals: visibleTables.map((_table, tableIndex) => {
-          const metadata = semanticTables[tableIndex] && semanticTables[tableIndex].metadata;
+        tableRowTotals: visibleTables.map((table) => {
+          const node = semanticTableOf(table);
+          const metadata = node && node.metadata;
           return metadata && typeof metadata.rowCount === "number" ? metadata.rowCount : null;
         }),
         semanticUi,
       };
-    })()`,
+    })`,
     returnByValue: true,
   }) as {
     result?: {
@@ -1269,7 +1413,8 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
         fieldValues?: unknown;
         footerText?: string;
         footerNotes?: unknown;
-        visibleKeyValues?: Array<{ label: string; text: string }>;
+        visibleKeyValues?: Array<{ label: string; text: string; value?: string; detail?: string }>;
+        readerLines?: unknown;
         surfaces?: DesktopPaneShotSurface[];
         error?: string;
         loadingStateDetected?: boolean;
@@ -1280,6 +1425,9 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
         contentFigures?: number;
         cutColumns?: unknown;
         accessGate?: string;
+        partnerLock?: { plan?: unknown; text?: unknown } | null;
+        signInGate?: string;
+        signInWallText?: string;
         rows?: DesktopPaneShotRenderedRow[];
         truncated?: boolean;
         truncationReasons?: string[];
@@ -1294,12 +1442,17 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
   if (value?.error) throw new Error(value.error);
   const visibleText = (value?.visibleText ?? "").replace(/\s+/g, " ").trim();
   const footerNotes = Array.isArray(value?.footerNotes) ? value.footerNotes.filter((note): note is string => typeof note === "string") : [];
-  const markers = paneStateMarkers(visibleText, footerNotes);
+  const markers = paneStateMarkers(visibleText, captureStatus ? [...footerNotes, captureStatus] : footerNotes);
   const loadingStateMarkers = markers.loading;
   const errorStateMarkers = markers.error;
   const emptyStateMarkers = markers.empty;
-  const accessGate: PaneAccessGate | null = value?.accessGate === "sign-in" || markers.signIn ? "sign-in"
-    : value?.accessGate === "pro" || markers.pro ? "pro" : null;
+  const accessGate: PaneAccessGate | null = value?.accessGate === "sign-in" || value?.accessGate === "pro" ? value.accessGate
+    : markers.signIn ? "sign-in" : markers.pro ? "pro" : null;
+  // Only the drawn locks, with no Gloom Pro wording beside them, are the partner's.
+  const lockedPlan = accessGate === "pro" && value?.accessGate === "pro" && !markers.pro && !markers.signIn ? value.partnerLock : null;
+  const partnerLock = typeof lockedPlan?.plan === "string" && lockedPlan.plan && Array.isArray(lockedPlan.text)
+    ? { plan: lockedPlan.plan, text: lockedPlan.text.filter((line): line is string => typeof line === "string" && line.length > 0) } : null;
+  const signInGate = value?.signInGate;
   const rows = Array.isArray(value?.rows) ? value.rows : [];
   const textShowsEllipsis = rows.some((row) => row.cells.some((cell) => /\u2026|\.\.\./.test(cell.text)));
   const truncationReasons = Array.isArray(value?.truncationReasons)
@@ -1316,6 +1469,7 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
     visibleText,
     ...(fieldValues.length > 0 ? { fieldValues } : {}),
     visibleLines,
+    ...(Array.isArray(value?.readerLines) ? { readerLines: value.readerLines.filter((line): line is string => typeof line === "string" && line.trim() !== "") } : {}),
     footerText: typeof value?.footerText === "string" ? value.footerText : "",
     visibleKeyValues: Array.isArray(value?.visibleKeyValues) ? value.visibleKeyValues : [],
     ...(Array.isArray(value?.surfaces) && value.surfaces.length > 0 ? { surfaces: value.surfaces } : {}),
@@ -1337,6 +1491,9 @@ async function readRenderedPaneState(session: CdpPage): Promise<DesktopPaneShotR
     ...(Array.isArray(value?.emptyStateText) && value.emptyStateText.length > 0
       ? { emptyStateText: value.emptyStateText.filter((line): line is string => typeof line === "string" && line.length > 0) } : {}),
     accessGate,
+    ...(partnerLock ? { partnerLock } : {}),
+    ...(signInGate === "verify-email" || signInGate === "pro" || signInGate === "free" ? { signInGate } : {}),
+    ...(typeof value?.signInWallText === "string" && value.signInWallText.trim() ? { signInWallText: value.signInWallText.replace(/\s+/g, " ").trim() } : {}),
     ...shotStateText(value?.stateText),
     ...(typeof value?.contentFigures === "number" ? { contentFigures: value.contentFigures } : {}),
     ...(Array.isArray(value?.cutColumns) && value.cutColumns.length > 0
@@ -1355,11 +1512,11 @@ function shotStateText(value: { error?: unknown; empty?: unknown } | undefined):
 }
 
 /** Draws the first variant that fits the pane footer, and returns what it drew. */
-async function fitShotStatusLine(session: CdpPage, { variants, dates }: ShotStatusLineVariants): Promise<string | null> {
+async function fitShotStatusLine(session: CdpPage, { variants, dates, delay, ownStatus }: ShotStatusLineVariants): Promise<string | null> {
   const result = await session.send("Runtime.evaluate", {
     expression: `(() => {
       const fit = window.__GLOOM_CLI_SHOT_FIT_STATUS__;
-      return fit ? fit(${JSON.stringify(variants)}, ${JSON.stringify({ dates: dates ?? null })}) : null;
+      return fit ? fit(${JSON.stringify(variants)}, ${JSON.stringify({ dates: dates ?? null, delay, ...(ownStatus ? { ownStatus } : {}) })}) : null;
     })()`,
     awaitPromise: true,
     returnByValue: true,
@@ -1368,7 +1525,7 @@ async function fitShotStatusLine(session: CdpPage, { variants, dates }: ShotStat
   return typeof value === "string" ? value : null;
 }
 
-async function waitForShotReady(session: CdpPage): Promise<void> {
+async function waitForShotReady(session: CdpPage, pollMs = 100): Promise<void> {
   const startedAt = Date.now();
   while (Date.now() - startedAt < SHOT_READY_TIMEOUT_MS) {
     const result = await session.send("Runtime.evaluate", {
@@ -1378,7 +1535,7 @@ async function waitForShotReady(session: CdpPage): Promise<void> {
     const value = result.result?.value;
     if (value?.error) throw new Error(value.error);
     if (value?.ready) return;
-    await sleep(100);
+    await sleep(pollMs);
   }
   throw new Error("Timed out waiting for the desktop pane screenshot renderer.");
 }

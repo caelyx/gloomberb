@@ -4,10 +4,8 @@ import { currencyPairSpelling } from "../utils/currency-pair";
 import { logFailure } from "../utils/log-failure";
 
 /**
- * Japan's foreign exchange interventions as its Ministry of Finance publishes
- * them: each intervention, from the quarterly releases, and each monthly
- * total, which names no day and no pair until its quarter is released. Shown
- * in `fx` and `history` notes for a yen pair, and on a yen pair's chart.
+ * Japan's foreign exchange interventions as its Ministry of Finance publishes them: each intervention,
+ * from the quarterly releases, and each monthly total, which names no day and no pair until its quarter is released.
  */
 
 /** The two currencies of a yen pair, as the listing writes them: USD and JPY for USDJPY=X. */
@@ -58,7 +56,7 @@ function readsAsMonth(month: FxInterventionMonth | undefined): boolean {
  * record, never a guessed one. A server without the route answers 404, which
  * the loader also reads as none.
  */
-export function readFxInterventions(payload: unknown): FxInterventionsPayload | null {
+function readFxInterventions(payload: unknown): FxInterventionsPayload | null {
   if (!payload || typeof payload !== "object") return null;
   const record = payload as FxInterventionsPayload;
   if (record.status !== "available" || !Array.isArray(record.days) || !Array.isArray(record.interventions) || !Array.isArray(record.months)
@@ -79,7 +77,7 @@ const RETRY_MS = 60_000;
  * is left out, never the rate or the chart it goes with. One request serves
  * every caller for ten minutes, a failed one for a minute.
  */
-export function createFxInterventionsLoader(
+function createFxInterventionsLoader(
   client: FxInterventionsClient,
   now: () => number = Date.now,
 ): () => Promise<FxInterventionsPayload | null> {

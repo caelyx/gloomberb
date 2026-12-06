@@ -18,6 +18,7 @@ import {
 } from "../../../../tickers/search";
 import type { ResultItem, TickerPick } from "../../list/model";
 import { delistingLabel, parseListingDelisting, parseListingWithdrawal, withdrawalLabel } from "../../../../market-data/quotes/delisting";
+import { savedTickerOpenKey } from "../../../../tickers/open-target";
 import {
   buildTickerSearchCacheKey,
   createQuickLookTickerCandidates,
@@ -67,16 +68,13 @@ export function useCommandBarTickerSearchActions({
   const openTickerResearch = useCallback((result: InstrumentSearchResult, how: TickerPick) => {
     (async () => {
       const ticker = await resolveSearchTicker(result);
-      pickTicker(ticker.metadata.ticker, tickerSelectionFromSearchResult(result), how);
+      pickTicker(savedTickerOpenKey(ticker), tickerSelectionFromSearchResult(result), how);
     })();
   }, [pickTicker, resolveSearchTicker]);
 
   const mapTickerSearchCandidateToResultItem = useCallback((candidate: TickerSearchCandidate): ResultItem => {
     const detail = formatTickerSearchDetail(candidate);
-    // The class lives in the badge, so the trailing text carries only the
-    // venue rather than saying "Equity" twice on one row. An unclassified
-    // instrument leaves the badge column empty and keeps its venue on the
-    // right, where every listing's is.
+    // The class lives in the badge, so the trailing text carries only the venue rather than saying "Equity" twice on one row.
     const badge = formatInstrumentBadge(candidate);
     const right = candidate.exchangeLabel || candidate.primaryExchangeLabel || candidate.right || undefined;
     // The candidate's detail leads with the name; the rest repeats the badge or venue.
@@ -88,37 +86,13 @@ export function useCommandBarTickerSearchActions({
     const ended = delisting ? delistingLabel(delisting) : withdrawal ? withdrawalLabel(withdrawal) : null;
     const lines = ended ? [{ segments: [{ text: ended, emphasis: "muted" as const }] }] : undefined;
 
-    if (candidate.kind === "ticker" && candidate.ticker) {
-      const pick = (how: TickerPick) => pickTicker(candidate.ticker!.metadata.ticker, tickerSelectionFromSearchResult(candidate.result), how);
-      return {
-        id: candidate.id,
-        contractKey: candidate.contractKey,
-        ...tickerSelectionFromSearchResult(candidate.result),
-        label: candidate.label,
-        instrumentType: candidate.instrumentType,
-        // The names search found the saved listing by ("micro" for MSFT): it is an exact match as its search row is.
-        searchAliases: candidate.searchAliases,
-        detail,
-        badge,
-        name,
-        right,
-        ...(lines ? { lines, stoppedTrading: true } : {}),
-        category: candidate.category,
-        kind: "ticker",
-        resolveTicker: async () => candidate.ticker!,
-        prefetchInstrument: rowPrefetchInstrument(candidate, tickersRef.current),
-        pickTicker: pick,
-        secondaryAction: () => pick("new"),
-        action: () => pick("des"),
-      };
-    }
-
-    return {
+    const base = {
       id: candidate.id,
       contractKey: candidate.contractKey,
       ...tickerSelectionFromSearchResult(candidate.result),
       label: candidate.label,
       instrumentType: candidate.instrumentType,
+      // The names search found the saved listing by ("micro" for MSFT): it is an exact match as its search row is.
       searchAliases: candidate.searchAliases,
       detail,
       badge,
@@ -126,16 +100,26 @@ export function useCommandBarTickerSearchActions({
       right,
       ...(lines ? { lines, stoppedTrading: true } : {}),
       category: candidate.category,
-      kind: "search",
-      resolveTicker: () => resolveSearchTicker(candidate.result!, publicTickerKey(
-        candidate.symbol,
-        candidate.result!.exchange === "SMART" ? candidate.result!.primaryExchange
-          : candidate.result!.exchange || candidate.result!.primaryExchange,
-      )),
       prefetchInstrument: rowPrefetchInstrument(candidate, tickersRef.current),
-      pickTicker: (how) => openTickerResearch(candidate.result!, how),
-      secondaryAction: () => openTickerResearch(candidate.result!, "new"),
-      action: () => openTickerResearch(candidate.result!, "des"),
+    };
+
+    const pick: (how: TickerPick) => void = candidate.kind === "ticker" && candidate.ticker
+      ? (how) => pickTicker(savedTickerOpenKey(candidate.ticker!), tickerSelectionFromSearchResult(candidate.result), how)
+      : (how) => openTickerResearch(candidate.result!, how);
+
+    return {
+      ...base,
+      kind: candidate.kind === "ticker" && candidate.ticker ? "ticker" : "search",
+      resolveTicker: candidate.kind === "ticker" && candidate.ticker
+        ? async () => candidate.ticker!
+        : () => resolveSearchTicker(candidate.result!, publicTickerKey(
+          candidate.symbol,
+          candidate.result!.exchange === "SMART" ? candidate.result!.primaryExchange
+            : candidate.result!.exchange || candidate.result!.primaryExchange,
+        )),
+      pickTicker: pick,
+      secondaryAction: () => pick("new"),
+      action: () => pick("des"),
     };
   }, [openTickerResearch, pickTicker, resolveSearchTicker]);
 
@@ -205,10 +189,8 @@ export function useCommandBarTickerSearchActions({
 }
 
 /**
- * The instrument the pane reads once this row opens: a search listing is
- * pinned by its venue, a saved ticker without one goes by its record. A broker
- * contract, a saved ticker that carries one, or a choice among several stays
- * with the pane, which resolves the route and its venue.
+ * The instrument the pane reads once this row opens: a search listing is pinned by its venue, a saved
+ * ticker without one goes by its record.
  */
 function rowPrefetchInstrument(
   candidate: TickerSearchCandidate,
@@ -242,15 +224,13 @@ function formatTickerSearchDetail(candidate: TickerSearchCandidate): string {
     : candidate.detail;
 }
 
+const INSTRUMENT_CLASS_LABELS: Record<TickerSearchInstrumentClass, string> = {
+  equity: "Equity",
+  fund: "Fund",
+  derivative: "Derivative",
+  other: "Other",
+};
+
 function formatInstrumentClass(instrumentClass: TickerSearchInstrumentClass): string {
-  switch (instrumentClass) {
-    case "equity":
-      return "Equity";
-    case "fund":
-      return "Fund";
-    case "derivative":
-      return "Derivative";
-    case "other":
-      return "Other";
-  }
+  return INSTRUMENT_CLASS_LABELS[instrumentClass];
 }

@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useKeybindings } from "../../app/keybindings";
 import { apiClient } from "../../api-client";
 import type { SignedInBroker } from "../../brokers/signed-in/client";
 import { runBrokerSignIn, type BrokerSignInOutcome } from "../../brokers/signed-in/sign-in";
@@ -23,8 +24,7 @@ import type {
   CommandBarWorkflowField,
 } from "../command-bar/workflow/types";
 import {
-  isMoveDownShortcut,
-  isMoveUpShortcut,
+  commandBarListStep,
   isPlainTab,
   isWorkflowSubmitShortcut,
 } from "../command-bar/keyboard-handlers";
@@ -43,12 +43,13 @@ import {
   type BoxRenderable,
   type ScrollBoxRenderable,
 } from "../../ui";
-import { useDialog, useDialogKeyboard, type AlertContext, type PromptContext } from "../../ui/dialog";
+import { useDialog, useDialogKeyboard, type AlertContext } from "../../ui/dialog";
 import { useDialogIsTopmost } from "../../ui/dialog-context";
+import { errorMessage } from "../../utils/errors";
 import { wrapTextLines } from "../../utils/text-wrap";
 import type { PaneSettingField } from "../../types/plugin";
 import { Button } from "../ui/button";
-import { ChoiceDialog } from "../ui/choice-dialog";
+import { choiceDialog } from "../ui/choice-dialog";
 import { DialogActions } from "../ui/dialog-actions";
 import { DialogFrame } from "../ui/frame";
 import { Spinner } from "../ui/loading";
@@ -80,17 +81,8 @@ export interface FormModalRuntime {
 const TERMINAL_CHROME_ROWS = 2 + 2 + 2 + 2;
 /** Border and padding the terminal dialog host draws around the content. */
 export const TERMINAL_DIALOG_INSET = 6;
-/**
- * The desktop dialog's own cap (`.gloom-dialog`, 48px short of the window)
- * less its border. The form fills it as a column: the body scrolls and gives
- * up height first, so the title and the buttons stay in view whatever the
- * wrapped text or the font scale.
- */
+/** The desktop dialog's own cap (`.gloom-dialog`, 48px short of the window) less its border. */
 const DESKTOP_MODAL_MAX_HEIGHT = "calc(100vh - 50px)";
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : t("Could not complete that action.");
-}
 
 function isCommit(event: KeyEventLike): boolean {
   return event.name === "return" || event.name === "enter";
@@ -98,14 +90,6 @@ function isCommit(event: KeyEventLike): boolean {
 
 function isSpace(event: KeyEventLike): boolean {
   return event.name === "space" || event.sequence === " ";
-}
-
-/** Up/Down, or Ctrl+P/Ctrl+N as in the bar's lists: the field above or below. */
-function fieldStep(event: KeyEventLike): number {
-  if ((event.name === "up" || event.name === "down") && (event.ctrl || event.meta || event.alt)) return 0;
-  if (isMoveUpShortcut(event)) return -1;
-  if (isMoveDownShortcut(event)) return 1;
-  return 0;
 }
 
 function consume(event: KeyEventLike): void {
@@ -262,9 +246,8 @@ export function FormModalContent({
   ), []);
 
   /**
-   * Signs a broker in from the form: Gloom's sign-in stacked over it when
-   * needed, then the connect step inside it, again after a session Gloom
-   * refused. False when the user backed out.
+   * Signs a broker in from the form: Gloom's sign-in stacked over it when needed, then the connect step
+   * inside it, again after a session Gloom refused.
    */
   const signInBroker = useCallback((broker: SignedInBroker) => runBrokerSignIn(broker, undefined, {
     isSignedIn: () => apiClient.isSignedIn(),
@@ -327,22 +310,18 @@ export function FormModalContent({
       pendingRef.current = false;
       if (!mountedRef.current) {
         // Closed while it ran: the inline error has nowhere to go.
-        deps.pluginRegistry.notify({ body: errorMessage(error), type: "error" });
+        deps.pluginRegistry.notify({ body: errorMessage(error, t("Could not complete that action.")), type: "error" });
         return;
       }
       const listingPicker = buildTickerListingPicker(current, error, (fieldId) => coerceFieldString(current.values[fieldId]));
       if (listingPicker) {
         updateRoute((latest) => ({ ...latest, pending: false, error: null }));
         const fieldId = listingPicker.fieldId;
-        const choice = await dialog.prompt<string>({
-          closeOnClickOutside: true,
-          content: (context: PromptContext<string>) => (
-            <ChoiceDialog
-              {...context}
-              title={listingPicker.title}
-              choices={listingPicker.options.map((option) => ({ id: option.id, label: option.label }))}
-            />
-          ),
+        const choice = await choiceDialog(dialog, {
+          title: listingPicker.title,
+          choices: listingPicker.options.map((option) => ({ id: option.id, label: option.label })),
+          logSource: "form-modal.content",
+          logMessage: "Open listing picker failed",
         });
         // Resubmitted only once the picker is gone, so a second ambiguous
         // ticker opens its picker over the form, not over this one.
@@ -355,7 +334,7 @@ export function FormModalContent({
         void submit(next);
         return;
       }
-      updateRoute((latest) => ({ ...latest, pending: false, error: errorMessage(error) }));
+      updateRoute((latest) => ({ ...latest, pending: false, error: errorMessage(error, t("Could not complete that action.")) }));
       return;
     }
 
@@ -501,6 +480,7 @@ export function FormModalContent({
     return () => nativeRenderer.off("frame", onFrame);
   }, [bodyRows, desktop, nativeRenderer, onSubmitStop, route.activeFieldId, scrollIntoView]);
 
+  const bindings = useKeybindings();
   useDialogKeyboard((event) => {
     // Esc belongs to the dialog host, which closes the form.
     if (event.name === "escape") return;
@@ -527,7 +507,10 @@ export function FormModalContent({
       setFocus(moveFormFocus(current, { fieldId: activeField?.id ?? null, onSubmit: onButton }, event.shift ? -1 : 1, true));
       return;
     }
-    const delta = inTextarea ? 0 : fieldStep(event);
+    const delta = inTextarea ? 0 : commandBarListStep(event, bindings, {
+      targetEditable: event.targetEditable === true || isWorkflowTextField(activeField),
+      defaultArrows: !event.ctrl && !event.meta && !event.alt,
+    });
     if (delta !== 0) {
       consume(event);
       setFocus(moveFormFocus(current, { fieldId: activeField?.id ?? null, onSubmit: onButton }, delta, false));

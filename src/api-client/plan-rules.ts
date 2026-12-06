@@ -2,17 +2,24 @@
 // router can gate real-time routing on the same entitlement the panes show.
 
 import type { Quote } from "../types/financials";
+import { quoteFeedDelayMinutes } from "../market-data/market/freshness";
+import { PERPETUAL_TYPE } from "../tickers/perpetual-listing";
 
-/**
- * Minimum shape the plan helpers need. Both `AuthUser` (from `/auth/get-session`)
- * and `AccountProfile` (from `/account/profile`) satisfy it.
- */
+/** Minimum shape the plan helpers need. */
+/** The plans Gloom Cloud sells an account: Plus is Free in real time, Pro adds the research functions. */
+export type CloudTier = "free" | "plus" | "pro";
+
 export interface PlanAccessUser {
   emailVerified?: boolean;
-  plan?: "free" | "pro" | null;
-  /** Server-computed entitlement: "pro" while a trial runs or a subscription is active. */
+  plan?: CloudTier | null;
+  /**
+   * Server-computed entitlement, as servers from before Plus sent it: "pro"
+   * while a trial runs or a subscription is active, Plus included.
+   */
   effectivePlan?: "free" | "pro" | null;
-  /** ISO timestamp the free Pro trial ends; null once it lapsed or never started. */
+  /** The plan in force right now, a trial or a team's plan included. Older servers leave it out. */
+  tier?: CloudTier | null;
+  /** ISO timestamp the free trial ends; null once it lapsed or never started. */
   trialEndsAt?: string | null;
 }
 
@@ -20,10 +27,16 @@ export interface PlanAccess {
   signedIn: boolean;
   /** Signed in *and* verified, i.e. account-gated cloud features will answer. */
   emailVerified: boolean;
-  /** Real-time entitlement right now: paying subscriber or an active trial. */
+  /** The plan in force right now: a subscription or a trial that is still running. */
+  tier: CloudTier;
+  /** Real-time quotes and news right now: Plus or Pro, paid or on trial. */
+  hasLiveAccess: boolean;
+  /** The research functions right now: Pro, paid or on trial. Plus does not have them. */
   hasProAccess: boolean;
-  /** Paying subscriber, i.e. an upgrade CTA is no longer relevant. */
+  /** Paying for Pro, i.e. an upgrade CTA is no longer relevant. */
   isPayingPro: boolean;
+  /** Paying for Plus: the one upgrade left is to Pro. */
+  isPayingPlus: boolean;
   isTrialActive: boolean;
   /** Whole days remaining, rounded up; 1 on the final day, 0 when no trial runs. */
   trialDaysLeft: number;
@@ -59,50 +72,54 @@ function trialDaysLeft(user: PlanAccessUser | null | undefined, now = Date.now()
   return Math.max(1, Math.ceil(remainingMs / MS_PER_DAY));
 }
 
-/**
- * Whether the account is entitled to real-time cloud data. `effectivePlan` is the
- * server's answer, but the trial clock is re-checked locally so a session captured
- * before the trial lapsed cannot keep claiming Pro. Sessions from older servers
- * (no `effectivePlan`) fall back to the legacy verified-and-paid check.
- */
-export function hasProAccess(user: PlanAccessUser | null | undefined, now = Date.now()): boolean {
-  if (user?.emailVerified !== true) return false;
-  if (user.plan === "pro") return true;
-  if (isTrialActive(user, now)) return true;
-  return user.effectivePlan === "pro" && !user.trialEndsAt;
+/** The plan in force for the account right now. */
+export function cloudTier(user: PlanAccessUser | null | undefined, now = Date.now()): CloudTier {
+  if (user?.emailVerified !== true) return "free";
+  // `plan` alone says Plus where a copy of the account kept no `tier`, as it alone says Pro below.
+  if (user.tier === "plus" || (user.tier == null && user.plan === "plus")) {
+    return user.trialEndsAt && !isTrialActive(user, now) ? "free" : "plus";
+  }
+  if (user.plan === "pro") return "pro";
+  if (isTrialActive(user, now)) return "pro";
+  return user.effectivePlan === "pro" && !user.trialEndsAt ? "pro" : "free";
 }
 
-/** What of a price decides whether a free account sees it late. */
-export type QuoteDelayFacts = Pick<Quote, "dataSource" | "delisting" | "priceObservation">;
+/** Whether the account has the research functions: Pro, paid or on trial. */
+export function hasProAccess(user: PlanAccessUser | null | undefined, now = Date.now()): boolean {
+  return cloudTier(user, now) === "pro";
+}
 
-/**
- * The delay in minutes an account sees on a price: the free tier's quote
- * delay when the account has no real-time access (signed out, free, a trial
- * that ended) and the price is not live, null otherwise. A live price (a
- * coin, a broker's own feed) has none, and neither does a price with no delay
- * to speak of (a delisted line's last trade, a fund's NAV). Pro and trial
- * accounts never see one.
- */
+/** Whether the account reads real-time cloud data: Plus or Pro, paid or on trial. */
+export function hasLiveAccess(user: PlanAccessUser | null | undefined, now = Date.now()): boolean {
+  return cloudTier(user, now) !== "free";
+}
+
+/** What of a price decides whether a free account sees it late, and by how much. */
+export type QuoteDelayFacts = Pick<Quote, "dataSource" | "delisting" | "priceObservation" | "providerId" | "listingExchangeName" | "exchangeName">
+  & Partial<Pick<Quote, "symbol" | "instrumentType">>;
+
+/** The delay in minutes an account sees on a price, null when it sees none. */
 export function freeQuoteDelayMinutes(
-  access: Pick<PlanAccess, "hasProAccess">,
+  access: Pick<PlanAccess, "hasLiveAccess">,
   quote: QuoteDelayFacts | null | undefined,
 ): number | null {
-  if (access.hasProAccess || !quote) return null;
-  if (quote.dataSource === "live" || quote.delisting || quote.priceObservation === "nav") return null;
-  return CLOUD_QUOTE_DELAY_MINUTES;
+  if (access.hasLiveAccess || !quote) return null;
+  if (quote.dataSource === "live" || quote.delisting || quote.priceObservation === "nav" || quote.instrumentType === PERPETUAL_TYPE) return null;
+  return quoteFeedDelayMinutes(quote) ?? CLOUD_QUOTE_DELAY_MINUTES;
 }
 
-/** The delay of the first of `quotes` an account sees late (see {@link freeQuoteDelayMinutes}), or null when none is. */
+/** The longest delay this account sees on any of `quotes` (see {@link freeQuoteDelayMinutes}), or null when none is late. */
 export function freeQuotesDelayMinutes(
-  access: Pick<PlanAccess, "hasProAccess">,
+  access: Pick<PlanAccess, "hasLiveAccess">,
   quotes: Iterable<QuoteDelayFacts | null | undefined>,
 ): number | null {
-  if (access.hasProAccess) return null;
+  if (access.hasLiveAccess) return null;
+  let longest: number | null = null;
   for (const quote of quotes) {
     const minutes = freeQuoteDelayMinutes(access, quote);
-    if (minutes != null) return minutes;
+    if (minutes != null && (longest == null || minutes > longest)) longest = minutes;
   }
-  return null;
+  return longest;
 }
 
 export function resolvePlanAccess(
@@ -110,11 +127,15 @@ export function resolvePlanAccess(
   now = Date.now(),
 ): PlanAccess {
   const trialActive = isTrialActive(user, now);
+  const tier = cloudTier(user, now);
   return {
     signedIn: !!user,
     emailVerified: user?.emailVerified === true,
-    hasProAccess: hasProAccess(user, now),
+    tier,
+    hasLiveAccess: tier !== "free",
+    hasProAccess: tier === "pro",
     isPayingPro: user?.emailVerified === true && user.plan === "pro" && !trialActive,
+    isPayingPlus: tier === "plus" && !trialActive,
     isTrialActive: trialActive,
     trialDaysLeft: trialActive ? trialDaysLeft(user, now) : 0,
     trialEndsAt: resolveTrialEndsAt(user),

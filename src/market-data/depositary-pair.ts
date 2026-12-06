@@ -1,5 +1,7 @@
 import type { CedearRatio, DepositaryPair, Fundamentals, Quote } from "../types/financials";
-import { canonicalExchange, parsePublicTickerKey } from "../utils/exchanges";
+import type { IssuerListings } from "../types/issuer-listings";
+import { canonicalExchange, displayTickerKey, isUsListingExchange, isUsOtcVenue, parsePublicTickerKey } from "../utils/exchanges";
+import { listingSuffixCandidate } from "../sources/listing-symbols";
 import { formatNumber } from "../utils/format";
 import { formatUtcDayTime } from "../utils/utc-time";
 import { heldCurrencyUnit } from "../utils/currency-units";
@@ -8,11 +10,8 @@ import { regularSessionCloseOn } from "./market/freshness";
 import { getRegularSessionDisplay, regularSessionDisplayDate } from "./market/status";
 
 /**
- * A depositary receipt beside its home listing: the ratio Gloom Cloud serves
- * on both lines, the two prices, and the dollar rate they imply. For GGAL
- * (1 ADR = 10 shares) at $37.91 and GGAL.BA at ARS 6,260, 6,260 × 10 / 37.91
- * = 1,651 pesos a dollar: the rate paid by buying the shares in pesos and
- * selling the receipt abroad, the CCL rate, against an official 1,529.
+ * A depositary receipt beside its home listing: the ratio Gloom Cloud serves on both lines, the two
+ * prices, and the dollar rate they imply.
  */
 
 /** A served pair, when it is whole: a receipt, a positive ratio, at least one home line. */
@@ -30,6 +29,22 @@ type PairRecords = { quote?: Pick<Quote, "depositaryPair" | "isDepositaryReceipt
 /** The pair a listing's records name: the quote's, else the fundamentals'. */
 export function listingDepositaryPair(records: PairRecords | null | undefined): DepositaryPair | null {
   return readDepositaryPair(records?.quote?.depositaryPair) ?? readDepositaryPair(records?.fundamentals?.depositaryPair);
+}
+
+export function issuerDepositaryPair(issuer: IssuerListings | null | undefined): { pair: DepositaryPair; receiptSide: boolean } | null {
+  if (!issuer?.requestedSymbol) return null;
+  const keyOf = (line: IssuerListings["listings"][number]) => pairListingKey(line.symbol, line.exchange);
+  const requested = displayTickerKey(issuer.requestedSymbol);
+  const own = issuer.listings.find((line) => keyOf(line) === requested || line.symbol === requested);
+  const home = issuer.listings.find((line) => line.primary && !line.depositary);
+  if (!own || !home || (own !== home && !own.depositary)) return null;
+  const matches = (line: IssuerListings["listings"][number]) => !!line.depositary && positiveCount(line.sharesPerReceipt)
+    && (!line.underlyingIsin || !home.isin || line.underlyingIsin === home.isin);
+  const receipt = own.depositary ? own : issuer.listings.find((line) => matches(line) && isUsListingExchange(line.exchange))
+    ?? issuer.listings.find((line) => matches(line) && isUsOtcVenue(line.exchange))
+    ?? issuer.listings.find(matches);
+  if (!receipt || !matches(receipt)) return null;
+  return { pair: { receipt: keyOf(receipt), ratio: receipt.sharesPerReceipt!, ordinary: [keyOf(home)] }, receiptSide: own === receipt };
 }
 
 /** Whether the listing is the pair's receipt rather than one of its home lines. */
@@ -66,20 +81,36 @@ export function cedearRatioText(ratio: CedearRatio): string {
   return `${ratioCount(ratio.receipts)} ${ratio.listing} = ${ratioCount(ratio.shares)} ${ratio.company.trim()} share${ratio.shares === 1 ? "" : "s"}`;
 }
 
-/** What a home line says of its receipt: `1 GGAL ADR = 10 of these shares`, and `1 of these shares` for one. */
-function homeLineRatioText(pair: DepositaryPair): string {
-  return `1 ${pair.receipt} ADR = ${ratioCount(pair.ratio)} of these shares`;
+/**
+ * A line of a pair as every other listing is named: a served home line by its
+ * venue (SHEL.L is SHEL:LSE, GGAL.BA GGAL:BYMA), the US receipt by the venue
+ * `exchange` says it trades on where that is known (SHEL:NYSE), else bare, as
+ * a US listing's key is.
+ */
+export function pairListingKey(line: string, exchange?: string | null): string {
+  const suffixed = listingSuffixCandidate(line);
+  if (suffixed) return `${suffixed.symbol}:${suffixed.exchange}`;
+  if (parsePublicTickerKey(line).exchange) return displayTickerKey(line);
+  const venue = canonicalExchange(exchange ?? "");
+  return venue ? `${line}:${venue}` : line;
+}
+
+/** What a home line says of its receipt: `1 GGAL:NYSE ADR = 10 of these shares`, and `1 of these shares` for one. */
+function homeLineRatioText(pair: DepositaryPair, receiptExchange?: string | null): string {
+  return `1 ${pairListingKey(pair.receipt, receiptExchange)} ADR = ${ratioCount(pair.ratio)} of these shares`;
 }
 
 /**
  * The ratio as a listing's report states it, from its side of the pair:
- * `1 ADR = 10 ordinary shares of GGAL.BA` on the receipt (`2 preferred
- * shares of PETR4.SA`, homeShareClass), `1 GGAL ADR = 10 of these shares`
- * on a home line.
+ * `1 ADR = 10 ordinary shares of GGAL:BYMA` on the receipt (`2 preferred
+ * shares of PETR4:B3`, homeShareClass), `1 GGAL:NYSE ADR = 10 of these
+ * shares` on a home line, the receipt named by its venue where
+ * `receiptExchange` gives it (pairListingKey).
  */
-export function depositaryPairText(pair: DepositaryPair, receiptSide: boolean): string {
-  if (!receiptSide) return homeLineRatioText(pair);
-  return `${adrRatioText(pair.ratio, pair.ordinary[0]) ?? `1 ADR = ${ratioCount(pair.ratio)}`} of ${pair.ordinary.join(" / ")}`;
+export function depositaryPairText(pair: DepositaryPair, receiptSide: boolean, receiptExchange?: string | null): string {
+  if (!receiptSide) return homeLineRatioText(pair, receiptExchange);
+  const lines = pair.ordinary.map((line) => pairListingKey(line));
+  return `${adrRatioText(pair.ratio, lines[0]) ?? `1 ADR = ${ratioCount(pair.ratio)}`} of ${lines.join(" / ")}`;
 }
 
 /** A price as the comparison reads it, with when it was observed. */

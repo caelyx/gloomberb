@@ -1,17 +1,16 @@
 import { useSyncExternalStore } from "react";
 import type { AppPluginStateStorePort } from "../core/app-service-ports";
 import { fnv1aHex } from "../utils/hash";
+import { createListenerSet } from "../utils/listeners";
 import { logFailure } from "../utils/log-failure";
 
 /**
- * Which data warnings the user has already opened, so the footer's ⚠ stops
- * asking for attention (warning yellow) once it has been read. A warning is
- * remembered by its text: the same text in another pane, on another visit or
- * after a restart is still read, and any new or changed text is not.
+ * Which data warnings the user has already opened, so the footer's ⚠ stops asking for attention
+ * (warning yellow) once it has been read.
  */
 
 /** The most warnings remembered; the one opened longest ago is forgotten first. */
-export const SEEN_PANE_NOTICE_LIMIT = 200;
+const SEEN_PANE_NOTICE_LIMIT = 200;
 
 const STATE_OWNER = "core.pane-notices";
 const STATE_KEY = "seen";
@@ -25,7 +24,7 @@ interface SeenNoticeStore {
 // Oldest first, so the newest are the ones kept when the list is cut.
 let seen: string[] = [];
 let store: SeenNoticeStore | null = null;
-const listeners = new Set<() => void>();
+const listeners = createListenerSet();
 
 /** A warning's id: two hashes of its trimmed text, 16 hex digits, so the stored set stays small and holds no text. */
 function noticeId(notice: string): string {
@@ -55,7 +54,7 @@ function commit(next: string[], persist = true): void {
       logFailure("pane-notice-seen", "Saving seen data warnings failed")(error);
     }
   }
-  if (changed) for (const listener of listeners) listener();
+  if (changed) listeners.notify();
 }
 
 /** Loads the set from a store. Warnings opened before it was attached are kept. */
@@ -76,9 +75,8 @@ function configure(nextStore: SeenNoticeStore | null): void {
 }
 
 /**
- * Keeps the set in the app's local state store (SQLite in the terminal and the
- * desktop app, browser storage on the web), never in config.json or synced
- * settings. Returns the detach.
+ * Keeps the set in the app's local state store (SQLite in the terminal and the desktop app, browser
+ * storage on the web), never in config.json or synced settings.
  */
 export function attachSeenPaneNotices(pluginState: Pick<AppPluginStateStorePort, "get" | "set">): () => void {
   configure({
@@ -92,7 +90,7 @@ export function attachSeenPaneNotices(pluginState: Pick<AppPluginStateStorePort,
 }
 
 /** Whether every one of these warnings has been opened: false for none at all. */
-export function arePaneNoticesSeen(notices: readonly string[]): boolean {
+function arePaneNoticesSeen(notices: readonly string[]): boolean {
   if (notices.length === 0) return false;
   const known = new Set(seen);
   return notices.every((notice) => known.has(noticeId(notice)));
@@ -106,16 +104,9 @@ export function markPaneNoticesSeen(notices: readonly string[]): void {
   commit(next);
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
-}
-
 /** Whether the user has opened every one of these warnings; follows the set as it changes. */
 export function usePaneNoticesSeen(notices: readonly string[]): boolean {
-  return useSyncExternalStore(subscribe, () => arePaneNoticesSeen(notices), () => false);
+  return useSyncExternalStore(listeners.subscribe, () => arePaneNoticesSeen(notices), () => false);
 }
 
 export function resetSeenPaneNoticesForTest(): void {

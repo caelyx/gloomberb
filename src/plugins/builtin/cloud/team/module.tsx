@@ -1,5 +1,5 @@
 import type { PluginModule } from "../../plugin-module";
-import { chatController } from "../../chat/controller";
+import { chatController } from "../chat/controller";
 import { createCloudTeamCapability } from "./capability";
 import { registerTeamCommands } from "./command";
 import { teamChannelId } from "../../../../team/model";
@@ -12,10 +12,8 @@ import { createCloudViewsCapability, teamViewsStore } from "./views";
 import { logFailure } from "../../../../utils/log-failure";
 
 /**
- * Teams inside the cloud plugin: the store every surface reads, the team pane
- * where a team is created and run, the `TEAM` and `FOCUS` commands, the
- * `cloud.team` capability for other plugins, and the accent chips in the
- * status bar.
+ * Teams inside the cloud plugin: the store every surface reads, the team pane where a team is created
+ * and run, the `TEAM` and `FOCUS` commands, the `cloud.team` capability for other plugins, and the accent chips in the status bar.
  */
 let disposeTeamState: (() => void) | null = null;
 let disposeChannelRefresh: (() => void) | null = null;
@@ -41,8 +39,8 @@ export const teamModule: PluginModule = {
     id: TEAM_PANE_TEMPLATE_ID,
     paneId: TEAM_PANE_ID,
     label: "Team",
-    description: "Members, invites, channels, and settings for your teams",
-    keywords: ["team", "teams", "members", "invite", "collaborate"],
+    description: "The feed, members, invites, channels, private names, and settings of your teams",
+    keywords: ["team", "teams", "members", "invite", "feed", "private names", "collaborate"],
     createInstance: () => ({ placement: "floating", instanceId: "team" }),
   }],
   slots: {

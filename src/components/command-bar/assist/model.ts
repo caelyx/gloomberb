@@ -52,11 +52,7 @@ const QUESTION_WORDS = new Set([
   "would", "will", "has", "have", "explain", "compare", "summarize", "summarise",
 ]);
 
-/**
- * Whether the text reads as a question rather than a command. A question mark
- * settles it; otherwise a leading question word only counts in a phrase, so
- * "is" on its own stays a prefix search.
- */
+/** Whether the text reads as a question rather than a command. */
 export function isQuestionLike(query: string): boolean {
   const trimmed = query.trim();
   if (!trimmed) return false;
@@ -85,11 +81,7 @@ function shouldOfferAskGloom({
     && state.candidates.length === 0;
 }
 
-/**
- * Whether the query should be answered by the AI without being asked for it.
- * Anything the prefix parser recognizes is the user speaking the command
- * language, and very short input is a prefix mid-typing rather than a question.
- */
+/** Whether the query should be answered by the AI without being asked for it. */
 export function shouldAutoAskAssist({
   query,
   hasShortcutIntent,
@@ -101,11 +93,7 @@ export function shouldAutoAskAssist({
   return query.trim().length >= ASSIST_AUTO_MIN_QUERY_LENGTH;
 }
 
-/**
- * Whether a signed-out user is offered the sign-up row. Multi-word input reads
- * as natural language rather than a prefix, and a query with no local matches
- * is a dead end either way.
- */
+/** Whether a signed-out user is offered the sign-up row. */
 export function shouldShowAssistRow({
   query,
   resultCount,
@@ -152,10 +140,8 @@ function assistRow(options: {
 }
 
 /**
- * Label for a resolved command, read like every other row: the argument leads
- * and the description follows, while the prefix moves to the badge column.
- * "DES NVDA" titled "Open security details for NVDA" reads
- * "NVDA · Open security details".
+ * Label for a resolved command, read like every other row: the argument leads and the description
+ * follows, while the prefix moves to the badge column.
  */
 export function formatAssistCandidateLabel(candidate: Pick<AssistCommandCandidate, "input" | "prefix" | "title">): string {
   const input = candidate.input.trim();
@@ -195,21 +181,6 @@ export function buildAssistResultItems({
   const trimmed = query.trim();
   if (!trimmed) return [];
 
-  if (!enabled) {
-    // An offer, not an answer: it never takes the Enter that belongs to the
-    // local match the user is looking at.
-    return [assistRow({
-      id: "assist:sign-up",
-      label: t("Ask AI — sign up to enable"),
-      kind: "action",
-      action: onSignUp,
-      defaultSelectable: false,
-    })];
-  }
-
-  // A response only describes the query it was asked about.
-  const active = state.status !== "idle" && state.query === trimmed ? state : null;
-
   const askGloomRow = (defaultSelectable: boolean): ResultItem | null => (
     onAskGloom && shouldOfferAskGloom({ query: trimmed, state })
       ? assistRow({
@@ -223,6 +194,26 @@ export function buildAssistResultItems({
       })
       : null
   );
+
+  if (!enabled) {
+    // An offer, not an answer: it never takes the Enter that belongs to the
+    // local match the user is looking at.
+    const signUp = assistRow({
+      id: "assist:sign-up",
+      label: t("Ask AI — sign up to enable"),
+      kind: "action",
+      action: onSignUp,
+      defaultSelectable: false,
+    });
+    // A question still opens Ask Gloom, whose wall says what answers it
+    // meanwhile: the functions the catalog finds for it, and the AI that runs
+    // on the reader's own provider key.
+    const askGloom = askGloomRow(false);
+    return askGloom ? [signUp, askGloom] : [signUp];
+  }
+
+  // A response only describes the query it was asked about.
+  const active = state.status !== "idle" && state.query === trimmed ? state : null;
 
   if (!active) {
     const askGloom = askGloomRow(false);

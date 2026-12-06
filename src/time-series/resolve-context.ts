@@ -1,7 +1,8 @@
 import type { HistoryRetention } from "../sources/history-retention";
 import type { PriceHistoryResult } from "../types/price-history";
+import { FormingPeriodCache } from "./forming-period-cache";
 import { LiveBarAccumulator } from "./live-bars";
-import type { ChartResolutionSupport, ManualChartResolution } from "./resolution";
+import type { ChartBarSize, ChartResolutionSupport, ManualChartResolution } from "./resolution";
 import type { DataProvider, MarketDataRequestContext } from "../types/data-provider";
 import type { CorporateActionsData, EarningsAction, Quote, QuoteMetadata, TickerFinancials } from "../types/financials";
 import type { EarningsHistoryPayload } from "../api-client/earnings";
@@ -24,9 +25,11 @@ export interface ChartResolveSources {
   /** Latest streamed quote per security identity, layered over snapshot data. */
   quoteOverrides?: ReadonlyMap<string, Quote>;
   /**
-   * Start of the current uninterrupted quote observation. Bars formed from
-   * quotes inside it are continuous with the loaded history.
+   * Settles, never rejecting, once `quoteOverrides` holds what it will: a report reads one quote per
+   * current listing beside the histories, and a listing named with its venue (AAPL:NASDAQ) starts its history without waiting for it.
    */
+  quoteOverridesReady?: Promise<unknown>;
+  /** Start of the current uninterrupted quote observation. */
   liveSince?: number;
   /** Capture the resolved inputs, including the calculation buffer, for an export. */
   onSecurityData?: (series: ChartSeriesSpec, data: TickerFinancials, includesHistory: boolean) => void;
@@ -36,9 +39,8 @@ export interface ChartResolveSources {
    */
   capabilityRefreshMs?: (source: Extract<ChartSeriesSpec["source"], { kind: "capability" }>) => number | undefined;
   /**
-   * What a futures price counts, from its contract terms ("USD / gallon"), so
-   * the chart states it and a formula can tell gallons from barrels. Null where
-   * the terms do not say. Without it a future's price is in its currency alone.
+   * What a futures price counts, from its contract terms ("USD / gallon"), so the chart states it and a
+   * formula can tell gallons from barrels.
    */
   loadFuturesPriceUnit?: (symbol: string) => Promise<string | null>;
   /** A currency's daily USD closes, for a chart converted into one currency (`viewport.currency`). */
@@ -54,10 +56,12 @@ export interface ChartResolveSources {
     source: Extract<ChartSeriesSpec["source"], { kind: "capability" }>,
     viewport: ChartSpec["viewport"],
     spec: ChartSeriesSpec,
+    barSize?: ChartBarSize,
   ) => Promise<ResolvedSeries>;
 }
 
 export interface ChartResolveOptions {
+  refreshHistory?: boolean;
   /** Runtime zoom window used only to choose an adaptive Auto resolution. */
   autoViewport?: { start: Date; end: Date } | null;
   /** Runtime interaction window used to load history around the visible chart. */
@@ -66,10 +70,7 @@ export interface ChartResolveOptions {
   targetPointCount?: number;
   /** Resolution currently on screen, kept through small Auto zooms. */
   currentResolution?: ManualChartResolution | null;
-  /**
-   * Price-only charts paint before slow broker support answers and stand in a
-   * placeholder list meanwhile. One-shot loaders wait for the real list.
-   */
+  /** Price-only charts paint before slow broker support answers and stand in a placeholder list meanwhile. */
   awaitResolutionSupport?: boolean;
   /** Fired once the real support list lands after a placeholder was used. */
   onResolutionSupportSettled?: () => void;
@@ -103,15 +104,14 @@ export class ChartResolveCache {
   readonly capabilitySeriesByRequest = new Map<string, Promise<ResolvedSeries>>();
   /** Forming bars per accumulated history, kept across live re-resolves. */
   readonly liveBars = new Map<string, LiveBarAccumulator>();
+  /** Daily bars for the current forming week/month, cached per day across live resolves. */
+  readonly formingPeriodDaily = new FormingPeriodCache();
   /** The loaded history each accumulated history last merged, so an unchanged load is not merged again. */
   readonly accumulatedFrom = new Map<string, LoadedPriceHistory>();
   /** Histories plotted by the latest resolve that follow the present. */
   liveTails: ReadonlyMap<string, LiveTailRequest> = new Map();
   tailReconcile: Promise<boolean> | null = null;
-  /**
-   * Bumped whenever source data enters the cache. A resolve that ran without a
-   * bump changed at most what the quotes change: the newest points.
-   */
+  /** Bumped whenever source data enters the cache. */
   revision = 0;
 
   /** Broker history endpoints are paced per account, so their recent windows are requested less often. */
@@ -168,9 +168,8 @@ export function instrumentKey(spec: Extract<ChartSeriesSpec["source"], { kind: "
 }
 
 /**
- * A listing as a series' label and messages name it: the venue's own code
- * (`9992:HKEX`, `AAPL:NASDAQ`), as the CLI takes it, never the key it is
- * saved under (`9992:XHKG`).
+ * A listing as a series' label and messages name it: the venue's own code (`9992:HKEX`,
+ * `AAPL:NASDAQ`), as the CLI takes it, never the key it is saved under (`9992:XHKG`).
  */
 export function instrumentLabel(spec: Extract<ChartSeriesSpec["source"], { kind: "security" }>): string {
   return canonicalTickerKey(spec.instrument.symbol, spec.instrument.exchange);

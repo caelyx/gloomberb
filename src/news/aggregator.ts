@@ -1,4 +1,5 @@
 import type { CompanyFrom } from "../types/company-from";
+import { createListenerSet } from "../utils/listeners";
 import { logFailure } from "../utils/log-failure";
 import type { NewsCapability } from "../capabilities";
 import { recoversDataRequests, type ConnectionHealthRegistry } from "../core/connection-health";
@@ -18,6 +19,9 @@ import {
   normalizeNewsQuery,
 } from "./news-model";
 import { storyIdMatches } from "./story-id";
+import { deleteSavedCopy, readSavedCopy, writeSavedCopy } from "../data/pane-saved-copies";
+import { isPermanentClientError } from "../api-client/errors";
+import { errorMessage } from "../utils/errors";
 
 export { buildNewsQueryKey } from "./news-model";
 
@@ -30,13 +34,9 @@ export interface NewsServiceOptions {
   connectionHealth?: ConnectionHealthRegistry;
   /** Defaults to the app's visibility; injectable for tests. */
   visibility?: { isVisible(): boolean; subscribe(listener: () => void): () => void };
-  /**
-   * The session the sources read news with. Its key changes when what the
-   * service answers changes: a session restored at launch, a sign-in or
-   * sign-out, an upgrade. Every open query is then read again and its stories
-   * replaced, so a feed read without the session is not left on screen.
-   */
+  /** The session the sources read news with. */
   session?: NewsSessionSignal;
+  savedCopyScope?: () => string | null;
 }
 
 export interface NewsSessionSignal {
@@ -48,10 +48,8 @@ export type NewsQueryListener = (state: NewsQueryState) => void;
 
 const DEFAULT_POLL_INTERVAL_MS = 2 * 60 * 1000;
 /**
- * The slowest a visible app refreshes open news panes, whatever research
- * cadence is configured: headlines are the one research feed that moves by
- * the minute. A hidden app falls back to the configured cadence, which still
- * feeds breaking-news notifications.
+ * The slowest a visible app refreshes open news panes, whatever research cadence is configured:
+ * headlines are the one research feed that moves by the minute.
  */
 const VISIBLE_POLL_INTERVAL_MS = 2 * 60 * 1000;
 const MIN_POLL_INTERVAL_MS = 15 * 1000;
@@ -66,6 +64,7 @@ interface SourceFetchResult {
   nextCursor: string | null;
   access: NewsAccess | null;
   companyFrom?: CompanyFrom | null;
+  denied?: boolean;
 }
 
 interface NewsQueryEntry {
@@ -89,6 +88,8 @@ function combineNewsAccess(values: ReadonlyArray<NewsAccess | null | undefined>)
   return null;
 }
 
+const HIDDEN_QUERY_STATE = createIdleNewsQueryState();
+
 function newsCapabilityPriority(source: NewsCapability): number {
   return source.priority ?? 1000;
 }
@@ -97,9 +98,11 @@ function newsCapabilitySourceId(source: NewsCapability): string {
   return source.sourceId ?? source.id;
 }
 
+const PUBLIC_NEWS_SOURCES = new Set(["gloomberb-cloud", "asset-data-router", "desktop-backend"]);
+
 export class NewsService {
   private readonly sources = new Map<string, NewsCapability>();
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = createListenerSet();
   private readonly queries = new Map<string, NewsQueryEntry>();
   private articles: NewsArticle[] = [];
   private version = 0;
@@ -116,10 +119,12 @@ export class NewsService {
   private unsubscribeRecovery: (() => void) | null = null;
   private readonly session?: NewsSessionSignal;
   private sessionKey: string | null = null;
+  private displayScope: string | null = null;
   /** Bumped when the session changes; a read from an older generation is dropped. */
   private sessionGeneration = 0;
   private sessionRefetchQueued = false;
   private unsubscribeSession: (() => void) | null = null;
+  private readonly savedCopyScope?: NewsServiceOptions["savedCopyScope"];
 
   constructor(options: NewsServiceOptions = {}) {
     const pollInterval = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -130,6 +135,16 @@ export class NewsService {
     this.connectionHealth = options.connectionHealth;
     this.visibility = options.visibility ?? { isVisible: isAppVisible, subscribe: subscribeAppVisibility };
     this.session = options.session;
+    this.savedCopyScope = options.savedCopyScope;
+  }
+
+  private savedKey(query: NewsQuery) {
+    const access = this.savedCopyScope?.();
+    if (!access || query.cursor || normalizeNewsFeed(query) !== "ticker") return null;
+    const sources = this.enabledSources(query).map(newsCapabilitySourceId);
+    return sources.length && PUBLIC_NEWS_SOURCES.has(sources[0]!)
+      ? { key: ["news-headlines", access, sources, buildNewsQueryKey(query)] }
+      : null;
   }
 
   register(source: NewsCapability): () => void {
@@ -163,6 +178,7 @@ export class NewsService {
     });
     if (this.session) {
       this.sessionKey = this.session.key();
+      this.displayScope = this.savedCopyScope?.() ?? null;
       this.unsubscribeSession = this.session.subscribe(() => this.handleSessionChange());
     }
     // A list that failed while the data service (or the desktop bridge) gave no answer is read again once it answers, not at the next poll.
@@ -188,19 +204,28 @@ export class NewsService {
   }
 
   /**
-   * A new session answers with other news: the live wire once a Pro session
-   * is in place, the held-back one after signing out. Reads still out under
-   * the old session are dropped, open queries are read again and replace
-   * their stories rather than merge into them, and closed ones are forgotten.
-   * A token and its user arrive as separate changes, so the reads wait for
-   * the end of the tick and go out once.
+   * A new session answers with other news: the live wire once a Pro session is in place, the held-back
+   * one after signing out.
    */
   private handleSessionChange(): void {
     if (!this.session) return;
     const key = this.session.key();
-    if (key === this.sessionKey) return;
+    const scope = this.savedCopyScope?.() ?? null;
+    if (key === this.sessionKey && scope === this.displayScope) return;
+    const scopeChanged = scope !== this.displayScope;
     this.sessionKey = key;
+    this.displayScope = scope;
     this.sessionGeneration++;
+    let droppedArticles = false;
+    for (const entry of this.queries.values()) {
+      if (!scopeChanged && entry.state.savedAt == null) continue;
+      entry.state = createIdleNewsQueryState();
+      droppedArticles = true;
+    }
+    if (droppedArticles) {
+      this.rebuildArticlePool();
+      this.notify();
+    }
     if (this.sessionRefetchQueued) return;
     this.sessionRefetchQueued = true;
     queueMicrotask(() => {
@@ -249,8 +274,7 @@ export class NewsService {
   }
 
   subscribe(listener: () => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    return this.listeners.subscribe(listener);
   }
 
   watchQuery(query: NewsQuery, listener: NewsQueryListener): () => void {
@@ -289,12 +313,11 @@ export class NewsService {
 
   private notify(): void {
     this.version++;
-    for (const listener of this.listeners) {
-      listener();
-    }
+    this.listeners.notify();
   }
 
   getQueryState(query: NewsQuery): NewsQueryState {
+    if (this.polling && this.session && this.savedCopyScope && this.savedCopyScope() !== this.displayScope) return HIDDEN_QUERY_STATE;
     const normalized = normalizeNewsQuery(query);
     return this.getOrCreateQueryEntry(normalized).state;
   }
@@ -310,6 +333,7 @@ export class NewsService {
 
   /** `loadMore` for a caller that waits until the page or its failure is in state. */
   async loadMoreAndWait(query: NewsQuery): Promise<void> {
+    if (this.polling) this.handleSessionChange();
     const normalized = normalizeNewsQuery(query);
     const entry = this.queries.get(buildNewsQueryKey(normalized));
     if (!entry || entry.loadMoreInFlight || !entry.state.nextCursor || entry.state.loadingMore) return;
@@ -328,6 +352,7 @@ export class NewsService {
           ...normalized,
           cursor: entry.state.nextCursor ?? undefined,
         });
+        if (this.polling) this.handleSessionChange();
         // An older page from another session must not join the list the new session read.
         if (generation !== this.sessionGeneration || entry.generation !== generation) {
           entry.state = { ...entry.state, loadingMore: false };
@@ -425,12 +450,14 @@ export class NewsService {
     query: NewsQuery,
     showLoading: boolean,
   ): Promise<NewsQueryState> {
+    if (this.polling) this.handleSessionChange();
     const entry = this.getOrCreateQueryEntry(query);
     const generation = this.sessionGeneration;
     // A read that went out under an older session answers for that session: a new one goes out beside it.
     if (entry.inFlight && entry.inFlightGeneration === generation) return entry.inFlight;
 
     const current = entry.state;
+    const savedKey = this.savedKey(query);
     if (showLoading) {
       entry.state = {
         ...current,
@@ -440,10 +467,14 @@ export class NewsService {
       this.notify();
     }
 
+    let denied = false;
     const promise = (async () => {
       try {
         const result = await this.fetchFromSources(query);
+        if (this.polling) this.handleSessionChange();
         if (generation !== this.sessionGeneration) return this.currentRead(entry);
+        denied = result.denied === true;
+        if (savedKey && result.denied) deleteSavedCopy(savedKey);
         if (result.sourceIds.length === 0 && result.failedSourceIds.length > 0) {
           throw new Error("News sources unavailable.");
         }
@@ -452,7 +483,7 @@ export class NewsService {
         // Stories read under another session are another feed (held back, or live): the new read replaces them.
         const sameSession = entry.generation === generation;
         // The stories a coin's fallback found are not the pair's own: once stories are filed under it, they replace them.
-        const existing = !sameSession || (incoming.length > 0 && entry.state.articles.length > 0
+        const existing = denied || !sameSession || current.savedAt != null || (incoming.length > 0 && entry.state.articles.length > 0
           && (incoming[0]!.searchedFor ?? null) !== (entry.state.articles[0]!.searchedFor ?? null))
           ? []
           : entry.state.articles;
@@ -483,15 +514,19 @@ export class NewsService {
         entry.state = state;
         entry.generation = generation;
         entry.lastAccessedAt = this.now();
+        if (savedKey && !result.denied && incoming.length > 0 && result.sourceIds.every((id) => PUBLIC_NEWS_SOURCES.has(id))) {
+          writeSavedCopy(savedKey, { ...state, articles: incoming, nextCursor: null, error: null, loadingMore: false }, state.updatedAt ?? undefined);
+        }
         this.rebuildArticlePool();
         this.notify();
         return state;
       } catch (error) {
         if (generation !== this.sessionGeneration) return this.currentRead(entry);
         const state: NewsQueryState = {
-          ...current,
+          ...(denied ? createIdleNewsQueryState() : current),
+          ...(!denied && current.articles.length > 0 && current.updatedAt != null ? { savedAt: current.savedAt ?? current.updatedAt } : {}),
           phase: "error",
-          error: error instanceof Error ? error.message : String(error),
+          error: errorMessage(error),
         };
         entry.state = state;
         entry.lastAccessedAt = this.now();
@@ -522,9 +557,11 @@ export class NewsService {
       existing.lastAccessedAt = now;
       return existing;
     }
+    const savedKey = this.savedKey(query);
+    const copy = savedKey ? readSavedCopy<NewsQueryState>(savedKey) : null;
     const entry: NewsQueryEntry = {
       query,
-      state: createIdleNewsQueryState(),
+      state: copy ? { ...copy.value, savedAt: copy.fetchedAt } : createIdleNewsQueryState(),
       inFlight: null,
       inFlightGeneration: this.sessionGeneration,
       loadMoreInFlight: null,
@@ -604,6 +641,7 @@ export class NewsService {
   private async fetchTickerNews(query: NewsQuery, sources: NewsCapability[]): Promise<SourceFetchResult> {
     let firstEmpty: SourceFetchResult | null = null;
     const failedSourceIds: string[] = [];
+    let denied = false;
     for (const source of sources) {
       try {
         const page = await this.readSourcePage(source, query);
@@ -615,14 +653,16 @@ export class NewsService {
           nextCursor: page.nextCursor,
           access: page.access ?? null,
           companyFrom: page.companyFrom ?? null,
+          denied,
         };
         if (page.articles.length > 0) return result;
         firstEmpty ??= result;
-      } catch {
+      } catch (error) {
+        denied ||= PUBLIC_NEWS_SOURCES.has(newsCapabilitySourceId(source)) && isPermanentClientError(error);
         failedSourceIds.push(newsCapabilitySourceId(source));
       }
     }
-    return firstEmpty ?? { articles: [], sourceIds: [], failedSourceIds, errors: [], nextCursor: null, access: null };
+    return firstEmpty ? { ...firstEmpty, denied } : { articles: [], sourceIds: [], failedSourceIds, errors: [], nextCursor: null, access: null, denied };
   }
 
   private async fetchMergedNews(query: NewsQuery, sources: NewsCapability[]): Promise<SourceFetchResult> {

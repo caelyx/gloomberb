@@ -1,7 +1,8 @@
 /** @jsxImportSource react */
+import { matchesNavigationKey, useKeybindings } from "../../../app/keybindings";
+import { toKeyEventLike } from "../input-host";
 import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type RefObject } from "react";
-import { Box, Input, Text, Textarea, editableTextContextMenuItems, useRendererHost, useUiCapabilities } from "../../../ui";
-import { TextAttributes, type InputRenderable } from "../../../ui";
+import { Box, Input, Text, Textarea, editableTextContextMenuItems, useRendererHost, useUiCapabilities, TextAttributes, type InputRenderable } from "../../../ui";
 import { useShortcut } from "../../../react/input";
 import { blendHex, type ThemeColors } from "../../../theme/colors";
 import { contrastRatio } from "../../../theme/color-utils";
@@ -41,6 +42,7 @@ export function WebButton({
   disabled = false,
   pending = false,
   active = false,
+  selected,
   shortcut,
   width,
   height,
@@ -60,6 +62,7 @@ export function WebButton({
       aria-keyshortcuts={ariaKeyShortcut(shortcut)}
       title={title}
       aria-expanded={expanded}
+      aria-pressed={selected}
       aria-busy={pending || undefined}
       disabled={disabled}
       onMouseDown={(event) => {
@@ -90,6 +93,8 @@ export function WebButton({
         width: width === undefined ? undefined : width * WEB_CELL_WIDTH,
         height: typeof height === "string" ? height : (height ?? 1) * WEB_CELL_HEIGHT,
         minWidth: 0,
+        // Never wider than the row it sits in: a label longer than the row ends in an ellipsis there.
+        maxWidth: "100%",
         boxSizing: "border-box",
         // A clear button leaves its fill to styles.css, so the pointer can give it the hover fill.
         backgroundColor: palette.bg === "transparent" ? undefined : palette.bg,
@@ -102,7 +107,7 @@ export function WebButton({
         cursor: disabled ? "default" : "pointer",
       } as CSSProperties}
     >
-      {children ?? displayLabel ?? label}
+      {children ?? <span style={BUTTON_LABEL_STYLE}>{displayLabel ?? label}</span>}
       {shortcut && (
         <WebKeycap
           keyName={shortcut}
@@ -112,6 +117,9 @@ export function WebButton({
     </button>
   );
 }
+
+/** A button's own label, cut by CSS where the button ends; its key keeps its room. */
+const BUTTON_LABEL_STYLE: CSSProperties = { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" };
 
 function checkboxAccentColor(colors: ThemeColors): string {
   const base = colors.borderFocused;
@@ -388,6 +396,9 @@ export function WebTextField({
   );
 }
 
+/** A bare field's control: at the foot of the field, where the last line of a long question ends. */
+const BARE_ACCESSORY_STYLE: CSSProperties = { flex: "none", alignItems: "flex-end", padding: "var(--gloom-space-sm)" };
+
 export function WebMessageComposer({
   inputRef,
   initialValue = "",
@@ -402,6 +413,7 @@ export function WebMessageComposer({
   keyBindings,
   wrapText = false,
   accessory,
+  bare = false,
 }: MessageComposerProps) {
   const colors = useThemeColors();
   const borderColor = focused
@@ -421,11 +433,11 @@ export function WebMessageComposer({
       flexDirection="row"
       width={width}
       height={height}
-      backgroundColor={panelFill(colors)}
+      backgroundColor={bare ? undefined : panelFill(colors)}
       onMouseDown={requestFocus}
       data-gloom-role="desktop-message-composer"
       style={{
-        borderTop: `1px solid ${borderColor}`,
+        borderTop: bare ? undefined : `1px solid ${borderColor}`,
         overflow: "hidden",
       }}
     >
@@ -460,7 +472,7 @@ export function WebMessageComposer({
         <Box
           flexDirection="row"
           data-gloom-role="desktop-message-composer-accessory"
-          style={{ flex: "none", alignItems: "flex-start", padding: "4px 6px 0 0" }}
+          style={bare ? BARE_ACCESSORY_STYLE : { flex: "none", alignItems: "flex-start", padding: "4px 6px 0 0" }}
         >
           {accessory}
         </Box>
@@ -479,6 +491,7 @@ export function WebSegmentedControl({
   wrap = false,
   size = "default",
 }: SegmentedControlProps) {
+  const navigation = useKeybindings();
   const colors = useThemeColors();
   const enabled = options.filter((option) => !option.disabled);
   const large = size === "large";
@@ -536,10 +549,13 @@ export function WebSegmentedControl({
             tabIndex={option.disabled ? -1 : 0}
             onKeyDown={(event: KeyboardEvent<HTMLDivElement>) => {
               if (option.disabled) return;
-              if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              const key = toKeyEventLike(event.nativeEvent);
+              const left = matchesNavigationKey(navigation, "left", key, { defaultMatches: event.key === "ArrowLeft" });
+              const right = matchesNavigationKey(navigation, "right", key, { defaultMatches: event.key === "ArrowRight" });
+              if (left || right) {
                 event.preventDefault();
                 event.stopPropagation();
-                selectAdjacent(event.key === "ArrowLeft" ? -1 : 1);
+                selectAdjacent(left ? -1 : 1);
               } else if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
                 event.stopPropagation();

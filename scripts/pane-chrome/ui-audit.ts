@@ -2,15 +2,18 @@ import { appendFile, mkdir, readdir, rm } from "fs/promises";
 import { existsSync } from "fs";
 import { join, resolve } from "path";
 import { takeOption } from "../tui-benchmark-harness";
-import { cacheDir, click, evaluate, launchBrowser, sleep, waitFor, type Browser, type Cdp } from "./browser";
+import { needsAuditRegistry, SHELL_VIEW_IDS, type ShellViewId } from "./audit-scope";
+import { cacheDir, click, evaluate, frames, launchBrowser, mouse, sleep, waitFor, type Browser, type Cdp } from "./browser";
+import { observeCapture, settleCapture } from "./capture-ready";
 import { checkoutPlugin, pluginLock } from "./plugin-lock";
 import { pathName, visitAlternatives } from "./tab-visits";
 import { isTransientPane } from "../../src/layout/pane-manager/transient";
 import { UI_AUDIT_MEASURE, type AuditMeasure } from "./ui-audit-measure";
+import { REACH_MEASURE, type ReachMeasure } from "./reach-measure";
 import { writeAuditReport } from "./ui-audit-report";
 import {
   createReplay, discover, fallbackInstance, key, loadLayout, readCatalog, routeDirectReads,
-  runCommand, serveWebApp, settle, shot, type CatalogEntry, type SeedOptions,
+  runCommand, serveWebApp, settle, shardOf, shot, type CatalogEntry, type SeedOptions,
 } from "./web-app";
 
 /**
@@ -34,7 +37,7 @@ import {
  *   bun run audit:ui [--only TOP,CHG] [--widths 640,1280] [--themes white,paper]
  *                    [--registry] [--build] [--no-shots] [--resume] [--list]
  *                    [--out <dir>] [--web <dir>] [--replay <dir>] [--root <checkout>]
- *                    [--offline] [--shard 0/4] [--no-report] [--no-variants]
+ *                    [--offline] [--shard 0/4] [--no-report] [--no-variants] [--reach-height 440]
  *
  * `--offline` reads only what the replay kept (web-app.ts); `--shard i/n`
  * takes the functions whose token hashes to `i` of `n` (the shell views go
@@ -61,15 +64,26 @@ const root = resolve(takeOption(args, "--root") ?? join(import.meta.dir, "../.."
 const only = takeOption(args, "--only")?.split(",");
 const widths = (takeOption(args, "--widths") ?? "640,1280").split(",").map(Number);
 const height = Number(takeOption(args, "--height") ?? 800);
+/**
+ * With a height, each pane view is measured once more with the window cut to
+ * it, for content cut off with nothing to scroll it into view (reach-measure.ts).
+ */
+const reachHeight = Number(takeOption(args, "--reach-height") ?? 0) || null;
 const themes = (takeOption(args, "--themes") ?? "white,paper").split(",");
 const out = resolve(takeOption(args, "--out") ?? cacheDir("ui-audit"));
 const web = resolve(takeOption(args, "--web") ?? cacheDir("ui-audit-web"));
 const replayDir = resolve(takeOption(args, "--replay") ?? cacheDir("ui-audit-replay"));
-const replay = createReplay(replayDir, { offline: args.includes("--offline") });
+const benchmarkCapture = args.includes("--benchmark-capture");
+const offline = args.includes("--offline");
+const replay = createReplay(replayDir, { offline, stableMarketBatches: benchmarkCapture });
 const shard = parseShard(takeOption(args, "--shard"));
+const rawConcurrency = Number.parseInt(takeOption(args, "--concurrency") ?? "1", 10);
+const requestedConcurrency = Math.max(1, Math.min(4, Number.isFinite(rawConcurrency) && rawConcurrency > 0 ? rawConcurrency : 1));
 const report = !args.includes("--no-report");
 const shots = !args.includes("--no-shots");
 const variants = shots && !args.includes("--no-variants");
+// Concurrent browsers only share the read-only offline replay and never race on variant pictures.
+const concurrency = offline && !variants ? requestedConcurrency : 1;
 const resume = args.includes("--resume");
 const withRegistry = args.includes("--registry");
 /** Families whose look under the pointer is pictured too. */
@@ -99,6 +113,7 @@ interface AuditView {
   token: string;
   paneId?: string;
   plugin?: string;
+  pluginTab?: true;
   instance?: Record<string, unknown>;
   /** Root, detail (Enter on the root), a tab of the root by its label, or a tab not measured (`unmeasured`, `skipped`) with why. */
   view: string;
@@ -111,6 +126,8 @@ interface AuditResult extends AuditView {
   height: number;
   theme: string;
   measure: AuditMeasure;
+  /** The view with the window `--reach-height` tall: what it draws out of reach. */
+  reach?: ReachMeasure & { height: number };
 }
 
 /** `i/n`, or every function. */
@@ -119,11 +136,6 @@ function parseShard(value: string | undefined): { index: number; count: number }
   const [index, count] = value.split("/").map(Number) as [number, number];
   if (!(count >= 1) || !(index >= 0 && index < count)) throw new Error(`--shard takes i/n with 0 <= i < n, not ${value}`);
   return { index, count };
-}
-
-/** The shard a function belongs to: by its token, so adding a function moves no other. */
-export function shardOf(token: string, count: number): number {
-  return Number.parseInt(new Bun.CryptoHasher("sha1").update(token).digest("hex").slice(0, 8), 16) % count;
 }
 
 const slug = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32) || "tab";
@@ -153,7 +165,10 @@ async function registryPluginDirs(builtIn: Set<string>): Promise<string[]> {
 
 /** The web app with component names kept, and the registry's plugins when asked. */
 async function buildWeb(pluginDirs: string[]): Promise<void> {
-  const build = Bun.spawnSync(["bun", "scripts/build-web.ts", "--out", web, "--keep-names", ...pluginDirs.flatMap((dir) => ["--plugin", dir])], { cwd: root, stdout: "inherit", stderr: "inherit" });
+  const build = Bun.spawnSync([
+    "bun", "scripts/build-web.ts", "--out", web, "--keep-names", ...(reachHeight ? ["--audit"] : []),
+    ...pluginDirs.flatMap((dir) => ["--plugin", dir]),
+  ], { cwd: root, stdout: "inherit", stderr: "inherit" });
   if (build.exitCode !== 0) throw new Error("The audit's web build failed");
 }
 
@@ -241,28 +256,63 @@ async function openPaneMenu(cdp: Cdp): Promise<void> {
  * (renderers/browser/config-host.ts), and the title bar's right-click menu,
  * which is the desktop's native menu and draws nothing in the page.
  */
-const SHELL_VIEWS: Array<{ id: string; layout: object; focused?: string; seed?: SeedOptions; surface?: string; open(cdp: Cdp): Promise<void> }> = [
-  { id: "shell", layout: EMPTY_LAYOUT, async open() {} },
-  { id: "command-bar", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: COMMAND_BAR, async open(cdp) { await key(cdp, "p", "KeyP", 80, 2); } },
-  { id: "command-bar-search", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: COMMAND_BAR, async open(cdp) { await runCommand(cdp, "apple", { submit: false }); } },
+const SHELL_VIEWS: Record<ShellViewId, { layout: object; focused?: string; seed?: SeedOptions; surface?: string; open(cdp: Cdp): Promise<void> }> = {
+  shell: { layout: EMPTY_LAYOUT, async open() {} },
+  "command-bar": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: COMMAND_BAR, async open(cdp) { await key(cdp, "p", "KeyP", 80, 2); } },
+  "command-bar-search": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: COMMAND_BAR, async open(cdp) { await runCommand(cdp, "apple", { submit: false, offline }); } },
   // "TH" and a space is the theme list; Enter would pick the highlighted theme and close it.
-  { id: "theme-picker", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: '[aria-label="Theme picker"]', async open(cdp) { await runCommand(cdp, "TH ", { submit: false }); } },
-  { id: "feedback-dialog", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-dialog", async open(cdp) { await runCommand(cdp, "FB"); } },
-  { id: "pane-settings-dialog", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-dialog [data-gloom-role=pane-setting-row]", async open(cdp) { await runCommand(cdp, "PS"); } },
+  "theme-picker": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: '[aria-label="Theme picker"]', async open(cdp) { await runCommand(cdp, "TH ", { submit: false, offline }); } },
+  "feedback-dialog": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-dialog", async open(cdp) { await runCommand(cdp, "FB", { offline }); } },
+  "pane-settings-dialog": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-dialog [data-gloom-role=pane-setting-row]", async open(cdp) { await runCommand(cdp, "PS", { offline }); } },
   // A form dialog the command bar opens: the default config's manual portfolio is enough for it.
-  { id: "position-form", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-dialog [data-gloom-role=desktop-text-field]", async open(cdp) { await runCommand(cdp, "Set Portfolio Position"); } },
+  "position-form": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-dialog [data-gloom-role=desktop-text-field]", async open(cdp) { await runCommand(cdp, "Set Portfolio Position", { offline }); } },
   // The pane's actions button (its "more" icon) opens the pane menu.
-  { id: "pane-menu", layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-menu, [role=menu]", open: openPaneMenu },
+  "pane-menu": { layout: dock(SAMPLE_PANE), focused: SAMPLE_PANE.instanceId, surface: ".gloom-menu, [role=menu]", open: openPaneMenu },
   // Listings that share a symbol across venues, and quotes from markets on different clocks.
-  { id: "foreign-listing", layout: FOREIGN_LISTING_LAYOUT, focused: "portfolio-list:audit", seed: FOREIGN_LISTING_SEED, async open() {} },
-  { id: "session-cards", layout: dock(SESSION_CARDS_PANE), focused: SESSION_CARDS_PANE.instanceId, seed: FOREIGN_LISTING_SEED, surface: "[data-gloom-role=quote-monitor-card]", async open() {} },
+  "foreign-listing": { layout: FOREIGN_LISTING_LAYOUT, focused: "portfolio-list:audit", seed: FOREIGN_LISTING_SEED, async open() {} },
+  "session-cards": { layout: dock(SESSION_CARDS_PANE), focused: SESSION_CARDS_PANE.instanceId, seed: FOREIGN_LISTING_SEED, surface: "[data-gloom-role=quote-monitor-card]", async open() {} },
   // Its menu holds Export CSV.
-  { id: "session-cards-menu", layout: dock(SESSION_CARDS_PANE), focused: SESSION_CARDS_PANE.instanceId, seed: FOREIGN_LISTING_SEED, surface: ".gloom-menu, [role=menu]", open: openPaneMenu },
-  { id: "index-history", layout: dock(INDEX_HISTORY_PANE), focused: INDEX_HISTORY_PANE.instanceId, async open() {} },
-];
+  "session-cards-menu": { layout: dock(SESSION_CARDS_PANE), focused: SESSION_CARDS_PANE.instanceId, seed: FOREIGN_LISTING_SEED, surface: ".gloom-menu, [role=menu]", open: openPaneMenu },
+  "index-history": { layout: dock(INDEX_HISTORY_PANE), focused: INDEX_HISTORY_PANE.instanceId, async open() {} },
+};
 
-async function writeLine(file: string, value: unknown): Promise<void> {
-  await appendFile(file, `${JSON.stringify(value)}\n`);
+/** Offline replays answer locally in <1ms, so DOM quiescence needs a much shorter quiet window than live network fetches. */
+async function settlePicture(cdp: Cdp, scope: string, quietMs: number, loadingText?: string): Promise<void> {
+  const active = await settleCapture(cdp, scope, quietMs, loadingText);
+  if (active && !active.mounted) throw new Error(`Capture scope did not mount: ${scope}`);
+  if (active) console.warn(`Capture still active after settling ${scope}: ${JSON.stringify(active)}`);
+}
+
+/** Redraw the settled surface on a fresh canvas; partial expiry fits can leave labels from an earlier frame. */
+async function reopenSurface(cdp: Cdp, scope: string): Promise<boolean> {
+  const surface = `${scope} [data-gloom-surface-renderer="webgl"]`;
+  if (!await evaluate(cdp, `!!document.querySelector(${JSON.stringify(surface)})`)) return false;
+  for (const label of ["Table", "3D surface"]) {
+    const at = await evaluate<{ x: number; y: number } | null>(cdp, `(() => {
+      const tab = [...document.querySelectorAll(${JSON.stringify(`${scope} [role=tab]`)})].find((item) => item.textContent.trim() === ${JSON.stringify(label)});
+      const box = tab?.getBoundingClientRect();
+      return box?.width && box.height ? { x: box.x + box.width / 2, y: box.y + box.height / 2 } : null;
+    })()`);
+    if (!at) throw new Error(`Could not find the surface's ${label} tab`);
+    await click(cdp, at);
+    if (!await waitFor(cdp, `!!document.querySelector(${JSON.stringify(surface)}) === ${label !== "Table"}`, 3_000)) {
+      throw new Error(`Could not switch the surface to ${label}`);
+    }
+  }
+  await mouse(cdp, "mouseMoved", 0, 0, false);
+  return true;
+}
+
+const captureOffline = offline && benchmarkCapture;
+const settlePane = (cdp: Cdp, scope: string) => offline ? settle(cdp, scope, 200, 3_500) : settle(cdp, scope, 800, 9_000);
+const settleAction = (cdp: Cdp, scope: string) => offline ? settle(cdp, scope, 180, 3_000) : settle(cdp, scope, 700, 6_000);
+const settleShellOpen = (cdp: Cdp) => captureOffline ? settlePicture(cdp, "body", 350) : offline ? settle(cdp, "body", 180, 3_000) : settle(cdp, "body", 600, 4_000);
+
+let writeChain: Promise<void> = Promise.resolve();
+function writeLine(file: string, value: unknown): Promise<void> {
+  const line = `${JSON.stringify(value)}\n`;
+  writeChain = writeChain.then(() => appendFile(file, line));
+  return writeChain;
 }
 
 async function readLines<T>(file: string): Promise<T[]> {
@@ -270,16 +320,38 @@ async function readLines<T>(file: string): Promise<T[]> {
   return (await Bun.file(file).text()).split("\n").filter(Boolean).map((line) => JSON.parse(line) as T);
 }
 
+/** Reveal the selected event from the top using the settled viewport, not the offset left by partial data. */
+async function positionTickerEvents(cdp: Cdp, scope: string): Promise<void> {
+  const scrolled = await evaluate<boolean>(cdp, `(() => {
+    const table = document.querySelector(${JSON.stringify(scope)})?.querySelector('[data-gloom-role="data-table-body-scroll"]');
+    const header = table?.querySelector('[data-gloom-role="data-table-header-row"]');
+    const selected = table?.querySelector('[data-gloom-role="data-table-row"][data-selected="true"]');
+    if (!header || !selected) return false;
+    const row = selected.getBoundingClientRect();
+    if (!row.height) return false;
+    const headerHeight = header.getBoundingClientRect().height;
+    const previous = table.scrollTop;
+    const selectedEnd = row.bottom - table.getBoundingClientRect().top + previous - headerHeight;
+    const rowsThroughSelection = Math.round(selectedEnd / row.height);
+    const visibleRows = Math.max(1, Math.floor((table.clientHeight - headerHeight) / row.height));
+    table.scrollTop = Math.max(0, rowsThroughSelection - visibleRows) * row.height;
+    return table.scrollTop !== previous;
+  })()`);
+  if (scrolled) await settleAction(cdp, scope);
+}
+
 async function main(): Promise<void> {
   const catalog: AuditEntry[] = readCatalog(root, cacheDir("ui-audit-home"));
   const builtIn = new Set(catalog.map((entry) => entry.paneId));
+  // Scoped runs covering only built-in or shell tokens do not need to check out and bundle external registry plugins.
+  const needsRegistry = withRegistry && needsAuditRegistry(catalog, only);
   if (args.includes("--build") || !await Bun.file(join(web, "index.html")).exists()) {
-    await buildWeb(withRegistry ? await registryPluginDirs(builtIn) : []);
+    await buildWeb(needsRegistry ? await registryPluginDirs(builtIn) : []);
   }
   const entries = [...catalog, ...(await pluginEntries()).filter((entry) => !builtIn.has(entry.paneId))]
     .filter((entry) => !only || only.includes(entry.token))
     .filter((entry) => shardOf(entry.token, shard.count) === shard.index);
-  const shells = SHELL_VIEWS.filter((view) => (!only || only.includes(view.id)) && shard.index === 0);
+  const shells = SHELL_VIEW_IDS.filter((id) => (!only || only.includes(id)) && shard.index === 0).map((id) => ({ id, ...SHELL_VIEWS[id] }));
   if (args.includes("--list")) {
     for (const entry of entries) console.log(`${entry.token}\t${entry.paneId}\t${entry.plugin ?? ""}`);
     for (const shell of shells) console.log(`${shell.id}\tshell`);
@@ -294,19 +366,23 @@ async function main(): Promise<void> {
   else { await rm(resultsFile, { force: true }); await rm(viewsFile, { force: true }); }
 
   const app = serveWebApp(web, replay);
-  let browser: Browser = await launchBrowser("ui-audit", widths[0]!, height);
-  const start = async () => {
-    await routeDirectReads(browser.cdp, replay);
-    await browser.cdp.send("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
+  const startBrowser = async (workerIndex: number): Promise<Browser> => {
+    const instance = await launchBrowser(`ui-audit-w${workerIndex}`, widths[0]!, height);
+    await routeDirectReads(instance.cdp, replay);
+    if (captureOffline) await observeCapture(instance.cdp);
+    await instance.cdp.send("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
+    return instance;
   };
-  await start();
+  const workerCount = Math.min(concurrency, Math.max(1, entries.length + shells.length));
+  const browsers: Browser[] = await Promise.all(
+    Array.from({ length: workerCount }, (_, index) => startBrowser(index)),
+  );
 
   /** Pictures of each variant the first time it is seen: as drawn, and under the pointer for the interactive ones. */
   const variantsFile = join(out, "variants.jsonl");
   const pictured = new Set<string>();
   if (resume) for (const line of await readLines<{ key: string }>(variantsFile)) pictured.add(line.key);
-  const pictureVariants = async (view: AuditView, width: number, value: AuditMeasure) => {
-    const cdp = browser.cdp;
+  const pictureVariants = async (cdp: Cdp, view: AuditView, width: number, value: AuditMeasure) => {
     const dir = join(out, "variants");
     await mkdir(dir, { recursive: true });
     for (const element of value.elements) {
@@ -335,134 +411,176 @@ async function main(): Promise<void> {
     }
   };
 
-  const record = async (view: AuditView, scope: string | null, width: number, theme: string, measure: boolean) => {
-    const cdp = browser.cdp;
+  /** The view in a window `reachHeight` tall, then the window put back. */
+  const measureReach = async (cdp: Cdp, scope: string, width: number): Promise<AuditResult["reach"]> => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width, height: reachHeight!, deviceScaleFactor: 1, mobile: false });
+    try {
+      await frames(cdp, 2);
+      await settleAction(cdp, `[data-gloom-pane-id="${scope}"]`);
+      const value = await evaluate<ReachMeasure>(cdp, REACH_MEASURE(scope), 30_000);
+      return value.missing ? undefined : { ...value, height: reachHeight! };
+    } finally {
+      await setViewport(cdp, width);
+      await frames(cdp, 2);
+    }
+  };
+
+  const record = async (cdp: Cdp, view: AuditView, scope: string | null, width: number, theme: string, measure: boolean) => {
     debug(`record ${view.id} ${width} ${theme}`);
+    let result: AuditResult | null = null;
     if (measure) {
       const value = await evaluate<AuditMeasure>(cdp, UI_AUDIT_MEASURE(scope), 60_000);
       debug(`measured ${value.texts?.length ?? 0} runs, ${value.elements?.length ?? 0} elements`);
       if (value.missing) return false;
-      const result: AuditResult = { ...view, width, height, theme, measure: value };
-      await writeLine(resultsFile, result);
-      if (variants) await pictureVariants(view, width, value);
+      result = { ...view, width, height, theme, measure: value };
+      if (variants) await pictureVariants(cdp, view, width, value);
     }
     if (shots) {
       const dir = join(out, "shots", theme, String(width));
       await mkdir(dir, { recursive: true });
       await shot(cdp, null, join(dir, `${view.id}.jpg`));
     }
+    if (result) {
+      // Last, so the pictures and the measures above see the window as set.
+      if (reachHeight && scope && view.kind === "pane") result.reach = await measureReach(cdp, scope, width);
+      await writeLine(resultsFile, result);
+    }
     return true;
   };
 
-  const viewport = async (width: number) => {
-    await browser.cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  const setViewport = async (cdp: Cdp, width: number) => {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
   };
 
   try {
-    for (const shell of shells) {
-      if (done.has(shell.id)) continue;
-      const view: AuditView = { id: shell.id, kind: "shell", token: shell.id, view: "root" };
-      let unopened: string | null = null;
-      for (const width of widths) {
-        if (unopened) break;
-        await viewport(width);
-        for (const [index, theme] of themes.entries()) {
-          // Opened from a fresh page up to three times: on a busy machine a key typed before the
-          // command bar has focus goes to the pane, and the surface never opens.
-          let opened = false;
-          for (let attempt = 0; attempt < 3 && !opened; attempt += 1) {
-            await loadLayout(browser.cdp, app.url, replay, shell.layout, shell.focused, { theme, ...shell.seed });
-            await settle(browser.cdp, "body", 700, 6_000);
-            await shell.open(browser.cdp);
-            await settle(browser.cdp, "body", 600, 4_000);
-            opened = !shell.surface || !!await waitFor<boolean>(browser.cdp, `!!document.querySelector(${JSON.stringify(shell.surface)})`, 2_000);
-            if (!opened) console.warn(`${shell.id}: not open at ${width}px in ${theme} (try ${attempt + 1} of 3)`);
-          }
-          if (!opened) {
-            unopened = `${shell.surface} is not on the page at ${width}px in ${theme}`;
-            break;
-          }
-          await record(view, null, width, theme, index === 0);
-          await key(browser.cdp, "Escape", "Escape", 27);
-        }
-      }
-      if (unopened) {
-        // Measuring the page under a surface that did not open would pass for a measure of it.
-        console.error(`${shell.id}: did not open: ${unopened}`);
-        await writeLine(viewsFile, { id: `${shell.id}--failed`, kind: "shell", token: shell.id, view: "failed" });
-        process.exitCode = 1;
-        continue;
-      }
-      await writeLine(viewsFile, view);
-      console.log(`${shell.id}: measured`);
-    }
+    const pendingShells = shells.filter((shell) => !done.has(shell.id));
+    let shellCursor = 0;
+    const pendingEntries = entries.filter((entry) => !done.has(entry.token));
+    let entryCursor = 0;
 
-    for (const entry of entries) {
-      if (done.has(entry.token)) continue;
-      const started = Date.now();
-      try {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const views = await Promise.race([
-          auditPane(entry).finally(() => clearTimeout(timer)),
-          new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${ENTRY_TIMEOUT_MS / 1000}s`)), ENTRY_TIMEOUT_MS); }),
-        ]);
-        for (const view of views) await writeLine(viewsFile, view);
-        console.log(`${entry.token}: ${views.length} views in ${Math.round((Date.now() - started) / 1000)}s`);
-      } catch (error) {
-        console.warn(`${entry.token}: ${error instanceof Error ? error.message : error}`);
-        await writeLine(viewsFile, { id: `${entry.token}--failed`, kind: "pane", token: entry.token, paneId: entry.paneId, plugin: entry.plugin, view: "failed" });
-        // A page that hung or a browser that died: start a fresh one.
-        await browser.close().catch(() => {});
-        browser = await launchBrowser("ui-audit", widths[0]!, height);
-        await start();
-      }
-    }
+    await Promise.all(
+      browsers.map(async (initialBrowser, workerIndex) => {
+        let browser = initialBrowser;
+        while (shellCursor < pendingShells.length) {
+          const shell = pendingShells[shellCursor++]!;
+          const view: AuditView = { id: shell.id, kind: "shell", token: shell.id, view: "root" };
+          let unopened: string | null = null;
+          for (const width of widths) {
+            if (unopened) break;
+            await setViewport(browser.cdp, width);
+            for (const [index, theme] of themes.entries()) {
+              // Opened from a fresh page up to three times: on a busy machine a key typed before the
+              // command bar has focus goes to the pane, and the surface never opens.
+              let opened = false;
+              for (let attempt = 0; attempt < 3 && !opened; attempt += 1) {
+                await loadLayout(browser.cdp, app.url, replay, shell.layout, shell.focused, { theme, ...shell.seed, freshResources: captureOffline });
+                await settleAction(browser.cdp, "body");
+                await shell.open(browser.cdp);
+                await settleShellOpen(browser.cdp);
+                opened = !shell.surface || !!await waitFor<boolean>(browser.cdp, `!!document.querySelector(${JSON.stringify(shell.surface)})`, 2_000);
+                if (!opened) console.warn(`${shell.id}: not open at ${width}px in ${theme} (try ${attempt + 1} of 3)`);
+              }
+              if (!opened) {
+                unopened = `${shell.surface} is not on the page at ${width}px in ${theme}`;
+                break;
+              }
+              await record(browser.cdp, view, null, width, theme, index === 0);
+              await key(browser.cdp, "Escape", "Escape", 27);
+            }
+          }
+          if (unopened) {
+            // Measuring the page under a surface that did not open would pass for a measure of it.
+            console.error(`${shell.id}: did not open: ${unopened}`);
+            await writeLine(viewsFile, { id: `${shell.id}--failed`, kind: "shell", token: shell.id, view: "failed" });
+            process.exitCode = 1;
+            continue;
+          }
+          await writeLine(viewsFile, view);
+          console.log(`${shell.id}: measured`);
+        }
+
+        while (entryCursor < pendingEntries.length) {
+          const entry = pendingEntries[entryCursor++]!;
+          const started = Date.now();
+          try {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const views = await Promise.race([
+              auditPane(browser.cdp, entry).finally(() => clearTimeout(timer)),
+              new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${ENTRY_TIMEOUT_MS / 1000}s`)), ENTRY_TIMEOUT_MS); }),
+            ]);
+            for (const view of views) await writeLine(viewsFile, view);
+            console.log(`${entry.token}: ${views.length} views in ${Math.round((Date.now() - started) / 1000)}s`);
+          } catch (error) {
+            console.warn(`${entry.token}: ${error instanceof Error ? error.message : error}`);
+            await writeLine(viewsFile, { id: `${entry.token}--failed`, kind: "pane", token: entry.token, paneId: entry.paneId, plugin: entry.plugin, view: "failed" });
+            // A page that hung or a browser that died: start a fresh one.
+            await browser.close().catch(() => {});
+            browser = await startBrowser(workerIndex);
+            browsers[workerIndex] = browser;
+          }
+        }
+      }),
+    );
   } finally {
-    await browser.close().catch(() => {});
+    await Promise.all(browsers.map((browser) => browser.close().catch(() => {})));
     app.stop();
   }
 
-  async function auditPane(entry: AuditEntry): Promise<AuditView[]> {
-    const cdp = browser.cdp;
-    await viewport(widths[widths.length - 1]!);
+  async function auditPane(cdp: Cdp, entry: AuditEntry): Promise<AuditView[]> {
+    await setViewport(cdp, widths[widths.length - 1]!);
     // A window no layout keeps (the Layouts browser, LAY) is opened through its command each time, as a user opens it:
     // a layout that docks it loads without it. Its instance is named afresh by each opening, so it is found by its pane.
     const transient = isTransientPane(entry.paneId);
-    const instance = transient ? fallbackInstance(entry) : await discover(cdp, app.url, replay, entry) ?? fallbackInstance(entry);
+    const instance = transient ? fallbackInstance(entry) : await discover(cdp, app.url, replay, entry, { offline }) ?? fallbackInstance(entry);
     let id = instance.instanceId as string;
     const scope = transient ? `[data-gloom-pane-id^="${entry.paneId}:"]` : `[data-gloom-pane-id="${id}"]`;
     const base = { kind: "pane" as const, token: entry.token, paneId: entry.paneId, ...(entry.plugin ? { plugin: entry.plugin } : {}), instance };
     const views = new Map<string, AuditView>();
-    const paneText = () => evaluate<string>(cdp, `document.querySelector(${JSON.stringify(scope)})?.innerText ?? ""`);
+    // Include the one-second coalescing/warmup windows, holder badge resolution and filings read-ahead.
+    const quiet = ({ "volatility-term-structure": 1200, "vol-surface": 1200, holders: 1200,
+      "portfolio-list": 1200, "ticker-research": 700 } as Record<string, number>)[entry.paneId] ?? 350;
+    const loadingText = entry.paneId === "returns" ? "Loading returns..." : undefined;
+    const waitForPane = () => captureOffline ? settlePicture(cdp, scope, quiet, loadingText) : settlePane(cdp, scope);
+    const waitForAction = () => captureOffline ? settlePicture(cdp, scope, quiet, loadingText) : settleAction(cdp, scope);
+    const instantaneousReplay = captureOffline && entry.paneId === "connections";
+    const fixedClock = instantaneousReplay || (benchmarkCapture && entry.paneId === "vol-surface") || (captureOffline && entry.paneId === "returns");
+    const paneText = () => evaluate<string>(cdp, benchmarkCapture
+      ? `JSON.stringify(Array.from(document.querySelectorAll("[data-gloom-pane-id]"), (pane) => [pane.getAttribute("data-gloom-pane-id"), pane.innerText]))`
+      : `document.querySelector(${JSON.stringify(scope)})?.innerText ?? ""`);
     const open = async (theme: string) => {
       debug(`open ${theme}`);
+      if (captureOffline) await mouse(cdp, "mouseMoved", 0, 0, false);
       if (transient) {
-        await loadLayout(cdp, app.url, replay, EMPTY_LAYOUT, undefined, { theme });
-        await sleep(800);
-        await runCommand(cdp, entry.token);
-        await settle(cdp, scope);
+        await loadLayout(cdp, app.url, replay, EMPTY_LAYOUT, undefined, { theme, freshResources: captureOffline });
+        await waitFor<boolean>(cdp, `!!document.querySelector("[data-gloom-role=header-command-prompt]")`, offline ? 3_000 : 6_000);
+        await frames(cdp, 2);
+        await runCommand(cdp, entry.token, { offline });
+        await waitForPane();
         id = await evaluate<string>(cdp, `document.querySelector(${JSON.stringify(scope)})?.getAttribute("data-gloom-pane-id") ?? ""`) || id;
       } else {
-        await loadLayout(cdp, app.url, replay, dock(instance), id, { theme });
+        await loadLayout(cdp, app.url, replay, dock(instance), id, { theme, fixedClock, freshResources: captureOffline, instantaneousReplay });
       }
-      await settle(cdp, scope);
+      await waitForPane();
       debug("settled");
     };
     for (const width of widths) {
-      await viewport(width);
+      await setViewport(cdp, width);
       for (const [index, theme] of themes.entries()) {
         const measure = index === 0;
         await open(theme);
+        if (captureOffline && entry.paneId === "vol-surface" && await reopenSurface(cdp, scope)) await waitForPane();
         const rootView: AuditView = { ...base, id: `${entry.token}--root`, view: "root" };
-        if (!await record(rootView, id, width, theme, measure)) continue;
+        if (!await record(cdp, rootView, id, width, theme, measure)) continue;
         views.set(rootView.id, rootView);
-        // The detail Enter opens from the root.
+        // The surface's chain is its drilldown: Enter alone used to mistake a late surface update for a detail.
         const before = await paneText();
-        await key(cdp, "Enter", "Enter", 13);
-        await settle(cdp, scope, 700, 6_000);
-        if (await paneText() !== before) {
+        if (benchmarkCapture && entry.token === "OVDV") await key(cdp, "c", "KeyC", 67, 0, "c");
+        else await key(cdp, "Enter", "Enter", 13);
+        await waitForAction();
+        const detailOpened = await paneText() !== before;
+        if (detailOpened) {
           const detail: AuditView = { ...base, id: `${entry.token}--detail`, view: "detail" };
-          await record(detail, id, width, theme, measure);
+          await record(cdp, detail, id, width, theme, measure);
           views.set(detail.id, detail);
         }
         // Each tab from the pane as it first shows, measured only once the page says it is the selected one (tab-visits.ts).
@@ -471,12 +589,22 @@ async function main(): Promise<void> {
           scope,
           selector: "[role=tab]",
           depth: 1,
+          alreadyAtRoot: !detailOpened,
           reset: () => open(theme),
-          settle: () => settle(cdp, scope, 700, 6_000),
+          settle: async () => {
+            if (captureOffline) await mouse(cdp, "mouseMoved", 0, 0, false);
+            await waitForAction();
+          },
           record: async (path) => {
             const name = pathName(path);
-            const tab: AuditView = { ...base, id: `${entry.token}--tab-${slug(name)}`, view: "tab", tab: name };
-            if (!await record(tab, id, width, theme, measure)) return false;
+            if (shots && name === "Events" && (entry.token === "T" || entry.token === "ADR")) {
+              await positionTickerEvents(cdp, scope);
+            }
+            const plugin = reachHeight && entry.paneId === "ticker-research"
+              ? await evaluate<string | undefined>(cdp, `window.__gloomAuditResearchTabOwner?.(${JSON.stringify(scope)}, ${JSON.stringify(entry.paneId)})`)
+              : undefined;
+            const tab: AuditView = { ...base, ...(plugin ? { plugin, pluginTab: true } : {}), id: `${entry.token}--tab-${slug(name)}`, view: "tab", tab: name };
+            if (!await record(cdp, tab, id, width, theme, measure)) return false;
             views.set(tab.id, tab);
             return true;
           },
@@ -484,6 +612,7 @@ async function main(): Promise<void> {
         for (const visit of visits) {
           if (visit.status === "measured") continue;
           const name = pathName(visit.path);
+          debug(`${entry.token} ${width} ${name}: ${visit.status} (${visit.reason})`);
           const missed: AuditView = { ...base, id: `${entry.token}--tab-${slug(name)}`, view: visit.status, tab: name, reason: visit.reason };
           if (!views.has(missed.id)) views.set(missed.id, missed);
         }
