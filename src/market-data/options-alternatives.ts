@@ -6,6 +6,7 @@ import { parseFuturesGeneric } from "../utils/futures-generic";
 import type { OptionsChainAnswer } from "../utils/options";
 import { listingAbroadVenue, usListingsOnlyNote } from "../utils/sec";
 import type { QueryEntry } from "./result-types";
+import { servesOptionsVenue } from "./served-options-venues";
 
 /** A US-listed fund whose options track an instrument that has none of its own. */
 export interface ListedOptionsAlternative {
@@ -171,7 +172,9 @@ export function optionsUnavailableTitle(symbol: string, exchange?: string | null
   return `Options are not available for ${displayTickerKey(typed)}.`;
 }
 
+/** Why the options path asks nothing for a listing abroad; null for a US listing and one on a venue a provider serves chains on. */
 export function optionsListingCoverageTitle(symbol: string, exchange?: string | null): string | null {
+  if (servesOptionsVenue(listingAbroadVenue(symbol, exchange))) return null;
   const refusal = usListingsOnlyNote("Options data", symbol, exchange);
   return refusal && unservedOptionsVenue(symbol, exchange) ? optionsUnavailableTitle(symbol, exchange) : refusal;
 }

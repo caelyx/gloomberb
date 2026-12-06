@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { assetDataProvider } from "../../capabilities";
+import { servesOptionsVenue } from "../../market-data/served-options-venues";
 import { materializeDetachedLayouts } from "../../core/state/app/layout";
 import { AppPersistence } from "../../data/app-persistence";
 import { normalizeConfigForSave, normalizeLoadedConfig } from "../../data/config/store/normalize";
@@ -594,6 +595,21 @@ describe("PluginRegistry capabilities", () => {
     expect(registry.allPlugins.has("source-plugin")).toBe(false);
     expect(registry.getCapability("asset-data.source-a")).toBeNull();
     expect(registry.getEnabledCapabilities("asset-data")).toEqual([]);
+  });
+
+  test("a provider's option venues abroad are served while its plugin is on, in a renderer registry too", async () => {
+    const asx = (id: string) => assetDataProvider({ ...dataProvider, id, name: id, optionsVenues: ["XASX"] });
+    const registry = createRegistry({ enableCapabilityHandlers: false });
+    await registry.register({ id: "au-plugin", name: "AU", version: "1.0.0", capabilities: [asx("asx-options")] });
+    expect(servesOptionsVenue("ASX")).toBe(true);
+    expect(servesOptionsVenue("HKEX")).toBe(false);
+    registry.unregister("au-plugin");
+    expect(servesOptionsVenue("ASX")).toBe(false);
+
+    const off = createRegistry({ disabledPlugins: ["au-plugin"] });
+    await off.register({ id: "au-plugin", name: "AU", version: "1.0.0", capabilities: [asx("asx-options")] });
+    expect(servesOptionsVenue("ASX")).toBe(false);
+    off.unregister("au-plugin");
   });
 
   test("can skip plugin capability handlers in renderer registries", async () => {

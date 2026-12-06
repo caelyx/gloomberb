@@ -82,6 +82,7 @@ import {
 } from "./shared";
 import { RegistrySlots } from "./slots";
 import { errorMessage } from "../../utils/errors";
+import { registerServedOptionsVenues } from "../../market-data/served-options-venues";
 
 interface PluginRegistryOptions {
   enableCapabilityHandlers?: boolean;
@@ -381,6 +382,21 @@ export class PluginRegistry implements PluginRuntimeAccess {
     return this.slots.render(name, props, disabledPlugins);
   }
 
+  /**
+   * The venues abroad a plugin's asset-data provider serves option chains on, so the options views ask for them.
+   * Recorded wherever the plugin loads, including a desktop window whose capabilities answer from the backend.
+   */
+  private registerServedOptionsVenuesForPlugin(pluginId: string, capability: PluginCapability, items: PluginItems): void {
+    if (capability.kind !== "asset-data" || !("provider" in capability)) return;
+    const venues = (capability.provider as { optionsVenues?: readonly string[] }).optionsVenues;
+    items.capabilityDisposers.push(registerServedOptionsVenues(venues, () => {
+      const config = this.getConfig();
+      return !config.disabledPlugins.includes(pluginId)
+        && !(config.disabledSources?.includes(capability.sourceId ?? capability.id) ?? false)
+        && (capability.isEnabled?.() ?? true);
+    }));
+  }
+
   private registerCapabilityForPlugin(pluginId: string, capability: PluginCapability, items: PluginItems): void {
     requireContributionId(pluginId, "capability", capability);
     const ownedCapability: PluginCapability = {
@@ -623,6 +639,7 @@ export class PluginRegistry implements PluginRuntimeAccess {
       registerColumn: (column) => contributions.registerColumn(pluginId, column),
       registerBroker: (broker) => contributions.registerBroker(pluginId, broker),
       registerCapability: (capability) => {
+        this.registerServedOptionsVenuesForPlugin(pluginId, capability, items);
         if (this.enableCapabilityHandlers) this.registerCapabilityForPlugin(pluginId, capability, items);
       },
       registerTickerResearchTab: (tab) => contributions.registerTickerResearchTab(pluginId, tab),
@@ -717,6 +734,9 @@ export class PluginRegistry implements PluginRuntimeAccess {
         this.contributions.registerBroker(plugin.id, plugin.broker);
       }
 
+      for (const capability of plugin.capabilities ?? []) {
+        this.registerServedOptionsVenuesForPlugin(plugin.id, capability, items);
+      }
       if (this.enableCapabilityHandlers && plugin.capabilities) {
         for (const capability of plugin.capabilities) {
           this.registerCapabilityForPlugin(plugin.id, capability, items);
