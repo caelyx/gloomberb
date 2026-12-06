@@ -410,6 +410,11 @@ export interface AssetDataProvider {
   ): Promise<ManualChartResolution[]> | ManualChartResolution[];
   getOptionsChain?(ticker: string, exchange?: string, expirationDate?: number, context?: MarketDataRequestContext): Promise<OptionsChain>;
   /**
+   * Venues abroad (venue codes, such as "ASX") whose option chains `getOptionsChain` serves. Gloom serves chains on
+   * US listings; the options views and `gloom options` ask for a listing on one of these venues instead of refusing it.
+   */
+  readonly optionsVenues?: readonly string[];
+  /**
    * `ticks`, when given, is the range of the ticks `quote` is the newest of, from a hop that passes on
    * only the newest (a desktop window's quote batch), so a reader that judges every tick still sees the ones it dropped.
    */
