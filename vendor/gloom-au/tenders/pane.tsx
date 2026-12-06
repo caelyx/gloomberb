@@ -16,6 +16,7 @@ import { TICKER_RESEARCH_PANE_ID } from "gloomberb/types/config";
 import type { PaneProps } from "gloomberb/types/plugin";
 import { Box, TextAttributes } from "gloomberb/ui";
 import { compareSortValues, isPlainKey, nextHeaderSort, type SortPreference } from "gloomberb/utils";
+import { asxTickerKey } from "../shared/asx";
 import { useCacheStatus, useKeyedCachedResource } from "../shared/cache-status";
 import { formatReleased } from "../shared/time";
 import { cachedContracts, loadContracts, type ContractList } from "./client";
@@ -153,7 +154,7 @@ export function ContractsPane({ focused, width, height }: PaneProps) {
           firstDirection: (id) => (id === "value" || id === "publishedAt" ? "desc" : "asc"),
         }))}
         getItemKey={(row) => row.id}
-        onActivate={(row) => { if (row.asxCode) pinTicker(`${row.asxCode}.AX`, { floating: true, paneType: TICKER_RESEARCH_PANE_ID }); }}
+        onActivate={(row) => { if (row.asxCode) pinTicker(asxTickerKey(row.asxCode), { floating: true, paneType: TICKER_RESEARCH_PANE_ID }); }}
         renderCell={renderCell}
         selectedTextOverridesCellColor
         emptyStateTitle={asxOnly || query ? "No contracts match." : "No contracts published in this window."}

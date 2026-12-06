@@ -5,7 +5,7 @@ import { ANNOUNCEMENTS_TAB_ID } from "../announcements/pane";
 import { loadFranking, loadFrankingWithin } from "../franking/client";
 import { loadAsxDirectory, searchAsx } from "../directory/client";
 import { FRANKING_TAB_ID } from "../franking/command";
-import { asxCodeForTicker } from "../shared/asx";
+import { asxCodeForTicker, asxTickerKey } from "../shared/asx";
 import type { FiredAlert } from "./engine";
 import { ADD_ALERT_COMMAND_ID, ADD_ALERT_SHORTCUT, ADD_ALERT_WIZARD, INTERVAL_KEY, RULES_KEY, parseAddAlertArg } from "./form";
 import { createRule, readRules } from "./rules";
@@ -57,7 +57,7 @@ export function clearAlertHistory(): void {
 
 /** Ticker Research on the tab the alert is about. */
 export function alertTarget(alert: FiredAlert): { symbol: string; tabId: string } {
-  return { symbol: `${alert.code}.AX`, tabId: alert.kind === "dividend-date" ? FRANKING_TAB_ID : ANNOUNCEMENTS_TAB_ID };
+  return { symbol: asxTickerKey(alert.code), tabId: alert.kind === "dividend-date" ? FRANKING_TAB_ID : ANNOUNCEMENTS_TAB_ID };
 }
 
 /**

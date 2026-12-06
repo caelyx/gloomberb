@@ -1,8 +1,9 @@
 {
   "id": "au-markets",
   "name": "Australian Markets",
+  "icon": "icon.svg",
   "tagline": "ASX, RBA, ABS, ASIC and AEMO data for Australian investors, from free public sources",
-  "description": "Brings Gloomberb's coverage of Australian markets closer to its US coverage, from free public sources. ASX announcements: the market feed and full company histories with PDF extracts, director-interest and substantial-holder filters. ASX alerts on results, dividends, trading halts and dividend dates. Franking credits, ASX options in the built-in options views, and ASIC short positions. RBA rates and the AUD, the RBA path priced by ASX cash rate futures, and ABS indicators and release dates, charted in their panes and in custom charts. An ASX market board with sector rotation, and an ASX heatmap grouped by sector. Australian news, including ASIC media releases, and AusTender government contracts. NEM electricity: prices on a map of Australia, the generation mix by fuel, battery discharge against price and FCAS prices, with prices, demand and the mix in custom charts; an optional OpenElectricity key adds rooftop solar and battery charging. ASX search for companies, ETFs and funds. Panes open with their last data from a local cache.",
+  "description": "Brings Gloom's coverage of Australian markets closer to its US coverage, from free public sources. ASX announcements: the market feed and full company histories with PDF extracts, director-interest and substantial-holder filters. ASX alerts on results, dividends, trading halts and dividend dates. Franking credits, ASX options in the built-in options views, and ASIC short positions. RBA rates and the AUD, the RBA path priced by ASX cash rate futures, and ABS indicators and release dates, charted in their panes and in custom charts. An ASX market board with sector rotation, and an ASX heatmap grouped by sector. Australian news, including ASIC media releases, and AusTender government contracts. NEM electricity: prices on a map of Australia, the generation mix by fuel, battery discharge against price and FCAS prices, with prices, demand and the mix in custom charts; an optional OpenElectricity key adds rooftop solar and battery charging. ASX search for companies, ETFs and funds. Panes open with their last data from a local cache.",
   "categories": [
     "markets",
     "research",
@@ -119,5 +120,5 @@
       }
     ]
   },
-  "minGloom": "0.16.0"
+  "minGloom": "0.18.5"
 }

@@ -14,7 +14,7 @@ ASX publishes every company announcement as soon as it is released to the market
 - **Fallback:** if ASX's feed is unavailable, the view falls back to the company's announcements page on asx.com.au: six months, no paging and no extracts.
 - **Access token:** PDFs download without one today. If ASX ever starts refusing them (401 or 403), the plugin's settings take the site-wide token the asx.com.au front end uses; open any announcement from asx.com.au in a browser and copy the `access_token` value from the PDF's address.
 
-`gloomberb fn ASXA BHP.AX [--period M6|YYYY]` prints a company's list from the asx.com.au page (six months or a year). `bun run probe:asx CBA --pdf` in the plugin checks the live endpoints with three requests.
+`gloom fn ASXA BHP.AX [--period M6|YYYY]` prints a company's list from the asx.com.au page (six months or a year). `bun run probe:asx CBA --pdf` in the plugin checks the live endpoints with three requests.
 
 Times are Sydney time (AEST or AEDT), as ASX publishes them: `08 Oct 09:23` this year and `08 Oct 2025` before it, in both the market pane and a company's list; an open announcement gives the full stamp with its zone.
 
@@ -41,6 +41,12 @@ ASX's notice types are standard under the listing rules, so the plugin groups an
 
 The grouping is a reading aid, not ASX's classification. A headline that fits two groups lands in one, in this order: trading halts, ASX queries, top-20 holder reports (by headline only, as ASX also tags annual reports with a top-20 type), director interests, substantial holders, takeovers, results of meetings, results, dividends, capital, other meetings.
 
+## What Gloom shows without the plugin
+
+Since Gloom 0.18, Gloom Cloud also serves ASX announcements, in one place: `gloom filings NST` (or `NST.AX`, `NST:ASX`) for an ASX company that files nothing with the SEC lists its latest ASX announcements, newest first, with the price-sensitive flag and each document's link; `--count` takes up to 50. `fn SEC` and the SEC pane link the company's announcements page on asx.com.au.
+
+There is no pane or tab for them, no paging past those 50, no type, director or substantial-holder filters, no PDF extracts and no market-wide feed. `ASXA` and the Announcements tab stay the main view for ASX announcements.
+
 ## Coming from gloom-asx
 
-This plugin replaces [gloom-asx](https://github.com/caelyx/gloom-asx). The `ASX` shortcut still works (as an alias of `ASXA`), and the Ticker Research tab is now called Announcements. Uninstall gloom-asx (`gloomberb remove gloom-asx`, the folder `gloomberb install caelyx/gloom-asx` created) once this is installed, so the two do not both add a tab.
+This plugin replaces [gloom-asx](https://github.com/caelyx/gloom-asx). The `ASX` shortcut still works (as an alias of `ASXA`), and the Ticker Research tab is now called Announcements. Uninstall gloom-asx (`gloom remove gloom-asx`, the folder `gloom install caelyx/gloom-asx` created) once this is installed, so the two do not both add a tab.

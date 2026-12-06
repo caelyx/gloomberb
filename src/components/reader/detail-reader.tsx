@@ -1,8 +1,10 @@
-import { forwardRef, useCallback, useMemo } from "react";
+import { forwardRef, useCallback, useMemo, useState } from "react";
 import { t, tf } from "../../i18n";
 import { useThemeColors } from "../../theme/theme-context";
 import { Box, Text, useRendererHost, useUiCapabilities, type ScrollBoxRenderable } from "../../ui";
+import { useForwardedScrollBoxRef } from "../../state/pane-scroll-registry";
 import { wrapTextLines } from "../../utils/text-wrap";
+import { useScrollBoxLayout } from "../use-scrollbox-layout";
 import { MarkdownText, markdownLinks, type MarkdownTextProps } from "../markdown-text";
 import { DetailScrollBody } from "../ui/detail-scroll-body";
 import { KeyValueRow } from "../ui/display";
@@ -10,6 +12,7 @@ import { ExternalLink, usePaneLinkMenuEntry, usePaneLinkTarget } from "../ui/ext
 import { parseArticle } from "./article-text";
 import { shareItemExcerpt } from "../../shares/item";
 import { usePaneShareItem } from "../../shares/pane-item";
+import { terminalDetailLineWidth } from "./terminal-line-width";
 import { DESKTOP_LINE_HEIGHT, READER_APP_FONT, READER_COLUMN_FONT, READER_HEADING_STYLE, READER_MEASURE, ReaderBlock, ReaderText, type ReaderGeometry } from "./reader-text";
 
 export interface DetailFact {
@@ -73,13 +76,17 @@ export const DetailReader = forwardRef<ScrollBoxRenderable, DetailReaderProps>(f
   ref,
 ) {
   const { nativePaneChrome } = useUiCapabilities();
+  const scrollRef = useForwardedScrollBoxRef<ScrollBoxRenderable>(ref);
+  // The terminal wraps at the scroll box's own width, which its scrollbar narrows by a cell while it shows.
+  const [viewportWidth, setViewportWidth] = useState<number | null>(null);
+  useScrollBoxLayout(scrollRef, () => setViewportWidth(scrollRef.current?.viewport?.width ?? null));
   // The text's opening says what the open item is about, for a link to the pane.
   usePaneShareItem(body ? () => ({ excerpt: shareItemExcerpt(body, { markdown: bodyFormat === "markdown" }) }) : null, { kit: true });
   return (
-    <DetailScrollBody ref={ref} resetScrollKey={resetScrollKey}>
+    <DetailScrollBody ref={scrollRef} resetScrollKey={resetScrollKey}>
       {nativePaneChrome
         ? <NativeDetail meta={meta} facts={facts} body={body} bodyFormat={bodyFormat} note={note} />
-        : <TerminalDetail width={width} meta={meta} facts={facts} body={body} bodyFormat={bodyFormat} note={note} />}
+        : <TerminalDetail lineWidth={terminalDetailLineWidth(width, viewportWidth)} meta={meta} facts={facts} body={body} bodyFormat={bodyFormat} note={note} />}
     </DetailScrollBody>
   );
 });
@@ -169,9 +176,8 @@ function FactValue({ fact }: { fact: DetailFact }) {
   );
 }
 
-function TerminalDetail({ width, meta, facts, body, bodyFormat, note }: DetailContentProps & { width: number }) {
+function TerminalDetail({ lineWidth, meta, facts, body, bodyFormat, note }: DetailContentProps & { lineWidth: number }) {
   const colors = useThemeColors();
-  const lineWidth = Math.max(width - 2, 12);
   const metaLines = meta.length > 0 ? meta : facts.map((fact) => `${t(fact.label)}: ${fact.value}`);
   if (bodyFormat === "markdown") {
     // Markdown carries its own blank lines.

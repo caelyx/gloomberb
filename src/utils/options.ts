@@ -2,6 +2,7 @@ import type { OptionsRequest } from "../market-data/request-types";
 import { isCoinWithoutOptions } from "../market-data/options-alternatives";
 import type { BrokerContractRef } from "../types/instrument";
 import type { TickerRecord } from "../types/ticker";
+import { servesOptionsVenue } from "../market-data/served-options-venues";
 import { listingAbroadVenue } from "./sec";
 
 const MONTH_ABBREV = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -159,11 +160,14 @@ export function resolveOptionsTarget(ticker: TickerRecord | null | undefined): R
 /**
  * The venue abroad of a listing the options path asks nothing for (Gloom
  * serves chains on US listings): by its own exchange, else its quote's
- * (`quoteVenue`). Null for a broker's contract, an option and a US listing.
+ * (`quoteVenue`). Null for a broker's contract, an option, a US listing and a
+ * listing on a venue a provider serves chains on (`servesOptionsVenue`).
  */
 export function optionsListingAbroad(target: ResolvedOptionsTarget | null, quoteVenue?: string | null): string | null {
   if (!target || target.instrument) return null;
-  return listingAbroadVenue(target.effectiveTicker, target.effectiveExchange || (target.isOptionTicker ? undefined : quoteVenue || undefined));
+  const venue = listingAbroadVenue(target.effectiveTicker, target.effectiveExchange || (target.isOptionTicker ? undefined : quoteVenue || undefined));
+  // A venue an enabled provider serves chains on (a plugin's ASX options) is asked like a US listing.
+  return venue && !servesOptionsVenue(venue) ? venue : null;
 }
 
 /**

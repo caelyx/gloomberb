@@ -24,11 +24,14 @@ const HALT_TYPES: ReadonlyArray<[RegExp, string]> = [
   [/^trading halt lifted$/i, "Halt lifted"],
 ];
 
+/** ASX's label for a company's notice of the date it will report. */
+export const RESULTS_DATE_TYPE = /^notification of results\/reporting date$/i;
+
 const RESULTS_TYPES: ReadonlyArray<[RegExp, string]> = [
   [/^(appendix 4[de]\b|annual report$|full year accounts$|half year(ly)? (accounts|report)|preliminary final report)/i, "Results"],
   [/quarter(ly)? (activit|cash ?flow)|^appendix 4c\b/i, "Quarterly"],
   [/^(profit guidance|trading update)$/i, "Guidance"],
-  [/^notification of results\/reporting date$/i, "Results date"],
+  [RESULTS_DATE_TYPE, "Results date"],
 ];
 
 const HEADLINE_HALT: ReadonlyArray<[RegExp, string]> = [

@@ -8,7 +8,7 @@ import {
 } from "gloomberb/react";
 import { TICKER_RESEARCH_PANE_ID } from "gloomberb/types/config";
 import type { PaneProps } from "gloomberb/types/plugin";
-import { asxCodeForTicker } from "../shared/asx";
+import { asxCodeForTicker, asxTickerKey } from "../shared/asx";
 import { useCacheStatus, useKeyedCachedResource } from "../shared/cache-status";
 import { cachedMarketFeed, loadMarketFeed } from "./client";
 import { CompanyAnnouncements } from "./company-view";
@@ -86,7 +86,7 @@ function MarketAnnouncementsView({ focused, width, height }: Pick<PaneProps, "fo
   usePaneNoticeFooter({ registrationId: `${ANNOUNCEMENTS_PANE_ID}:notices`, focused, notices: cacheStatus.notices });
 
   const openCompany = useCallback((row: AsxAnnouncement) => {
-    pinTicker(`${row.code}.AX`, { floating: true, paneType: TICKER_RESEARCH_PANE_ID, tabId: ANNOUNCEMENTS_TAB_ID });
+    pinTicker(asxTickerKey(row.code), { floating: true, paneType: TICKER_RESEARCH_PANE_ID, tabId: ANNOUNCEMENTS_TAB_ID });
   }, [pinTicker]);
 
   return (

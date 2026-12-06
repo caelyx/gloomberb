@@ -1,7 +1,7 @@
 import type { GloomPluginContext } from "gloomberb/types/plugin";
 import type { TickerRecord } from "gloomberb/types/ticker";
 import { parsePublicTickerKey } from "gloomberb/utils";
-import { asxCodeForTicker, asxCodeFromSymbol } from "../shared/asx";
+import { asxCodeForTicker, asxCodeFromSymbol, asxTickerKey } from "../shared/asx";
 
 export const FRANKING_TAB_ID = "au-franking";
 export const FRANKING_COMMAND_ID = "au-markets:franking";
@@ -38,7 +38,7 @@ export function registerFrankingCommand(ctx: Pick<GloomPluginContext, "registerC
     execute(values) {
       const code = frankingCode(values?.shortcut, selected, selected ? ctx.getTicker(selected) : null);
       if (!code) throw new Error("Type FRANK and an ASX ticker, for example FRANK CBA.");
-      ctx.pinTicker(`${code}.AX`, { tabId: FRANKING_TAB_ID });
+      ctx.pinTicker(asxTickerKey(code), { tabId: FRANKING_TAB_ID });
     },
   });
   return dispose;
