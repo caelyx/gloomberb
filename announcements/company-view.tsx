@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  FeedDataTableStackView,
   PaneStatusBody,
   QueryBar,
   StatGrid,
@@ -13,9 +14,8 @@ import { Box, useRendererHost, type ScrollBoxRenderable } from "gloomberb/ui";
 import { isPlainKey } from "gloomberb/utils";
 import { loadCompanyAnnouncements } from "./client";
 import { cachedFirstPage, loadExtract, loadFeedPage } from "./company-feed";
-import { headerStats, toFeedItems, type ExtractState } from "./company-model";
+import { headerStats, sydneyTimeColumn, toFeedItems, type ExtractState } from "./company-model";
 import { toExtractUnavailable } from "./extract/errors";
-import { SydneyFeedStackView } from "./feed-view";
 import type { FeedPage } from "./feed";
 import { CATEGORY_LABELS, companyAnnouncementsPageUrl, filterAnnouncements, type AnnouncementCategory, type AnnouncementFilter, type AsxAnnouncement } from "./model";
 
@@ -183,6 +183,8 @@ export function CompanyAnnouncements({ code, fallbackName, registrationId, focus
     code, totalItems: lastPage?.totalItems ?? null, hasMore, fallbackName,
   }), [all, code, fallbackName, hasMore, lastPage?.totalItems]);
   const items = useMemo(() => toFeedItems(visible, { code, openId, extracts }), [code, extracts, openId, visible]);
+  // "This year" is judged when the list changes, as the old local view did.
+  const timeColumn = useMemo(() => sydneyTimeColumn(Date.now()), [items]);
 
   const queryBar = (
     <QueryBar
@@ -208,7 +210,7 @@ export function CompanyAnnouncements({ code, fallbackName, registrationId, focus
 
   return (
     <Box flexDirection="column" width={width} height={height}>
-      <SydneyFeedStackView
+      <FeedDataTableStackView
         width={width}
         height={height}
         focused={focused}
@@ -226,6 +228,7 @@ export function CompanyAnnouncements({ code, fallbackName, registrationId, focus
         onRootKeyDown={handleKey}
         sourceLabel="Type"
         titleLabel="Announcement"
+        timeColumn={timeColumn}
         emptyStateTitle={!filtering ? `No announcements for ${code}.` : "No loaded announcements match these filters."}
         emptyStateHint={hasMore ? "Scroll to load older announcements." : undefined}
         scrollRef={scrollRef}

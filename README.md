@@ -8,7 +8,7 @@ gloom install caelyx/gloom-au
 
 It replaces [gloom-asx](https://github.com/caelyx/gloom-asx): everything gloom-asx did (company announcements with PDF extracts, the `ASX` shortcut) is here, so uninstall gloom-asx after installing this (`gloom remove gloom-asx`).
 
-Requires Gloom 0.18.5 or newer. Works in the terminal and the desktop app (see [Web](#web) for the hosted web app).
+Requires Gloom 0.20.2 or newer: on an older Gloom, update Gloom the way you installed it, then the plugin (`gloom update au-markets`). Works in the terminal and the desktop app (see [Web](#web) for the hosted web app).
 
 ## What it adds
 
@@ -104,5 +104,6 @@ CI (`.github/workflows/ci.yml`) does the same linking against the Gloom revision
 - Quotes and history come from Gloom itself: Gloom marks ASX prices 20 minutes delayed (◷20m), as it does the options.
 - ASIC publishes no RSS feed: the plugin reads the latest 20 media releases from the data behind ASIC's newsroom page. ASIC's published notices (insolvency and similar) are not included.
 - Electricity: without an OpenElectricity key, utility solar excludes rooftop solar and batteries show discharge only (AEMO's dashboard data); see [NEM](docs/nem.md).
+- An open announcement's text in the terminal: on stock Gloom, a full line's last character can sit under the scrollbar. The [caelyx fork](https://github.com/caelyx/gloomberb) fixes this (caelyx/gloomberb#30); upstream Gloom does not yet.
 - Some gaps can only be closed in Gloom itself (ASX trading holidays, analytics that accept US listings only, a few built-in panes that misread ASX data); see the [parity plan](docs/australian-data-parity.md) and [STATUS.md](STATUS.md).
 
