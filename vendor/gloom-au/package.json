@@ -19,7 +19,7 @@
     "unpdf": "^1.8.1"
   },
   "peerDependencies": {
-    "gloomberb": ">=0.18.5",
+    "gloomberb": ">=0.20.2",
     "react": ">=19"
   },
   "peerDependenciesMeta": {

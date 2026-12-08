@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import page0 from "./fixtures/announcements-cba-page0.json";
-import { feedColumns, feedTimeText, formatSydneyStamp, headerStats, sortFeedRows, toFeedItems } from "./company-model";
+import { formatSydneyStamp, headerStats, sydneyTimeColumn, toFeedItems } from "./company-model";
 import { ExtractUnavailableError } from "./extract/errors";
 import { parseFeedPage } from "./feed";
 import type { AsxAnnouncement } from "./model";
@@ -61,22 +61,17 @@ describe("headerStats and times", () => {
 
 describe("Sydney time column", () => {
   const now = Date.parse("2026-10-10T02:00:00Z");
+  const column = sydneyTimeColumn(now);
   test("prints Sydney day and time this year, the year before it, never a US date", () => {
     // 22:23 UTC on 8 Oct is 09:23 AEDT on 9 Oct in Sydney, whatever the local zone.
-    expect(feedTimeText({ id: "a", title: "x", timestamp: new Date("2026-10-08T22:23:00Z") }, now)).toBe("09 Oct 09:23");
-    expect(feedTimeText({ id: "b", title: "x", timestamp: new Date("2025-09-16T00:00:00Z") }, now)).toBe("16 Sep 2025");
-    expect(feedTimeText({ id: "c", title: "x", timestamp: null }, now)).toBe("");
+    expect(column.format(new Date("2026-10-08T22:23:00Z"))).toBe("09 Oct 09:23");
+    expect(column.format("2025-09-16T00:00:00Z")).toBe("16 Sep 2025");
+    expect(column.format("not a date")).toBe("");
   });
 
-  test("columns fill the width and rows sort newest first by default", () => {
-    const items = [
-      { id: "old", title: "Old", eyebrow: "Results", timestamp: new Date("2026-08-18T00:00:00Z") },
-      { id: "new", title: "New", eyebrow: "Dividend", timestamp: new Date("2026-10-08T00:00:00Z") },
-    ];
-    const columns = feedColumns(100, "Type", "Announcement", items);
-    expect(columns.map((column) => column.label)).toEqual(["Sydney", "Type", "Announcement"]);
-    expect(columns.reduce((total, column) => total + column.width + 1, 2)).toBe(100);
-    expect(sortFeedRows(items, { columnId: "time", direction: "desc" }).map((row) => row.item.id)).toEqual(["new", "old"]);
-    expect(sortFeedRows(items, { columnId: "source", direction: "asc" }).map((row) => row.itemIndex)).toEqual([1, 0]);
+  test("is headed Sydney, twelve cells wide, and keeps the list's selection by index", () => {
+    expect(column.label).toBe("Sydney");
+    expect(column.width).toBe(12);
+    expect(column.instant).toBeUndefined();
   });
 });

@@ -1,5 +1,5 @@
-import type { DataTableColumn, FeedDataTableItem, StackSortPreference, StatItem } from "gloomberb/components";
-import { displayWidth, zonedDateTimeParts } from "gloomberb/utils";
+import type { FeedDataTableItem, FeedDataTableTimeColumn, StatItem } from "gloomberb/components";
+import { zonedDateTimeParts } from "gloomberb/utils";
 import { ASX_TIME_ZONE } from "../shared/asx";
 import { formatReleased } from "../shared/time";
 import { CATEGORY_SHORT, type AsxAnnouncement } from "./model";
@@ -116,50 +116,19 @@ export function headerStats(
   ];
 }
 
-export type FeedColumnId = "time" | "source" | "title";
-export type FeedColumn = DataTableColumn & { id: FeedColumnId };
-export interface FeedRow { item: FeedDataTableItem; itemIndex: number }
-
-/** Room the table keeps in a header for its sort arrow. */
-const HEADER_RESERVED = 2;
-const TIME_WIDTH = 12;
-const TITLE_MIN_WIDTH = 16;
-
-/** Sydney time, the column, the type and the headline, sized as core's feed table sizes them. */
-export function feedColumns(width: number, sourceLabel: string, titleLabel: string, items: readonly FeedDataTableItem[]): FeedColumn[] {
-  const sourceCap = Math.min(24, Math.max(14, Math.floor(width * 0.18)));
-  let longest = Math.max(displayWidth(sourceLabel), 6);
-  for (const item of items) if (item.eyebrow) longest = Math.max(longest, displayWidth(item.eyebrow));
-  const sourceWidth = Math.max(Math.min(longest, sourceCap), displayWidth(sourceLabel) + HEADER_RESERVED);
-  return [
-    { id: "time", label: "Sydney", width: TIME_WIDTH, align: "left" },
-    { id: "source", label: sourceLabel, width: sourceWidth, align: "left" },
-    { id: "title", label: titleLabel, width: Math.max(TITLE_MIN_WIDTH, width - (TIME_WIDTH + 1) - (sourceWidth + 1) - 3), align: "left" },
-  ];
-}
-
-function timestampMs(item: FeedDataTableItem): number {
-  const ms = item.timestamp ? new Date(item.timestamp).getTime() : NaN;
-  return Number.isFinite(ms) ? ms : 0;
-}
-
-/** `08 Oct 09:23` this year, `08 Oct 2025` before; as the ASXA market pane prints it. */
-export function feedTimeText(item: FeedDataTableItem, now = Date.now()): string {
-  const ms = timestampMs(item);
-  return ms ? formatReleased(ms, now) : "";
-}
-
-export function sortFeedRows(items: readonly FeedDataTableItem[], sort: StackSortPreference<FeedColumnId>): FeedRow[] {
-  const direction = sort.direction === "asc" ? 1 : -1;
-  const text = (a: string, b: string) => a.localeCompare(b, "en-AU", { sensitivity: "base" });
-  const compare = (a: FeedRow, b: FeedRow): number => {
-    switch (sort.columnId) {
-      case "time": return timestampMs(a.item) - timestampMs(b.item);
-      case "source": return text(a.item.eyebrow ?? "", b.item.eyebrow ?? "");
-      case "title": return text(a.item.title, b.item.title);
-    }
+/**
+ * The feed's first column in Sydney time (`08 Oct 09:23` this year,
+ * `08 Oct 2025` before), as the ASXA market pane prints it, instead of the
+ * host's US-format age. Not `instant`: the company list keeps its selection by
+ * index rather than following the tab's pinned crosshair.
+ */
+export function sydneyTimeColumn(now = Date.now()): FeedDataTableTimeColumn {
+  return {
+    label: "Sydney",
+    width: 12,
+    format: (timestamp) => {
+      const ms = new Date(timestamp).getTime();
+      return Number.isFinite(ms) ? formatReleased(ms, now) : "";
+    },
   };
-  return items
-    .map((item, itemIndex) => ({ item, itemIndex }))
-    .sort((a, b) => compare(a, b) * direction || a.itemIndex - b.itemIndex);
 }
